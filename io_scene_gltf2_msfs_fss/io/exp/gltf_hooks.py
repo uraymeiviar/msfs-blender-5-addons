@@ -26,6 +26,7 @@ from io_scene_gltf2_msfs_fss.io.com.msfs_material_utils import MSFS2024_Material
 from io_scene_gltf2_msfs_fss.io.com.msfs_data_utils import MSFS2024_DataUtils
 
 from io_scene_gltf2_msfs_fss.io.com import msfs_logs
+from io_scene_gltf2_msfs_fss.io.exp import gltf_export_fixes
 
 
 if TYPE_CHECKING:
@@ -479,6 +480,8 @@ class Export:
         gltf2_plan: gltf2_io.Gltf,
         khronos_export_settings: dict
     ):
+        # FSS: every export, MSFS 2020 too (that target turns the hooks below off)
+        gltf_export_fixes.report_non_linear(gltf2_plan, khronos_export_settings)
 
         if not self._hooks_enabled():
             return
