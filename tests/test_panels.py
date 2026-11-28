@@ -862,7 +862,8 @@ def build_names(scene, obj):
 AO_OPERATORS = {'ao_bake_refresh', 'ao_run', 'ao_object_step', 'ao_bake_start', 'ao_bake_select', 'ao_bake_tree_set',
                 'ao_bake_detect', 'ao_bake_tree_fold', 'ao_bake_tree_select', 'ao_bake_tree_highlight',
                 'ao_bake_tree_select_all', 'ao_bake_tree_highlight_all', 'ao_bake_tree_toggle',
-                'ao_bake_custom_occluders', 'ao_apply', 'ao_fetch_vertex_color'}  # all but the two Cancels
+                'ao_bake_custom_occluders', 'ao_apply', 'ao_fetch_vertex_color',
+                'ao_preview', 'ao_preview_update'}  # all but the two Cancels and Preview Off
 
 
 def _drawn():
@@ -1372,6 +1373,63 @@ def test_ao_fetch_buttons():
           f"an AO master alone: '{seen['ORM only']}')")
 
 
+def test_ao_preview_rows():
+    """Light-occlusion journal decision 15: the Run panel's Preview box after Run: Preview Selected and Preview Off in
+    one row, the layer and the resolution in the next, Update; while the preview is on, the layer, the size and the
+    sets listed. The layer drop-down offers only the layers whose masters exist (the last Refresh). Drawing writes
+    nothing (the preview's state, the file's datablock counts and is_dirty unchanged)."""
+    from fss_blender_tools import ao_bake_preview as preview, ao_bake_store as store
+    s = bpy.context.scene.fss_ao_bake
+
+    def draw():
+        calls = []
+        bpy.types.FSS_PT_ao_run.draw(SimpleNamespace(layout=_Layout(calls)), bpy.context)
+        start = next(i for i, (n, a, _k) in enumerate(calls) if n == 'operator' and a[0] == 'fss.ao_run')
+        after = calls[start + 1:]
+        ops = [a[0] for n, a, _k in after if n == 'operator' and a[0].startswith('fss.ao_preview')]
+        props = [a[1] for n, a, _k in after if n == 'prop' and a[0] == s]
+        labels = [kw.get('text') for n, _a, kw in after if n == 'label']
+        return ops, props, labels
+
+    saved, saved_pv = dict(store._state), dict(preview._state)
+    counts = {a: len(getattr(bpy.data, a)) for a in ('materials', 'images', 'node_groups', 'objects')}
+    dirty = bpy.data.is_dirty
+    seen = {}
+    try:
+        store._state.update(refreshed=None, items={})
+        assert preview.available_layers() == [] and [i[0] for i in preview.layer_items(s, bpy.context)] == ['NONE']
+        ops, props, labels = draw()
+        assert ops == ['fss.ao_preview', 'fss.ao_preview_off', 'fss.ao_preview_update'], ops
+        assert props[:2] == ['preview_layer', 'preview_resolution'], props
+        assert not any(t and t.startswith('AO, ') for t in labels), labels
+        seen['off'] = ops + props[:2]
+        store._state.update(refreshed=1.0, items={
+            'a': dict(grade='UP_TO_DATE', cm_grade='MISSING', ch_grades={'albedo': 'MESH', 'rough': 'MISSING'}),
+            'b': dict(grade='MISSING', cm_grade='NEEDS_AO', ch_grades={'emis': 'UP_TO_DATE'})})
+        offered = [i[0] for i in preview.layer_items(s, bpy.context)]
+        assert offered == ['AO', 'ALBEDO', 'EMIS'], offered
+        seen['offered'] = offered
+        preview._state.update(on=True, layer='AO', size=1024, sets={'SET_X': {}, 'SET_Y': {}},
+                              notes=['SET_X: 12 px of faces without a AO master (magenta)'], suspended='')
+        before = {k: (dict(v) if isinstance(v, dict) else list(v) if isinstance(v, list) else v)
+                  for k, v in preview._state.items()}
+        ops, props, labels = draw()
+        assert ops == ['fss.ao_preview', 'fss.ao_preview_off', 'fss.ao_preview_update'], ops
+        assert 'AO, 1024 px: SET_X, SET_Y' in labels, labels
+        assert 'SET_X: 12 px of faces without a AO master (magenta)' in labels, labels
+        assert {k: (dict(v) if isinstance(v, dict) else list(v) if isinstance(v, list) else v)
+                for k, v in preview._state.items()} == before, 'drawing changed the preview state'
+        seen['on'] = 'AO, 1024 px: SET_X, SET_Y'
+    finally:
+        store._state.clear()
+        store._state.update(saved)
+        preview._state.clear()
+        preview._state.update(saved_pv)
+    assert {a: len(getattr(bpy.data, a)) for a in counts} == counts and bpy.data.is_dirty == dirty
+    print(f"PASS: test_ao_preview_rows (after Run: {seen['off']}; layers offered from the masters {seen['offered']}; "
+          f"while on: '{seen['on']}' and the notes; drawing wrote nothing)")
+
+
 def test_ao_texture_target_sections():
     """AO bake decisions 96 and 97: Texture Target draws an Albedo and an Emissive section, after AO and before
     Curvature Map, each only while its Apply tick is on: Target expanded; Separate File (the default) with Output
@@ -1481,6 +1539,7 @@ def main():
     test_ao_custom_value_rows()  # AO bake decision 99
     test_ao_fetch_buttons()  # AO bake decision 93
     test_ao_texture_target_sections()  # AO bake decisions 96 and 97
+    test_ao_preview_rows()  # light-occlusion journal decision 15
     print("ALL TESTS PASSED")
 
 

@@ -98,6 +98,12 @@ Session 73's step 2): a vertex colour bake fetched back within one 8-bit step at
 a traced AO fetched into red alone; FSS_Bake added beside an only attribute, nothing for none; a Mirror modifier
 skipped; the Emissive from Vertex Color's Overwrite and Multiply; undo where the background Blender has it.
 
+In the channel scene built again (`-- only=test_preview`), the Bake Preview (light-occlusion journal decision 15, its
+Session 7 finish lines): the preview image equal to Apply's new separate file for the AO, the curvature, the albedo and
+the roughness, magenta exactly on the faces without a master; the engines' outputs the preview's, a Cycles EMIT bake of
+it within 1/255; the files, the node trees and the datablock counts unchanged by on, Update and off; the multi-exporter
+and File > Export the same with the preview on; a file saved with it on reopened clean, the preview back after saving.
+
 The baker (OptiX baker journal, decision 22): Cycles, or the one FSS_AO_BAKE_TEST_BAKER names (AUTO, OPTIX), with
 FSS OptiX at the suite's 16 samples.
 
@@ -4927,6 +4933,312 @@ def test_layout_kept():
           f"stored layout, the AO, the map, the layout and the albedo byte for byte, both channels up to date)")
 
 
+PV_OUTPUTS = ('EEVEE', 'CYCLES')
+
+
+def pv_signature(material):
+    """A material's node tree as the Preview must leave it: every node's name and type, the links, which outputs are
+    active and their targets, the active node."""
+    nt = material.node_tree
+    nodes = sorted((n.name, n.bl_idname, n.target if n.bl_idname == 'ShaderNodeOutputMaterial' else '',
+                    bool(getattr(n, 'is_active_output', False))) for n in nt.nodes)
+    links = sorted((lk.from_node.name, lk.from_socket.identifier, lk.to_node.name, lk.to_socket.identifier)
+                   for lk in nt.links)
+    engines = tuple(nt.get_output_node(t).name if nt.get_output_node(t) else None for t in ('ALL',) + PV_OUTPUTS)
+    return dict(nodes=nodes, links=links, engines=engines, active=nt.nodes.active.name if nt.nodes.active else None,
+                props=sorted(nt.keys()))
+
+
+def pv_leftovers():
+    """Preview nodes, images and records anywhere in the file."""
+    from fss_blender_tools import ao_bake_preview as preview
+    nodes = [(m.name, n.name) for m in bpy.data.materials if m.node_tree for n in m.node_tree.nodes
+             if n.get(preview.TAG) is not None or n.name.startswith(preview.NODE_PREFIX)]
+    records = [m.name for m in bpy.data.materials if m.node_tree and preview.RESTORE in m.node_tree]
+    images = [i.name for i in bpy.data.images if i.get(preview.TAG) is not None or i.name.startswith(preview.PREFIX)]
+    return dict(nodes=nodes, records=records, images=images)
+
+
+def pv_files():
+    """SHA-256 of every file of the channel scene's folder but the .blend files: the textures in the sets' slots, the
+    separate files Apply wrote, the masters."""
+    return {str(p.relative_to(CH_WORK)): file_hash(p) for p in sorted(CH_WORK.rglob('*'))
+            if p.is_file() and not p.suffix.startswith('.blend')}
+
+
+def pv_image(material_name, res):
+    from fss_blender_tools import ao_bake_preview as preview
+    img = bpy.data.images[preview.PREFIX + material_name]
+    assert tuple(img.size) == (res, res) and img.is_float and img.source == 'GENERATED' and not img.filepath, (
+        tuple(img.size), img.is_float, img.source, img.filepath)
+    px = np.empty(res * res * 4, np.float32)
+    img.pixels.foreach_get(px)
+    return px.reshape(res, res, 4)
+
+
+def pv_emit_bake(obj_name, material_name, res):
+    """A Cycles EMIT bake of the object into a scratch 8-bit sRGB image of res px (its active UV map, margin 0); the
+    values 0..1 (bottom row first). The scratch node, image and render settings removed or restored after."""
+    mat = bpy.data.materials[material_name]
+    nt = mat.node_tree
+    active = nt.nodes.active
+    img = bpy.data.images.new('PV_EMIT_BAKE', res, res, alpha=False, float_buffer=False)
+    img.colorspace_settings.name = 'sRGB'
+    node = nt.nodes.new('ShaderNodeTexImage')
+    node.image = img
+    nt.nodes.active = node
+    sc = bpy.context.scene
+    keep = (sc.render.engine, sc.cycles.samples, sc.cycles.device, sc.render.bake.margin, sc.render.bake.use_clear)
+    try:
+        sc.render.engine, sc.cycles.samples, sc.cycles.device = 'CYCLES', 1, 'CPU'
+        sc.render.bake.margin, sc.render.bake.use_clear = 0, True
+        select([obj_name])
+        assert bpy.ops.object.bake(type='EMIT', margin=0, use_clear=True) == {'FINISHED'}
+        px = np.empty(res * res * 4, np.float32)
+        img.pixels.foreach_get(px)
+    finally:
+        (sc.render.engine, sc.cycles.samples, sc.cycles.device, sc.render.bake.margin,
+         sc.render.bake.use_clear) = keep
+        nt.nodes.remove(node)
+        bpy.data.images.remove(img)
+        nt.nodes.active = active
+    return px.reshape(res, res, 4)
+
+
+def pv_export(folder, multi):
+    """The channel scene exported by the MSFS 2024 multi-exporter (a preset of every visible object) or File > Export
+    (glTF separate, target MSFS 2024); the glTF's path."""
+    from io_scene_gltf2_msfs_fss.io.exp import export_settings
+    folder.mkdir(parents=True, exist_ok=True)
+    scene = bpy.context.scene
+    scene.msfs_fss_export_target = 'MSFS2024'
+    if not multi:
+        path = folder / 'Model.gltf'
+        r = bpy.ops.export_scene.gltf(filepath=str(path), export_format='GLTF_SEPARATE', use_visible=True,
+                                      export_apply=True, export_extras=True)
+        assert 'FINISHED' in r, r
+        return path
+    scene.msfs_background_export = False
+    scene.msfs_export_mode = 'PRESETS'
+    export_settings.init_setting_presets(scene)
+    settings = export_settings.get_active_export_settings(scene)
+    settings.enable_msfs_extension = True
+    settings.generate_texturelib = False
+    settings.export_apply = True
+    settings.export_keep_originals = False
+    settings.export_texture_dir = ''
+    collection = bpy.data.collections.get('PV_EXPORT')
+    if collection is None:
+        collection = bpy.data.collections.new('PV_EXPORT')
+        for obj in [o for o in scene.objects if o.visible_get()]:
+            collection.objects.link(obj)
+        scene.collection.children.link(collection)
+    presets = scene.msfs_multi_exporter_presets
+    for p_ in presets:
+        p_.enabled = False
+    preset = presets.add()
+    preset.preset_name = 'Model'
+    preset.folder_path = str(folder)
+    preset.enabled = True
+    layer = preset.layers.add()
+    layer.collection = collection
+    layer.enabled = True
+    r = bpy.ops.msfs2024.multi_export_gltf(export_mode='PRESETS')
+    assert 'FINISHED' in r, r
+    return folder / 'Model.gltf'
+
+
+def pv_export_parts(path):
+    """A glTF's JSON sections that hold materials and textures, and the hashes of its other files."""
+    gltf = json.loads(path.read_text(encoding='utf-8'))
+    files = {p.name: file_hash(p) for p in path.parent.iterdir() if p.is_file() and p.suffix != '.gltf'}
+    parts = {k: gltf.get(k) for k in ('nodes', 'materials', 'textures', 'images', 'samplers', 'meshes', 'extras',
+                                      'extensionsUsed')}
+    return parts, files
+
+
+def test_preview():
+    """Light-occlusion journal decision 15, Session 7's finish lines 1 to 5, in the channel scene: K1 (with an
+    occluder cube) and T1 baked (AO, curvature, albedo, roughness), K2 (in K1's set CH_CONST) not; an EEVEE-only and a
+    Cycles-only output added to CH_TEX after the bake (as the coat and anisotropy previews add them). Preview Selected
+    of K1 and T1 at 512 px, AO Strength 0.8 and Soften on:
+    1. the preview image of each set equals Apply's new separate file at 512 px within one 16-bit step at every pixel
+       but K2's, which are magenta (exactly its faces); for the AO, the curvature, the albedo and the roughness;
+    2. both sets' EEVEE and CYCLES outputs are the preview's (over CH_TEX's own ones too), the All output unchanged; a
+       Cycles EMIT bake of K1 and of T1 into a scratch 8-bit sRGB image equals the preview image at their faces'
+       pixels within 1/255;
+    3. on, Update (at 1024 px) and off leave every file of the scene's folder byte for byte (SHA-256) and add none;
+       after Off every material's tree equals its tree before (names, types, links, active and target outputs, the
+       active node, the tree's properties), no preview node, image or record is left, the datablock counts are back;
+    5. with the preview on, the multi-exporter and File > Export give the glTF of the preview off (harness
+       compare.py: no difference; the material, texture, image and node sections and every other file equal); the
+       export removed the preview and after_export shows it again;
+    4. saved with the preview on (Save, and Save As a copy): the preview is back in this session after each save;
+       both files opened again hold no preview node, image or record, CH_TEX's EEVEE and Cycles outputs its own."""
+    from fss_blender_tools import ao_bake_preview as preview
+    sys.path.insert(0, str(REPO_ROOT / 'tests'))
+    from harness.compare import compare_files
+    t0 = time.time()
+    RES = 512
+    found = {}
+    s = bpy.context.scene.fss_ao_bake
+    keep = (s.ao_strength, s.soften_edges)
+    with rule_unrecorded():  # added after the scene rule reference was recorded
+        build_channel_scene()
+        cube('PV_OCC', (0, 0, 0), ch_material('PV_OCC_MAT'), 0)  # K1's occluder (its own set, not baked)
+        bpy.ops.wm.save_mainfile()
+        ch_bake(['K1', 'T1'], ao=True, cm=True, groups=['albedo', 'rough'])
+        tex = bpy.data.materials['CH_TEX'].node_tree
+        coat_bsdf = tex.nodes.new('ShaderNodeBsdfPrincipled')
+        for t in PV_OUTPUTS:  # outputs of each engine's own target, as the coat and anisotropy previews add
+            coat_out = tex.nodes.new('ShaderNodeOutputMaterial')
+            coat_out.name = f'PV {t.title()} Output'
+            coat_out.target = t
+            tex.links.new(coat_bsdf.outputs[0], coat_out.inputs['Surface'])
+            assert tex.get_output_node(t) == coat_out
+        s.ao_strength, s.soften_edges = 0.8, True
+        refresh()
+        layers = preview.available_layers()
+        assert layers == ['AO', 'CURV', 'ALBEDO', 'ROUGH'], layers
+        assert [i[0] for i in preview.layer_items(s, bpy.context)] == layers
+        sets = ('CH_CONST', 'CH_TEX')
+        before_sig = {m: pv_signature(bpy.data.materials[m]) for m in sets}
+        all_sig = {m.name: pv_signature(m) for m in bpy.data.materials if m.node_tree}
+        counts0 = datablocks()
+        try:
+            # 1 and 2 per layer
+            s.preview_resolution = str(RES)
+            k2 = faces_mask('K2', RES, RES)
+            for layer in ('AO', 'CURV', 'ALBEDO', 'ROUGH'):
+                s.preview_layer = layer
+                select(['K1', 'T1'])
+                assert bpy.ops.fss.ao_preview() == {'FINISHED'}
+                assert preview._state['on'] and sorted(preview._state['sets']) == list(sets), preview._state['sets']
+                for m in sets:
+                    nt = bpy.data.materials[m].node_tree
+                    got_out = tuple(nt.get_output_node(t).name for t in PV_OUTPUTS)
+                    assert got_out == (preview.NODE_PREFIX + 'Eevee Output', preview.NODE_PREFIX + 'Cycles Output'), (
+                        m, got_out)
+                    assert nt.get_output_node('ALL').name == before_sig[m]['engines'][0]
+                    got = np.rint(pv_image(m, RES)[..., :3].astype(np.float64) * 65535.0).astype(np.int64)
+                    mat = bpy.data.materials[m]
+                    if layer == 'AO':
+                        rep = apply_set(m, file_name=f'pv_{m}_ao.png', resolution=str(RES))
+                    else:  # Apply into a new separate file of the layer at RES (an old one removed first)
+                        kind = {'CURV': 'curv', 'ALBEDO': 'albedo', 'ROUGH': 'rough'}[layer]
+                        st_ = SimpleNamespace(target='FILE', layout='GREY', resolution=str(RES), file_name='',
+                                              green_blue='WHITE', sampling='AUTOMATIC', albedo_target='FILE',
+                                              albedo_resolution=str(RES), albedo_file_name=f'pv_{m}_albedo.png',
+                                              albedo_alpha=False, curv_resolution=str(RES))
+                        name = (ao_bake_apply.curvature_name(mat) if kind == 'curv' else
+                                ao_bake_apply.channel_name(mat, kind, st_ if kind == 'albedo' else None))
+                        path = Path(ao_bake_apply.output_folder(bpy.context.scene, kind if kind != 'rough' else 'ao'),
+                                    name)
+                        if path.exists():
+                            path.unlink()
+                        rep = ao_bake_apply.apply_set(bpy.context, mat, None, st_, kind=kind)
+                        assert not rep.get('error') and Path(rep['path']) == path, (rep, path)
+                    ref = read(rep['path'])[0].astype(np.int64)  # the bottom row first, as the image
+                    if ref.shape[2] == 1:
+                        ref = np.repeat(ref, 3, axis=2)
+                    magenta = (got == np.array(preview.MAGENTA)).all(axis=2)
+                    want_mag = k2 if m == 'CH_CONST' else np.zeros_like(k2)
+                    assert np.array_equal(magenta, want_mag), (m, layer, int(magenta.sum()), int(want_mag.sum()),
+                                                               int((magenta != want_mag).sum()))
+                    worst = int(np.abs(got - ref)[~magenta].max())
+                    assert worst <= 1, (m, layer, worst)
+                    lo = int(ref[..., 0][~magenta].min())
+                    found[f'1 {layer} {m}'] = (f'max {worst} step over {int((~magenta).sum())} px, '
+                                               f'{int(magenta.sum())} magenta, min {lo}')
+                    # 2: the EMIT bake against the image at the object's faces
+                    obj = 'K1' if m == 'CH_CONST' else 'T1'
+                    baked = pv_emit_bake(obj, m, RES)
+                    faces = faces_mask(obj, RES, RES)
+                    raw = pv_image(m, RES)
+                    d = float(np.abs(baked[..., :3] - raw[..., :3])[faces].max())
+                    assert d <= 1.0 / 255.0 + 1e-6, (m, layer, d * 255.0)
+                    found[f'2 {layer} {obj}'] = f'{d * 255:.3f}/255 over {int(faces.sum())} px'
+            # 3: the files, the trees and the datablocks through on, Update and off
+            bpy.ops.fss.ao_preview_off()
+            assert not any(pv_leftovers().values()), pv_leftovers()
+            files0 = pv_files()
+            s.preview_layer = 'AO'
+            select(['K1', 'T1'])
+            assert bpy.ops.fss.ao_preview() == {'FINISHED'}
+            files_on = pv_files()
+            s.preview_resolution = '1024'
+            assert bpy.ops.fss.ao_preview_update() == {'FINISHED'}
+            assert tuple(bpy.data.images[preview.PREFIX + 'CH_CONST'].size) == (1024, 1024)
+            files_up = pv_files()
+            assert bpy.ops.fss.ao_preview_off() == {'FINISHED'}
+            files_off = pv_files()
+            assert files_on == files0 and files_up == files0 and files_off == files0, (
+                set(files_on.items()) ^ set(files0.items()), set(files_up.items()) ^ set(files0.items()),
+                set(files_off.items()) ^ set(files0.items()))
+            after_sig = {m.name: pv_signature(m) for m in bpy.data.materials if m.node_tree}
+            assert after_sig == all_sig, [k for k in all_sig if after_sig.get(k) != all_sig[k]]
+            for t in PV_OUTPUTS:  # the other outputs as they were
+                assert tex.get_output_node(t).name == f'PV {t.title()} Output', (t, tex.get_output_node(t).name)
+                assert tex.nodes[f'PV {t.title()} Output'].target == t
+            assert not any(pv_leftovers().values()), pv_leftovers()
+            assert datablocks() == counts0, {k: (counts0[k], v) for k, v in datablocks().items() if counts0.get(k) != v}
+            found['3'] = (f'{len(files0)} files unchanged (on, Update at 1024 px, off), {len(all_sig)} trees and '
+                          f'{len(counts0)} datablock counts as before')
+            # 5: exports with the preview on and off
+            out = CH_WORK.parent / 'ao_bake_preview_export'
+            if out.exists():
+                shutil.rmtree(out)
+            select(['K1', 'T1'])
+            s.preview_resolution = str(RES)
+            exp = {}
+            for multi in (True, False):
+                label = 'multi-exporter' if multi else 'File > Export'
+                assert bpy.ops.fss.ao_preview() == {'FINISHED'} and preview.present()
+                on = pv_export(out / f"{'multi' if multi else 'plain'}_on", multi)
+                assert not any(pv_leftovers().values()) and preview._state['suspended'] == 'export', pv_leftovers()
+                preview.after_export()
+                assert preview.present() and not preview._state['suspended']
+                assert bpy.ops.fss.ao_preview_off() == {'FINISHED'}
+                off = pv_export(out / f"{'multi' if multi else 'plain'}_off", multi)
+                diffs = compare_files(str(off), str(on))
+                parts_on, files_on_ = pv_export_parts(on)
+                parts_off, files_off_ = pv_export_parts(off)
+                assert not diffs, diffs[:5]
+                assert parts_on == parts_off and files_on_ == files_off_, label
+                imgs = [i.get('name', '') + i.get('uri', '') for i in parts_on.get('images') or ()]
+                assert not any(preview.PREFIX in x for x in imgs), imgs
+                exp[label] = (f"no difference, {len(parts_on.get('materials') or ())} materials, "
+                              f"{len(files_on_)} other files equal")
+            found['5'] = exp
+            assert not any(pv_leftovers().values()), pv_leftovers()
+            # 4: saved with the preview on
+            select(['K1', 'T1'])
+            assert bpy.ops.fss.ao_preview() == {'FINISHED'}
+            copy = CH_WORK / 'pv_copy.blend'
+            bpy.ops.wm.save_mainfile()
+            back_save = preview.present() and tex.get_output_node('CYCLES').name.startswith(preview.NODE_PREFIX)
+            bpy.ops.wm.save_as_mainfile(filepath=str(copy), copy=True)
+            back_copy = preview.present() and tex.get_output_node('CYCLES').name.startswith(preview.NODE_PREFIX)
+            assert back_save and back_copy, (back_save, back_copy)
+            opened = {}
+            for path in (copy, CH_BLEND):
+                bpy.ops.wm.open_mainfile(filepath=str(path))
+                left = pv_leftovers()
+                nt = bpy.data.materials['CH_TEX'].node_tree
+                assert not any(left.values()), (path.name, left)
+                for t in PV_OUTPUTS:
+                    o_ = nt.get_output_node(t)
+                    assert o_.name == f'PV {t.title()} Output' and o_.target == t, (o_.name, o_.target)
+                assert not preview._state['on']
+                opened[path.name] = 'clean'
+            found['4'] = f"back after Save and Save As copy; reopened: {opened}"
+        finally:
+            sc_ = bpy.context.scene.fss_ao_bake
+            sc_.ao_strength, sc_.soften_edges = keep
+    print(f"PASS: test_preview ({time.time() - t0:.1f} s; " + '; '.join(f'{k}: {v}' for k, v in found.items()) + ')')
+    return found
+
+
 def test_custom_value_channels():
     """Decision 99: roughness and metal baked from each object's own value (Custom): Overwrite gives the value at every
     filled pixel, each object its own in one bake; Multiply onto the master's current value, as Overwrite without a
@@ -5344,6 +5656,7 @@ elif __name__ == '__main__':
     test_material_channels()  # decisions 79 to 83, in a scene of its own
     test_layout_kept()  # decision 114, in the channel scene built again
     test_cycles_output()  # a second Material Output for Cycles, in the channel scene built again
+    test_preview()  # light-occlusion journal decision 15, in the channel scene built again
     test_vertex_color_channels()  # decisions 88 to 90, in a scene of its own
     test_custom_value_channels()  # decision 99, in the vertex colour test's scene
     test_skip_sets_and_alpha()  # decisions 110 and 111, in the vertex colour test's scene built again

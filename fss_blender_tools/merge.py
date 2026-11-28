@@ -623,6 +623,9 @@ class glTF2ExportUserExtension:
         _lift_root_markers(vtree, export_settings)
 
     def pre_export_hook(self, export_settings):
+        # light-occlusion journal decision 15: the Bake Preview's nodes and images never reach an export
+        from . import ao_bake_preview
+        ao_bake_preview.before_export()
         self._marked_nodes, self._marked_keep = {}, []
         context = bpy.context
         settings = getattr(context.scene, "fss_merge", None)

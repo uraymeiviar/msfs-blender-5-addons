@@ -30,6 +30,9 @@ Decision 96: albedo and emissive follow their own Target (in place in the base c
 separate file), with their own output folder (empty: the AO's), file name, resolution and padding; roughness and metal
 follow the AO's Target, folder, resolution and padding.
 
+Preview (light-occlusion journal decision 15; ao_bake_preview): the same copy (apply_set_steps with a PreviewTarget)
+into rows kept in memory, as a new separate file of the preview's size would hold them; no file is opened.
+
 Fetch (decisions 93, 94; fetch_vertex_color): the other way, a master read at every face corner of the selected
 objects into the colour attribute the vertex colour sources read; the masters are only read.
 """
@@ -386,6 +389,20 @@ class ChannelTarget:
         self.path = path
         self.H, self.W = self.base.shape[:2]
 
+    def rows(self, Qs, written, masks=None):
+        """The target's rows with the components Qs where written, every other pixel and channel as it was: (top,
+        rows) from the top, 256 rows at a time, top first (as the PNG holds them). Shared with the Preview
+        (PreviewTarget)."""
+        H = self.base.shape[0]
+        for top in range(0, H, 256):  # rows from the top
+            r0, r1 = H - min(H, top + 256), H - top
+            vals = self.base[r0:r1].copy()
+            wr = written[r0:r1]
+            for i, (q, col) in enumerate(zip(Qs, self.cols)):  # decision 111: a component's own mask
+                m_ = masks[i][r0:r1] if masks is not None and masks[i] is not None else wr
+                vals[:, :, col] = np.where(m_, q[r0:r1], vals[:, :, col])
+            yield top, vals[::-1]
+
     def write_steps(self, Qs, written, threads, masks=None):
         """The file with the components Qs where written, every other pixel and channel as it was; a generator of
         'write' steps. Returns the PNG writer's `by`."""
@@ -394,21 +411,55 @@ class ChannelTarget:
         tmp = self.path + '.tmp'
         writer = core.png_writer(tmp, W, H, 16, C, threads=threads)
         try:
-            for top in range(0, H, 256):  # rows from the top
+            for top, vals in self.rows(Qs, written, masks):
                 yield 'write', top, H, os.path.basename(self.path)
-                r0, r1 = H - min(H, top + 256), H - top
-                vals = self.base[r0:r1].copy()
-                wr = written[r0:r1]
-                for i, (q, col) in enumerate(zip(Qs, self.cols)):  # decision 111: a component's own mask
-                    m_ = masks[i][r0:r1] if masks is not None and masks[i] is not None else wr
-                    vals[:, :, col] = np.where(m_, q[r0:r1], vals[:, :, col])
-                writer.write(vals[::-1])
+                writer.write(vals)
             writer.close()
         except BaseException:
             writer.abort()
             raise
         os.replace(tmp, self.path)
         return writer.by
+
+
+class PreviewTarget:
+    """The Preview's target (light-occlusion journal decision 15, ao_bake_preview): the rows Apply would write into a
+    new separate file of this size, kept in memory (`rows`, uint16 (H, W, C), the top first) instead of a file; no
+    file is opened. The AO and the curvature as a greyscale file (R = G = B, white or flat where nothing is written);
+    a channel as its new separate file (albedo and emissive RGB, without the albedo's alpha; roughness and metal one
+    grey channel). `missing`: the pixels of faces without a master of the layer (set by apply_set_steps)."""
+
+    in_memory = True
+
+    def __init__(self, material, kind, size):
+        self.material, self.channel = material, kind
+        self.W = self.H = int(size)
+        self.kind = 'PREVIEW'
+        self.path = f'preview of {material.name}'  # for the report: never a file
+        self.warnings, self.backup = [], None
+        self.fresh, self.alpha = True, False
+        self.rows, self.missing = None, None
+        if kind in core.CHANNEL_KINDS:
+            grey = kind in CH_GREY
+            self.layout = kind
+            self.cols = (0,) if grey else CH_COLUMNS[kind]
+            self.base = np.full((self.H, self.W, 1 if grey else 3), CH_NEW[kind], np.uint16)
+        else:
+            self.layout = 'GREY'
+            self.base = None  # white (the curvature flat), made a band at a time, as a new greyscale file
+
+    def keep(self, vals, top):
+        """Rows (from the top) into `rows`."""
+        if self.rows is None:
+            self.rows = np.empty((self.H, self.W, vals.shape[2]), np.uint16)
+        self.rows[top:top + len(vals)] = vals
+
+    def write_steps(self, Qs, written, threads, masks=None):
+        """ChannelTarget.write_steps into `rows`."""
+        for top, vals in ChannelTarget.rows(self, Qs, written, masks):
+            yield 'write', top, self.H, self.path
+            self.keep(vals, top)
+        return 'memory'
 
 
 def channel_problem(folder, stem, entry, kind, material, ev):
@@ -553,7 +604,7 @@ def narrow_islands(pos_w, ev, tris, uvpx, W, H, width, threads=None):
 
 
 def apply_set_steps(context, material, objects=None, settings=None, band_rows=APPLY_BAND, kind='ao',
-                    ctx_cache=None):
+                    ctx_cache=None, target=None):
     """Apply for one texture set; objects: the selected objects (per-object Apply, P47) or None for the whole set.
     settings: the material's fss_ao_apply or an object with the same attributes. A generator (decision 45): it yields
     (phase, done, total, name) between pieces of work (a master, a band of its copy, a strip of the file), so the
@@ -570,7 +621,10 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
     kind 'albedo', 'rough', 'metal' or 'emis' (decision 82): a material channel into its target (ChannelTarget), its
     components' masters open at once; faces without an up-to-date master of the channel keep their pixels.
     ctx_cache: a dict shared by the channels of an Apply, so a master's copy_context is computed once per texture set
-    and target size."""
+    and target size.
+
+    target (light-occlusion journal decision 15): a PreviewTarget, the Preview's; the same copy into its rows in
+    memory, no file opened or written, and its `missing` mask (the faces without a master) filled."""
     t0 = time.time()
     why = core.native_copy().unavailable()  # apply-native-copy decision 6: the DLL and libjxl are required
     if why:
@@ -600,8 +654,10 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
     chosen = stems if objects is None else [s for s in store.items_for_objects(objects) if s in stems]
     if objects is not None and not chosen:
         return dict(material=material.name, error='no selected object in this texture set')
-    target = (ChannelTarget(scene, material, settings, folder, kind) if chan
-              else Target(scene, material, settings, objects is not None, folder))
+    if target is None:
+        target = (ChannelTarget(scene, material, settings, folder, kind) if chan
+                  else Target(scene, material, settings, objects is not None, folder))
+    in_memory = getattr(target, 'in_memory', False)  # the Preview (decision 15 of the light-occlusion journal)
     W, H = target.W, target.H
     masters = store.read_index(folder).get('masters', {}) if folder else {}
     depsgraph = context.evaluated_depsgraph_get()
@@ -615,6 +671,7 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
     opens = {}  # who opened the masters (apply-native-copy journal, Session 4): 'C++ (n threads)'
     pending = []  # padding (flat index, values per component, step), written once every face of the set is known
     written = np.zeros((H, W), bool)
+    missing = np.zeros((H, W), bool) if in_memory else None  # the Preview: faces without a master
     cover = np.zeros((H, W), bool)
     pad_step = np.full((H, W), 1 << 30, np.int32)
     alpha = chan and target.alpha  # decision 111: the albedo's alpha too, where a master has it
@@ -694,6 +751,8 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
                 own, _cnt = core.raster_window(uvpx_all[tri_ids], ww, yb1 - yb, 1, wx0, yb, threads=threads)
                 inside = own >= 0
                 cover[yb:yb1, wx0:wx0 + ww] |= inside
+                if mine and not usable and missing is not None:
+                    missing[yb:yb1, wx0:wx0 + ww] |= inside
                 if mine and not usable and not chan:
                     Q[yb:yb1, wx0:wx0 + ww][inside] = fill
                     written[yb:yb1, wx0:wx0 + ww] |= inside
@@ -718,12 +777,15 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
             master, why = None, core.REBAKE
         if master is None:  # the files went away since Refresh: white, as a missing master
             report['white'].append((item['name'], why, int(len(np.unique(ev['poly'][tri_ids])))))
-            if chan:  # a channel's faces keep their pixels
+            if chan and missing is None:  # a channel's faces keep their pixels
                 continue
             for yb, yb1, _h0, _h1 in bands(crop):
                 own, _cnt = core.raster_window(uvpx_all[tri_ids], w, yb1 - yb, 1, x0, yb, threads=threads)
-                Q[yb:yb1, x0:x0 + w][own >= 0] = fill
-                written[yb:yb1, x0:x0 + w] |= own >= 0
+                if missing is not None:
+                    missing[yb:yb1, x0:x0 + w] |= own >= 0
+                if not chan:
+                    Q[yb:yb1, x0:x0 + w][own >= 0] = fill
+                    written[yb:yb1, x0:x0 + w] |= own >= 0
             continue
         if master.get('open'):
             opens.setdefault(master['open'], None)
@@ -731,12 +793,15 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
             src = master['tri_src']
             if len(src) and int(src.max()) >= len(ev['tris']):  # decision 73: fewer triangles than baked
                 report['white'].append((item['name'], 'triangles changed', int(len(np.unique(ev['poly'][tri_ids])))))
-                if chan:  # a channel's faces keep their pixels
+                if chan and missing is None:  # a channel's faces keep their pixels
                     continue
                 for yb, yb1, _h0, _h1 in bands(crop):
                     own, _cnt = core.raster_window(uvpx_all[tri_ids], w, yb1 - yb, 1, x0, yb, threads=threads)
-                    Q[yb:yb1, x0:x0 + w][own >= 0] = fill
-                    written[yb:yb1, x0:x0 + w] |= own >= 0
+                    if missing is not None:
+                        missing[yb:yb1, x0:x0 + w] |= own >= 0
+                    if not chan:
+                        Q[yb:yb1, x0:x0 + w][own >= 0] = fill
+                        written[yb:yb1, x0:x0 + w] |= own >= 0
                 continue
             pos_w, cn_w = core.to_world(ev)
             tris = ev['tris'][src]
@@ -823,12 +888,14 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
         if alpha:  # decision 111: the nearest island's alpha, or none where it has none
             flat_wa[idx[take]] = len(vals_) == len(Qs)
     del pending, cover, pad_step
+    if in_memory:
+        target.missing = missing
     if chan:  # decision 82: the components into their columns of the target, the rest as it was
         masks = [None] * (len(Qs) - 1) + [written_a] if alpha else None
         report['png'] = yield from target.write_steps(Qs, written, threads, masks)
         if alpha:
             report['alpha_px'] = int(written_a.sum())
-        for image in bpy.data.images:
+        for image in bpy.data.images if not in_memory else ():
             if image.source == 'FILE' and image_path(image) == os.path.normpath(target.path) and not image.is_dirty:
                 image.reload()
         report.update(written_px=int(written.sum()), seconds=round(time.time() - t0, 2), kind=kind)
@@ -851,16 +918,10 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
                 core.island_labels(parts_dst, W, H, pad, threads=threads))
 
     gb = target.green_blue(labels) if target.kind != 'ORM' and target.fresh and target.layout == 'ORM' else None
-    if target.kind != 'ORM':
-        os.makedirs(os.path.dirname(target.path), exist_ok=True)
-    channels = target.base.shape[2] if target.base is not None else 3
-    tmp = target.path + '.tmp'
-    # apply-native-copy journal decisions 4 and 6: the C++ writer
-    writer = core.png_writer(tmp, W, H, 16, channels, threads=int(scene.fss_ao_bake.threads))
-    report['png'] = writer.by
-    try:
+
+    def rows():
+        """The target's rows, (top, rows) from the top, 256 at a time (shared with the Preview)."""
         for top in range(0, H, 256):  # rows from the top
-            yield 'write', top, H, os.path.basename(target.path)
             r0, r1 = H - min(H, top + 256), H - top
             if target.base is not None:
                 vals = target.base[r0:r1].copy()
@@ -873,7 +934,28 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
             if target.kind != 'ORM' and target.layout == 'GREY':
                 for c in (1, 2):
                     vals[:, :, c] = np.where(wr, Q[r0:r1], vals[:, :, c])
-            writer.write(vals[::-1])
+            yield top, vals[::-1]
+
+    if in_memory:  # the Preview: the same rows into memory, no file
+        for top, vals in rows():
+            yield 'write', top, H, target.path
+            target.keep(vals, top)
+        report.update(png='memory', written_px=int(written.sum()), seconds=round(time.time() - t0, 2), kind=kind)
+        if copies:
+            report['copy'] = ' and '.join(f"C++ ({v} thread{'s' if v != 1 else ''})"
+                                          for _k, v in sorted(copies.items()))
+        return report
+    if target.kind != 'ORM':
+        os.makedirs(os.path.dirname(target.path), exist_ok=True)
+    channels = target.base.shape[2] if target.base is not None else 3
+    tmp = target.path + '.tmp'
+    # apply-native-copy journal decisions 4 and 6: the C++ writer
+    writer = core.png_writer(tmp, W, H, 16, channels, threads=int(scene.fss_ao_bake.threads))
+    report['png'] = writer.by
+    try:
+        for top, vals in rows():
+            yield 'write', top, H, os.path.basename(target.path)
+            writer.write(vals)
         writer.close()
     except BaseException:
         writer.abort()

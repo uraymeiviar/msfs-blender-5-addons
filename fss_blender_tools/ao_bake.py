@@ -29,7 +29,8 @@ FSS MSFS Tools > Bake, with its sub-panel Run (decision 75):
   Roughness or Metal is ticked to bake (the emissive is combined over the copies, decision 87); under the grid, per
   ticked Bake of AO, Albedo, Roughness and Metal, its vertex colour source and, when ticked, Overwrite or Multiply
   (decisions 88, 89, 95; Emissive too), and once, while a source is ticked, which colour attribute they read
-  (decision 91); then Fetch Albedo, Fetch ORM and Fetch Emis (decision 93), greyed with the reason.
+  (decision 91); then Fetch Albedo, Fetch ORM and Fetch Emis (decision 93), greyed with the reason; after Run, the
+  Preview (light-occlusion journal decision 15, ao_bake_preview).
 The panel draws without writing: the hashes are computed by Refresh (and before a bake), index.json is read when a
 file opens and after a bake.
 """
@@ -43,6 +44,7 @@ from bpy.app.handlers import persistent
 
 from . import ao_bake_apply as apply_mod
 from . import ao_bake_native as native
+from . import ao_bake_preview as preview
 from . import ao_bake_store as store
 
 DEVICES = [('CPU', 'CPU', 'Bake on the CPU'), ('GPU', 'GPU', 'Bake on the first GPU type found (OptiX, CUDA, HIP, oneAPI)')]
@@ -458,6 +460,14 @@ class FSS_AOBakeSettings(bpy.types.PropertyGroup):
         ('VISIBLE', 'Foreground', "With FSS OptiX, FSS OptiX's window shows the bake and a preview of the master, "
          'and the second Blender runs in the background; with Cycles, the second Blender opens a window')],
         description="How the bake runs; this panel shows the progress in both")
+    # light-occlusion journal decision 15: the Preview's layer and image size
+    preview_layer: bpy.props.EnumProperty(name="Preview Layer", items=preview.layer_items,
+                                          description="The layer Preview Selected shows; only the layers whose "
+                                          "masters exist (last Refresh) are offered")
+    preview_resolution: bpy.props.EnumProperty(name="Preview Resolution", default='1024',
+                                               items=preview.RESOLUTION_ITEMS,
+                                               description="The size of the preview images, independent of the "
+                                               "textures' size")
 
 
 OBJECT_OCCLUDERS = [
@@ -2643,6 +2653,7 @@ class FSS_PT_AORun(bpy.types.Panel):
             layout.label(text=line, icon='INFO')
         if len(problems) > 4:
             layout.label(text=f'and {len(problems) - 4} more', icon='BLANK1')
+        preview.draw(layout, context)  # light-occlusion journal decision 15
         if st.report:
             _lines(layout.column(align=True), st.report, 'INFO')
         if st.apply_report:
