@@ -1,8 +1,9 @@
 """LO/GI prototype, steps 1 (holes), 2, 4 and 5 (journal 20261128.light-occlusion-gi-bake.md, Session 1 hand-off).
 
     cpucap.exe 50 blender.exe -b --factory-startup tests/_work/ia/COCKPIT.blend --python tests/lo_prototype/lo_bake.py
-        -- out=<folder> mode=holes|bake [passes=D,Bgrey,Breal,AO,D_s2,Breal_s2,white,Bgrey8,Bgrey16,Breal4,Breal16]
-           [targets=a,b,c,d,e] [px=256] [samples=256] [rays=4000] [save=<file.blend>]
+        -- out=<folder> mode=holes|bake|check
+           [passes=D,Bgrey,Breal,AO,D_s2,Breal_s2,white,Bgrey8,Bgrey16,Breal4,Breal16]
+           [targets=a,b,c,d,e] [px=256] [samples=256] [rays=4000] [save=<file.blend>] [enclosure=tight|loose] [fill=<v>]
 
 The file is never saved over; `save` writes the prepared scene as a new file (tests/_work/lo_gi/ only). The copy's
 images point at the texture folder relative to the production file; they are read (never written) from `textures`
@@ -21,6 +22,13 @@ The scene (step 4, P1):
 - the targets (step 2): the five meshes themselves, in memory, with their modifiers applied (a Mirror modifier would
   bake both halves into one texel); each gets LO_UV by Smart UV Project, baked into it, and its own copies of its
   materials with the bake image; the render UV map stays the artist's.
+P11 (Session 4 hand-off), one of these per run:
+- enclosure=tight|loose: one closed box mesh around the scene, a Diffuse BSDF of the grey (0.21) in both material modes,
+  an occluder (never a target). tight: the world bounding box of every occluder (after the removals above), grown by
+  2 cm on each side; loose: that bounding box grown on each side by half its own size on that axis. Both boxes are
+  checked (every occluder and portal vertex inside, no triangle of the scene overlapping a box face) into
+  enclosure.json; mode=check only builds and checks them, without baking.
+- fill=<v>: the world a uniform grey <v> instead of black in the passes whose world is black (0: Session 2).
 Each pass is one DIFFUSE (colour off) or AO bake of every target; each target's image is pre-filled with -1 (margin 0)
 so unbaked texels stay negative. Writes <target>_<pass>.npy (H, W, 3 float32, row 0 = bottom), a 16-bit PNG of each
 and times.json; holes.json for mode=holes.
@@ -71,7 +79,7 @@ PASSES = {
 
 def parse_args():
     args = dict(mode='bake', passes='D', targets='a,b,c,d,e', px='256', samples='256', rays='4000', save='',
-                textures=TEXTURES)
+                textures=TEXTURES, enclosure='', fill='0')
     for a in sys.argv[sys.argv.index('--') + 1:]:
         k, v = a.split('=', 1)
         args[k] = v
@@ -369,10 +377,9 @@ def _cosine_dir(n, rng):
     return (b1 * (r * math.cos(phi)) + b2 * (r * math.sin(phi)) + n * math.sqrt(max(0.0, 1 - u1))).normalized()
 
 
-def holes(scene, cats, portal, targets, rays, out):
-    """Rays from the targets (cosine-weighted), through the occluders and the portals: the first segment, and a
-    walk of up to 8 diffuse bounces (geometry only, no absorption). A ray that hits nothing has left the scene
-    without passing a window."""
+def scene_geometry(cats, portal):
+    """World-space vertices (float64) and triangles of the occluders and the portal mesh, evaluated, instances
+    included, and each triangle's owner (the original object's name)."""
     dg = bpy.context.evaluated_depsgraph_get()
     verts, tris, owner = [], [], []
     n_v = 0
@@ -398,9 +405,102 @@ def holes(scene, cats, portal, targets, rays, out):
         tris.append(t.reshape(-1, 3) + n_v)
         owner.extend([orig.name] * nt)
         n_v += nv
-    V = np.concatenate(verts)
-    T = np.concatenate(tris)
-    owner = np.array(owner)
+    return np.concatenate(verts), np.concatenate(tris), np.array(owner)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# P11: the enclosure
+# ---------------------------------------------------------------------------------------------------------------------
+
+BOX_FACES = ((0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3))
+
+
+def box_corners(lo, hi):
+    return [(float(x), float(y), float(z)) for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])]
+
+
+def box_material():
+    """The enclosure's material: a Diffuse BSDF of the grey in both material modes (no LO_SWITCH)."""
+    mat = bpy.data.materials.new('LO_ENCLOSURE')
+    mat.use_nodes = True
+    nt = mat.node_tree
+    for n in list(nt.nodes):
+        nt.nodes.remove(n)
+    out = nt.nodes.new('ShaderNodeOutputMaterial')
+    d = nt.nodes.new('ShaderNodeBsdfDiffuse')
+    d.inputs['Color'].default_value = (GREY, GREY, GREY, 1.0)
+    nt.links.new(d.outputs[0], out.inputs['Surface'])
+    return mat
+
+
+def check_box(V, vert_portal, bvh, lo, hi):
+    """Every vertex strictly inside the box (the smallest clearance to its faces, occluders and portals apart) and the
+    scene's triangles overlapping one of the box's faces (BVH overlap)."""
+    clear = np.minimum(V - lo, hi - V).min(axis=1)
+    tris = []
+    for f in BOX_FACES:
+        tris += [(f[0], f[1], f[2]), (f[0], f[2], f[3])]
+    box = BVHTree.FromPolygons(box_corners(lo, hi), tris, all_triangles=True)
+    pairs = bvh.overlap(box)
+    return dict(min=[float(x) for x in lo], max=[float(x) for x in hi], size=[float(x) for x in hi - lo],
+                vertices_outside=int((clear <= 0).sum()),
+                min_clearance_occluders=float(clear[~vert_portal].min()),
+                min_clearance_portals=float(clear[vert_portal].min()) if vert_portal.any() else None,
+                overlapping_triangles=len({p[0] for p in pairs}))
+
+
+def build_enclosure(scene, cats, portal, kind, out):
+    """P11 (a): the tight or loose box (see the module's doc), both checked; returns the box object (None for '')."""
+    t0 = time.time()
+    V, T, owner = scene_geometry(cats, portal)
+    tri_portal = owner == portal.name
+    vert_portal = np.zeros(len(V), dtype=bool)
+    vert_portal[T[tri_portal].ravel()] = True
+    used = np.zeros(len(V), dtype=bool)
+    used[T.ravel()] = True
+    occ_v = V[used & ~vert_portal]
+    lo, hi = occ_v.min(0), occ_v.max(0)
+    size = hi - lo
+    boxes = {'tight': (lo - 0.02, hi + 0.02), 'loose': (lo - size / 2, hi + size / 2)}
+    bvh = BVHTree.FromPolygons(V.tolist(), T.tolist(), all_triangles=True)
+    res = dict(occluder_bounds=dict(min=lo.tolist(), max=hi.tolist(), size=size.tolist()),
+               triangles=int(len(T)), portal_triangles=int(tri_portal.sum()),
+               vertices_checked=int(used.sum()), portal_vertices=int((used & vert_portal).sum()))
+    for name, (blo, bhi) in boxes.items():
+        res[name] = check_box(V[used], vert_portal[used], bvh, blo, bhi)
+        lc.log(f'enclosure {name}: {res[name]}')
+    # a control of the check itself: a box 5 cm inside the occluders' bounds must fail it
+    res['control_shrunk_5cm'] = check_box(V[used], vert_portal[used], bvh, lo + 0.05, hi - 0.05)
+    lc.log(f"enclosure control: {res['control_shrunk_5cm']}")
+    obj = None
+    if kind:
+        blo, bhi = boxes[kind]
+        me = bpy.data.meshes.new('LO_ENCLOSURE')
+        me.from_pydata(box_corners(blo, bhi), [], BOX_FACES)
+        me.update()
+        c = Vector(((blo + bhi) / 2).tolist())
+        bm = bmesh.new()
+        bm.from_mesh(me)
+        bm.normal_update()
+        bmesh.ops.reverse_faces(bm, faces=[f for f in bm.faces if f.normal.dot(c - f.calc_center_median()) < 0])
+        bm.to_mesh(me)
+        bm.free()
+        me.materials.append(box_material())
+        obj = bpy.data.objects.new('LO_ENCLOSURE', me)
+        scene.collection.objects.link(obj)
+        res['used'] = kind
+        res['faces_inward'] = all(p.normal.dot(c - p.center) > 0 for p in me.polygons)
+    res['seconds'] = round(time.time() - t0, 1)
+    with open(os.path.join(out, 'enclosure.json'), 'w', encoding='utf-8') as f:
+        json.dump(res, f, indent=1)
+    return obj
+
+
+def holes(scene, cats, portal, targets, rays, out):
+    """Rays from the targets (cosine-weighted), through the occluders and the portals: the first segment, and a
+    walk of up to 8 diffuse bounces (geometry only, no absorption). A ray that hits nothing has left the scene
+    without passing a window."""
+    V, T, owner = scene_geometry(cats, portal)
     lc.log(f'holes: BVH of {len(T)} triangles')
     t0 = time.time()
     bvh = BVHTree.FromPolygons(V.tolist(), T.tolist(), all_triangles=True)
@@ -484,7 +584,7 @@ def holes(scene, cats, portal, targets, rays, out):
 # Step 5: bakes
 # ---------------------------------------------------------------------------------------------------------------------
 
-def run_passes(scene, portal, targets, passes, samples, out, ao_distance):
+def run_passes(scene, portal, targets, passes, samples, out, ao_distance, fill=0.0):
     times_path = os.path.join(out, 'times.json')
     times = {}
     if os.path.exists(times_path):
@@ -493,7 +593,7 @@ def run_passes(scene, portal, targets, passes, samples, out, ao_distance):
     objs = [o for o, _img in targets.values()]
     for name in passes:
         kind, lights, real, bounces, seed, world, portals = PASSES[name]
-        lc.set_world(scene, world)
+        lc.set_world(scene, fill if world == 0.0 else world)  # P11 (b): the fill instead of the black world
         scene.world.light_settings.distance = ao_distance
         portal.hide_render = not portals
         set_switch(float(real))
@@ -508,7 +608,7 @@ def run_passes(scene, portal, targets, passes, samples, out, ao_distance):
             grey = np.allclose(a[:, :, 0], a[:, :, 1]) and np.allclose(a[:, :, 0], a[:, :, 2])
             lc.write_png(os.path.join(out, f'{k}_{name}.png'), a[:, :, 0] if grey else a, bits=16)
         times[name] = dict(seconds=round(dt, 2), targets=sorted(targets), samples=samples, bounces=bounces,
-                           seed=seed, px=int(targets[sorted(targets)[0]][1].size[0]))
+                           seed=seed, fill=fill if world == 0.0 else None, px=int(targets[sorted(targets)[0]][1].size[0]))
         lc.log(f'pass {name}: {dt:.1f} s')
         with open(times_path, 'w', encoding='utf-8') as f:
             json.dump(times, f, indent=1)
@@ -527,7 +627,16 @@ def main():
         ao_distance = round(float(sp['fss_ao_bake']['distance']), 4)
     device = lc.setup_cycles(scene, samples=int(args['samples']))
     cats, portal, targets, info = prepare(scene, keys, px, args['textures'])
-    info.update(device=device, ao_distance=ao_distance, targets={k: TARGETS[k] for k in keys})
+    fill = float(args['fill'])
+    if args['enclosure'] not in ('', 'tight', 'loose'):
+        raise RuntimeError(f"enclosure={args['enclosure']}: tight or loose")
+    if args['enclosure'] and fill != 0.0:
+        raise RuntimeError('enclosure and fill: only one of them per run')
+    box = None
+    if args['enclosure'] or args['mode'] == 'check':
+        box = build_enclosure(scene, cats, portal, args['enclosure'], out)
+    info.update(device=device, ao_distance=ao_distance, targets={k: TARGETS[k] for k in keys},
+                enclosure=args['enclosure'] or None, enclosure_object=box.name if box else None, fill=fill)
     with open(os.path.join(out, 'prepare.json'), 'w', encoding='utf-8') as f:
         json.dump(info, f, indent=1)
     if args['save']:
@@ -537,10 +646,12 @@ def main():
         bpy.ops.wm.save_as_mainfile(filepath=save, copy=True, compress=False)
         lc.log(f'saved {save}')
     if args['mode'] == 'holes':
+        if box is not None or fill != 0.0:
+            raise RuntimeError('mode=holes: without enclosure and fill')
         holes(scene, cats, portal, targets, int(args['rays']), out)
-    else:
+    elif args['mode'] == 'bake':
         run_passes(scene, portal, targets, [p for p in args['passes'].split(',') if p], int(args['samples']), out,
-                   ao_distance)
+                   ao_distance, fill)
     lc.log('done')
 
 
