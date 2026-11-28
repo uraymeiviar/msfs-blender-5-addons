@@ -220,6 +220,21 @@ forks do, not that a single FSS feature works.
 - **Decision:** Asobo design
 - **Test:** harness: case vertex_data
 
+### EXP-020: Armature below an animated bone
+
+- **Status:** implemented
+- **Requirement:** With Rest Position Armature on (the MSFS 2024 exports), an armature placed below a bone of another
+  armature (parented to the bone, or to an object below it) exports at its rest-pose world, consistently: every
+  skinned mesh of it has jointWorld x inverse bind matrix = identity at the exported rest pose, so MSFS deforms it as
+  Blender does, whatever the parent bone's pose at the export frame; its bones' rest TRS come from the armature's rest
+  world once; its skinned mesh nodes and an object parented to one of its bones sit at their rest-pose worlds.
+  Armatures not below a bone export as before. Not covered: leaf bones (`export_leaf_bone`, off in the MSFS exports).
+- **Decision:** asked by the maintainer (exporter conversion journal, Session 20); the E2 yoke checklist rig is the case
+- **Test:** `tests/test_nested_armature_bind.py`; harness (unchanged output on all six cases)
+- **Code:** `io/exp/gltf_exporter_patches.py` (region "inverse bind matrices of an armature below a bone"; patches the
+  Khronos `skins.__gather_inverse_bind_matrices` and `VExportTree.recursive_node_traverse`, and Asobo's
+  `MSFS2024_NodeUtils.gather_gltf2_node_transform`)
+
 ## Workflow
 
 ### EXP-010: Asobo export workflow hidden

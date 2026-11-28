@@ -123,6 +123,10 @@ The MSFS 2024 multi-exporter (used by MSFS 2024 deploys) does this for you:
 - **NLA tweak mode:** objects left in NLA tweak mode are exported as if tweak mode were off; tweak mode is restored afterwards.
 - **Edit Mode and Pose Mode:** objects in these modes are switched to Object Mode for the export.
 
+## Armatures Below an Animated Bone
+
+A skinned armature may sit below a bone of another armature, for example a checklist rig parented to a yoke bone. The MSFS 2024 export writes it at its rest pose and its skinned meshes with matching bind matrices, so MSFS bends them as Blender does, whatever pose the parent bone has at the frame the export runs on. An object parented to one of its bones also keeps its place. Simpler to animate and to check is still one armature: the child bones moved into the parent armature under that bone.
+
 ## Texture Folder and Texture XMLs (MSFS 2024)
 
 MSFS 2024 compiles a texture into the package only when two things hold: the glTF points at the PNG where it really is (a path from the glTF's folder, such as `../texture/panel_albd.png`), and a texture XML (`panel_albd.png.xml`) sits beside that PNG. The XML tells the package tool the texture's slot (base color, normal, ...) and its flags. Without both, the texture is left out of the package and does not load in the simulator.

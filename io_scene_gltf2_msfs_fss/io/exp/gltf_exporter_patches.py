@@ -641,6 +641,142 @@ def msfs_get_detail_normal_tex_config(self, blend_mask_texture_index=-1):
 # endregion
 
 
+# region FSS: inverse bind matrices of an armature below a bone
+# With Rest Position Armature (always on for MSFS), the Khronos tree writes an object parented to a bone, and
+# everything below it, at its rest-pose world (VExportTree: _rest @ _delta, original_matrix_world keeps the posed one).
+# skins.__gather_inverse_bind_matrices still takes the armature object's evaluated matrix_world, which carries the
+# parent bone's pose at the export frame. For an armature nested under an animated bone (E2 yoke checklist under
+# BONE_YOKE_ROLL_PILOT, frame 0 = yoke rolled 37 deg) jointWorld x IBM is then not the identity at the exported rest
+# pose: MSFS and Glider deform the mesh against the exported bones and tear it, Blender (edit-bone rest) does not.
+# The armature world here is the tree's corrected one, re-expressed without a collection-instance offset as the
+# original was; armatures the tree did not correct keep the original function (identical output).
+# The tree also corrects the bones of such an armature twice: recursive_node_traverse passes the delta flag on to
+# them, so a bone already built from the corrected armature world (armature @ bone.matrix_local) gets the
+# posed-to-rest delta again. Only the root bones' locals show it (children sit under a parent with the same error).
+# Bones never need the delta, so it stops at them.
+# An object parented to a bone of such an armature takes its delta from `armature @ bone.matrix`, with the corrected
+# armature world where the posed one belongs; the doubled bones cancelled that only while the bone was at rest.
+# After the object (and everything below it) is built, it is moved by the difference.
+# The traverse wrapper is installed once and keeps the original and its on/off switch on the class: gltf_log_names
+# wraps the same method, and either may be unregistered first.
+# Asobo's gather_gltf2_node_transform (skinned nodes get a TRS for MSFS) stores the object's posed matrix_world on
+# the node after computing its local, and gltf_hooks._gather_nodes_transforms visits a node more than once: the
+# second visit measured the mesh with the posed world against the rest-corrected armature (E2: the yoke roll baked
+# into CHECKLIST_YOKE_01's TRS, 16 cm off). A node the tree corrected keeps the tree's world.
+_skins = None
+_original_gather_inverse_bind_matrices = None
+_tree_class = None
+_node_utils = None
+_original_gather_gltf2_node_transform = None
+
+
+def msfs_gather_gltf2_node_transform(blender_object, scene_vexport_nodes_copy, msfs_export_settings, vtree):
+    vnode = scene_vexport_nodes_copy.get(blender_object)
+    corrected = vnode is not None and getattr(vnode, "original_matrix_world", None) is not None
+    tree_world = vnode.matrix_world if corrected else None
+    transform = _original_gather_gltf2_node_transform(blender_object, scene_vexport_nodes_copy, msfs_export_settings,
+                                                      vtree)
+    if corrected and vnode.matrix_world is not tree_world and             vnode.matrix_world == blender_object.matrix_world:
+        vnode.matrix_world = tree_world
+    return transform
+
+
+def _move_subtree(tree, uuid, correction):
+    stack = [uuid]
+    while stack:
+        vnode = tree.nodes[stack.pop()]
+        vnode.matrix_world = correction @ vnode.matrix_world
+        stack.extend(vnode.children)
+
+
+def _correct_object_on_bone(tree, parent_uuid, blender_object):
+    parent = tree.nodes[parent_uuid]
+    if parent.blender_type != parent.BONE or not parent.children:
+        return
+    armature = tree.nodes[parent.armature]
+    posed_armature = getattr(armature, "original_matrix_world", None)
+    vnode = tree.nodes[parent.children[-1]]
+    if posed_armature is None or vnode.blender_object is not blender_object             or getattr(vnode, "original_matrix_world", None) is None:
+        return
+    pose_bone = parent.blender_bone
+    rest = armature.matrix_world @ pose_bone.bone.matrix_local @ tree.axis_basis_change
+    pose_used = armature.matrix_world @ pose_bone.matrix @ tree.axis_basis_change
+    pose_true = posed_armature @ pose_bone.matrix @ tree.axis_basis_change
+    _move_subtree(tree, vnode.uuid, rest @ pose_true.inverted_safe() @ pose_used @ rest.inverted_safe())
+
+
+def msfs_recursive_node_traverse(self, blender_object, blender_bone, parent_uuid, parent_coll_matrix_world, delta,
+                                 *args, **kwargs):
+    original = type(self)._fss_original_recursive_node_traverse
+    if not type(self)._fss_nested_armature_patch or self.export_settings.get('gltf_rest_position_armature') is not True:
+        return original(self, blender_object, blender_bone, parent_uuid, parent_coll_matrix_world, delta,
+                        *args, **kwargs)
+    if blender_bone is not None:
+        delta = False
+    result = original(self, blender_object, blender_bone, parent_uuid, parent_coll_matrix_world, delta,
+                      *args, **kwargs)
+    if blender_bone is None and blender_object is not None and parent_uuid is not None:
+        _correct_object_on_bone(self, parent_uuid, blender_object)
+    return result
+
+
+def _rest_armature_world(vnode, blender_armature_object):
+    posed = getattr(vnode, "original_matrix_world", None)
+    if posed is None or vnode.matrix_world is None:
+        return None
+    return blender_armature_object.matrix_world @ posed.inverted_safe() @ vnode.matrix_world
+
+
+def msfs_gather_inverse_bind_matrices(armature_uuid, export_settings):
+    vtree = export_settings['vtree']
+    vnode = vtree.nodes[armature_uuid]
+    blender_armature_object = vnode.blender_object
+    armature_world = None
+    if export_settings.get('gltf_rest_position_armature', False) is True:
+        armature_world = _rest_armature_world(vnode, blender_armature_object)
+    if armature_world is None:
+        return _original_gather_inverse_bind_matrices(armature_uuid, export_settings)
+
+    mathutils = _skins.mathutils
+    axis_basis_change = mathutils.Matrix.Identity(4)
+    if export_settings['gltf_yup']:
+        axis_basis_change = mathutils.Matrix(
+            ((1.0, 0.0, 0.0, 0.0), (0.0, 0.0, 1.0, 0.0), (0.0, -1.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0)))
+
+    # Read by the neutral bone (VExportTree.add_neutral_bones) for its own inverse bind matrix.
+    vnode.matrix_world_armature = armature_world.copy()
+
+    matrices = []
+    for b in vtree.get_all_bones(armature_uuid):
+        bone_vnode = vtree.nodes[b]
+        if bone_vnode.leaf_reference is None:
+            bone = blender_armature_object.pose.bones[bone_vnode.blender_bone.name]
+            bind = armature_world @ bone.bone.matrix_local
+        else:
+            bind = armature_world @ vtree.nodes[bone_vnode.leaf_reference].matrix_world_tail
+        matrices.append((axis_basis_change @ bind).inverted_safe())
+
+    inverse_matrices = []
+    for matrix in matrices:
+        for column in range(0, 4):
+            for row in range(0, 4):
+                inverse_matrices.append(matrix[row][column])
+
+    constants = _skins.gltf2_io_constants
+    binary_data = _skins.gltf2_io_binary_data.BinaryData.from_list(inverse_matrices, constants.ComponentType.Float)
+    return _skins.gltf2_blender_gather_accessors.gather_accessor(
+        binary_data,
+        constants.ComponentType.Float,
+        len(inverse_matrices) // constants.DataType.num_elements(constants.DataType.Mat4),
+        None,
+        None,
+        constants.DataType.Mat4,
+        None,
+        export_settings
+    )
+# endregion
+
+
 _original_export_execute = None
 
 
@@ -747,6 +883,25 @@ def register():
         _original_gather_mesh = getattr(_nodes, "__gather_mesh")
         setattr(_nodes, "__gather_mesh", msfs_gather_mesh)
 
+    global _original_gather_inverse_bind_matrices
+    global _skins
+    if bpy.app.version >= (4, 5, 0):
+        from io_scene_gltf2.blender.exp import skins as _skins
+        _original_gather_inverse_bind_matrices = getattr(_skins, "__gather_inverse_bind_matrices")
+        setattr(_skins, "__gather_inverse_bind_matrices", msfs_gather_inverse_bind_matrices)
+        global _tree_class
+        from io_scene_gltf2.blender.exp.tree import VExportTree as _tree_class
+        if getattr(_tree_class, "_fss_original_recursive_node_traverse", None) is None:
+            _tree_class._fss_original_recursive_node_traverse = _tree_class.recursive_node_traverse
+            _tree_class.recursive_node_traverse = msfs_recursive_node_traverse
+        _tree_class._fss_nested_armature_patch = True
+        global _node_utils
+        global _original_gather_gltf2_node_transform
+        from io_scene_gltf2_msfs_fss.io.com.msfs_nodes_utils import MSFS2024_NodeUtils as _node_utils
+        if _original_gather_gltf2_node_transform is None:
+            _original_gather_gltf2_node_transform = _node_utils.gather_gltf2_node_transform
+        _node_utils.gather_gltf2_node_transform = staticmethod(msfs_gather_gltf2_node_transform)
+
     # 'finalize_images' function can trigger a permission error when "live asset reloading" is enabled.
     if bpy.app.version >= (4, 5, 0):
         from io_scene_gltf2.blender.exp.exporter import GlTF2Exporter
@@ -814,6 +969,12 @@ def unregister():
         to_reload.append(primitive_extract)
     if _nodes is not None:
         to_reload.append(_nodes)
+    if _skins is not None:
+        to_reload.append(_skins)
+    if _tree_class is not None:
+        _tree_class._fss_nested_armature_patch = False
+    if _node_utils is not None and _original_gather_gltf2_node_transform is not None:
+        _node_utils.gather_gltf2_node_transform = staticmethod(_original_gather_gltf2_node_transform)
 
     # Reload patched modules to undo patch - Texture permission error patch
     gltf2_blender_gltf2_exporter = None
