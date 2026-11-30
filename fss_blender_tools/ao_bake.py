@@ -370,6 +370,30 @@ class FSS_AOBakeSettings(bpy.types.PropertyGroup):
     apply_emis: bpy.props.BoolProperty(name="Emissive", default=False,
                                        description="Run writes the emissive masters where Texture Target's Emissive "
                                        "says: the emissive texture, or <material>.emissive.png")
+    # light-occlusion journal decision 16 (P15 to P18): the LO and GI bakes, Cycles only, the light coming in through
+    # the Light Portals
+    bake_lo: bpy.props.BoolProperty(name="LO", default=False,
+                                    description="Run bakes the selected objects' LO: how much of the light coming "
+                                    "in through the Light Portals reaches each texel, with its bounces (grey)")
+    bake_gi: bpy.props.BoolProperty(name="GI", default=False,
+                                    description="Run bakes the selected objects' GI: the colour the bounced light "
+                                    "takes from the surfaces it comes from (a tint)")
+    lo_bounce: bpy.props.EnumProperty(name="Bounce Surfaces", default='SURFACE', items=[
+        ('SURFACE', 'Surface Colour', "The light bounces off each surface's own colour"),
+        ('GREY', 'Grey', "The LO bounces off every surface as the Grey value; the GI still takes the surfaces' "
+         "colours")], description="What the light of the LO bake bounces off")
+    lo_grey: bpy.props.FloatProperty(name="Grey", default=0.21, min=0.0, max=0.9, precision=2,
+                                     description="The surfaces' grey with Bounce Surfaces Grey (and of a surface "
+                                     "without a Principled BSDF)")
+    lo_bounces: bpy.props.IntProperty(name="Bounces", default=8, min=0, soft_min=1, max=32,
+                                      description="How many times the light of the LO and GI bakes bounces")
+    lo_samples: bpy.props.IntProperty(name="LO Samples", default=1024, min=1, soft_max=4096,
+                                      description="Cycles samples per LO master pixel")
+    lo_density: bpy.props.EnumProperty(name="LO Density", default='4', items=[
+        ('2', '1/2', "The LO and GI masters at half the AO master's density"),
+        ('4', '1/4', "The LO and GI masters at a quarter of the AO master's density (the texture's own)"),
+        ('8', '1/8', "The LO and GI masters at an eighth of the AO master's density")],
+        description="The density of the LO and GI masters, a fraction of the AO master's")
     samples: bpy.props.IntProperty(name="Samples", default=256, min=1, soft_max=1024,
                                    description="Cycles samples per master pixel")
     channel_samples: bpy.props.IntProperty(name="Channel Samples", default=64, min=1, soft_max=256,
@@ -468,6 +492,9 @@ class FSS_AOBakeSettings(bpy.types.PropertyGroup):
                                                items=preview.RESOLUTION_ITEMS,
                                                description="The size of the preview images, independent of the "
                                                "textures' size")
+    preview_gi_strength: bpy.props.FloatProperty(name="GI Strength", default=0.25, min=0.0, max=1.0,
+                                                 description="How strongly Albedo + GI tints the albedo with the GI "
+                                                 "(the preview only)")  # light-occlusion journal P19
 
 
 OBJECT_OCCLUDERS = [
@@ -1117,7 +1144,8 @@ def run_problems(context):
     """Decision 75: why Run cannot start, as short lines (empty: it can)."""
     s = context.scene.fss_ao_bake
     lines = []
-    if not (s.bake_ao or s.curvature or s.apply_ao or s.apply_cm or bake_groups(s) or apply_groups(s)):
+    if not (s.bake_ao or s.curvature or s.apply_ao or s.apply_cm or bake_groups(s) or apply_groups(s)
+            or store.lo_layers_wanted(s)):  # light-occlusion journal decision 16
         lines.append('Tick what to run')
     if not context.selected_objects:
         lines.append('Select the objects to run')
@@ -1206,7 +1234,7 @@ class FSS_OT_AORun(bpy.types.Operator):
 
     def execute(self, context):
         s = context.scene.fss_ao_bake
-        bake = s.bake_ao or s.curvature or bool(bake_groups(s))
+        bake = s.bake_ao or s.curvature or bool(bake_groups(s)) or bool(store.lo_layers_wanted(s))
         apply = s.apply_ao or s.apply_cm or bool(apply_groups(s))
         if apply and store._state['refreshed'] is None:
             store.refresh(context)
@@ -1289,20 +1317,22 @@ class FSS_OT_AOBakeStart(bpy.types.Operator):
         items = store._state['items']
         s = context.scene.fss_ao_bake
         groups = bake_groups(s)  # decision 79: the material channels
-        if not (s.bake_ao or s.curvature or groups):
+        lo_groups = store.lo_layers_wanted(s)  # light-occlusion journal decision 16
+        if not (s.bake_ao or s.curvature or groups or lo_groups):
             self.report({'WARNING'}, 'AO Bake: tick AO, CM or both')
             return {'CANCELLED'}
         dn_opts = store.denoise_opts(context.scene)
-        channels = {}
+        channels, lo = {}, {}
         if self.scope == 'AUTO':
             what, needs_ao = store.bake_auto(store.items_for_objects(context.selected_objects), s.bake_ao,
-                                             s.curvature, dn_opts, groups, channels)
+                                             s.curvature, dn_opts, groups, channels, lo_groups, lo)
         else:
             sel = self.scope == 'SELECTED'
             cands = (store.items_for_objects(context.selected_objects) if sel else
                      [st for st, it in sorted(items.items(), key=lambda kv: kv[1]['name'])])
             what, needs_ao = store.bake_choice(cands, s.bake_ao, s.curvature, sel, dn_opts)
             channels = store.channel_choice(cands, groups, sel)  # decision 80
+            lo = store.lo_choice(cands, lo_groups, sel)
         for stem in channels:  # a master whose material channels alone are baked
             what.setdefault(stem, (False, False, False))
         stems = list(what)
@@ -1310,7 +1340,7 @@ class FSS_OT_AOBakeStart(bpy.types.Operator):
             self.report({'WARNING'}, f'AO Bake: {len(needs_ao)} object(s) need an AO bake before their curvature '
                         f'(no AO master, or its mesh changed): ' + ', '.join(needs_ao[:5])
                         + (' ...' if len(needs_ao) > 5 else ''))
-        if not stems:
+        if not stems and not lo:
             if not needs_ao:
                 self.report({'INFO'}, 'AO Bake: nothing to bake')
             return {'CANCELLED'}
@@ -1319,10 +1349,11 @@ class FSS_OT_AOBakeStart(bpy.types.Operator):
         baker_window = visible and s.baker != 'CYCLES' and native.available()[0]
         job = store.make_job(context, stems, self.test_delay, self.tile, self.test_tile_delay, what=what,
                              baker_window=baker_window, channels=channels,
-                             channel_objects=channel_copies(context, channels))
+                             channel_objects=channel_copies(context, channels), lo=lo)
         proc = store.start_bake(job, hidden=not visible or baker_window)
         st = _state(context)
-        st.running, st.n_done, st.n_total, st.current, st.report = True, 0, len(stems), '', ''
+        n_items = len(stems) + len(lo)  # light-occlusion journal decision 16: LO and GI as items of their own
+        st.running, st.n_done, st.n_total, st.current, st.report = True, 0, n_items, '', ''
         st.progress = 0.0
         st.tile = st.n_tiles = st.pose = st.n_poses = st.copy = st.n_copies = 0
         if self.wait:
@@ -1330,7 +1361,7 @@ class FSS_OT_AOBakeStart(bpy.types.Operator):
             finish_bake()
         elif not bpy.app.timers.is_registered(_poll_timer):
             bpy.app.timers.register(_poll_timer, first_interval=0.5)
-        self.report({'INFO'}, f'AO Bake: {len(stems)} masters in a second Blender')
+        self.report({'INFO'}, f'AO Bake: {n_items} masters in a second Blender')
         return {'FINISHED'}
 
 
@@ -1379,6 +1410,7 @@ class FSS_OT_AOBakeSelect(bpy.types.Operator):
             what, _needs = store.bake_choice(list(items), s.bake_ao, s.curvature, False,
                                              store.denoise_opts(context.scene))
             stems = set(what) | set(store.channel_choice(list(items), bake_groups(s), False))
+            stems |= set(store.lo_choice(list(items), store.lo_layers_wanted(s), False))  # light-occlusion d. 16
         else:
             grades = {'STALE': ('MESH', 'SURROUNDINGS'), 'MISSING': ('MISSING',)}[self.which]
             stems = {st for st, it in items.items() if it['grade'] in grades and not it.get('channels_only')}
@@ -2457,6 +2489,10 @@ def _draw_object(layout, context):
     for g, gr in ((item or {}).get('ch_grades') or {}).items():  # decision 79: the channels its master has
         box.label(text=f'{store.core.CHANNEL_NAMES[g]}: {store.GRADE_TEXT[gr]}',
                   icon='CHECKMARK' if gr == 'UP_TO_DATE' else 'ERROR')
+    for g, gr in ((item or {}).get('lo_grades') or {}).items():  # light-occlusion journal decision 16: once baked
+        if gr != 'MISSING':
+            box.label(text=f'{store.core.LO_NAMES[g]}: {store.GRADE_TEXT[gr]}',
+                      icon='CHECKMARK' if gr == 'UP_TO_DATE' else 'ERROR')
     if scene.fss_ao_bake.auto_distance:  # decision 51: shown only when it is the object's own, under Max Distance
         first = sorted(copies, key=lambda u: u.name)[0] if len(copies) > 1 else obj
         d = store.item_distance(first, scene)
@@ -2608,6 +2644,25 @@ class FSS_PT_AORun(bpy.types.Panel):
             cell.prop(s, apply_prop, text=f'Apply {name} to Texture ({n} objs, {sets})')
             if getattr(s, apply_prop):
                 changed |= stale
+        for g in store.core.LO_GROUPS:  # light-occlusion journal decision 16: no Apply yet (decision 14, step 3)
+            name = store.core.LO_NAMES[g]
+            grid.prop(s, f'bake_{g}', text=f'{name} Bake Selected ({n})')
+            cell = grid.row(align=True)
+            cell.enabled = False
+            cell.label(text=f'Apply {name}: not yet (Preview only)')
+        if s.bake_lo or s.bake_gi:  # the LO and GI settings (decision 16, P17)
+            col = layout.column(align=True)
+            row = col.row(align=True)
+            row.label(text='Bounce Surfaces')
+            row.prop(s, 'lo_bounce', expand=True)
+            col.prop(s, 'lo_grey')
+            col.prop(s, 'lo_bounces')
+            col.prop(s, 'lo_samples')
+            row = col.row(align=True)
+            row.label(text='LO Density')
+            row.prop(s, 'lo_density', expand=True)
+            if s.baker != 'CYCLES':
+                col.label(text='LO and GI bake with Cycles', icon='INFO')
         vc_on, cv_on = False, []
         for bake_prop, g in (('bake_ao', 'ao'), ('bake_albedo', 'albedo'), ('bake_rough', 'rough'),
                              ('bake_metal', 'metal'), ('bake_emis', 'emis')):  # decisions 88, 95: the sources

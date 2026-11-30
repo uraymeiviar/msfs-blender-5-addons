@@ -3,8 +3,13 @@ the file, the textures or the export.
 
 - Preview Selected: every texture set that holds a selected object, the whole set (all its objects' faces with
   masters), whether or not the set is ticked for Apply. Nothing is written, so the tick and the targets' write checks
-  do not apply. The layer (AO, Curvature, Albedo, Roughness, Metal, Emissive; only those whose masters exist) and the
-  resolution (512 to 4096) are scene settings (fss_ao_bake.preview_layer, preview_resolution).
+  do not apply. The layer (AO, Curvature, Albedo, Roughness, Metal, Emissive; LO, GI Tint, LO x AO and Albedo + GI
+  (decision 16, P19); only those whose masters exist) and the resolution (512 to 4096) are scene settings
+  (fss_ao_bake.preview_layer, preview_resolution).
+- LO and GI (light-occlusion journal decision 16, P19): LO as stored (grey, no exposure); GI Tint as stored (the tint
+  divided by its largest channel); LO x AO the product per texel of the two copies; Albedo + GI the albedo x (1 +
+  strength x (tint - 1)) in linear, the tint = the stored GI / its luminance, strength the preview-only GI Strength
+  (fss_ao_bake.preview_gi_strength). A composite's faces without a master of either layer are magenta.
 - The copy is Apply's: ao_bake_apply.apply_set_steps with a PreviewTarget, which keeps the rows a new separate file of
   the preview's size would get (the AO and the curvature greyscale, albedo and emissive in colour, roughness and metal
   grey) in memory. So AO Strength, Soften, the padding and the blended edge texels are applied as Apply applies them,
@@ -46,7 +51,12 @@ OUTPUT = 'ShaderNodeOutputMaterial'
 # (key, name, Apply's kind, number): the numbers keep a stored choice's meaning when the offered layers change; LO and
 # GI follow (decision 14)
 LAYERS = (('AO', 'AO', 'ao', 0), ('CURV', 'Curvature', 'curv', 1), ('ALBEDO', 'Albedo', 'albedo', 2),
-          ('ROUGH', 'Roughness', 'rough', 3), ('METAL', 'Metal', 'metal', 4), ('EMIS', 'Emissive', 'emis', 5))
+          ('ROUGH', 'Roughness', 'rough', 3), ('METAL', 'Metal', 'metal', 4), ('EMIS', 'Emissive', 'emis', 5),
+          ('LO', 'LO', 'lo', 6), ('GI', 'GI Tint', 'gi', 7), ('LO_AO', 'LO × AO', 'lo_ao', 8),
+          ('ALBEDO_GI', 'Albedo + GI', 'albedo_gi', 9))
+# P19: the layers made of two copies, per texel
+COMPOSITES = {'LO_AO': ('LO', 'AO'), 'ALBEDO_GI': ('ALBEDO', 'GI')}
+REC709 = np.array([0.2126, 0.7152, 0.0722])
 KINDS = {key: kind for key, _n, kind, _i in LAYERS}
 NAMES = {key: name for key, name, _k, _i in LAYERS}
 LAYER_OF_GROUP = {kind: key for key, _n, kind, _i in LAYERS}
@@ -72,8 +82,12 @@ def available_layers():
         for g, grade in (it.get('ch_grades') or {}).items():
             if grade != 'MISSING' and g in LAYER_OF_GROUP:
                 have.add(LAYER_OF_GROUP[g])
-        if len(have) == len(LAYERS):
+        for g, grade in (it.get('lo_grades') or {}).items():  # light-occlusion journal decision 16
+            if grade != 'MISSING' and g in LAYER_OF_GROUP:
+                have.add(LAYER_OF_GROUP[g])
+        if len(have) == len(LAYERS) - len(COMPOSITES):
             break
+    have |= {key for key, parts in COMPOSITES.items() if all(p in have for p in parts)}  # P19
     return [key for key, *_r in LAYERS if key in have]
 
 
@@ -121,25 +135,55 @@ def set_uv(material):
     return best, note
 
 
-def build(context, material, layer, size, ctx_cache=None):
-    """The preview of one texture set: dict(rows=uint16 (H, W, 3), the bottom row first, magenta on faces without a
-    master; missing (their pixel count), report, uv, note), or dict(error=...)."""
-    kind = KINDS[layer]
-    row = store._state['sets'].get(material.name)
-    if row is None:
-        return dict(error='not in the last Refresh (press Refresh)')
-    if kind in ('ao', 'curv') and row.get('channels_only'):  # auto-bake decision 110: no AO baked for it
-        return dict(error='its objects skip the AO bake: no AO or curvature')
+def _copy(context, material, kind, size, ctx_cache):
+    """One layer's copy into a PreviewTarget: (rows uint16 (H, W, 3) the bottom row first, missing mask, report) or
+    (None, None, report with its error)."""
     target = apply_mod.PreviewTarget(material, kind, size)
     rep = apply_mod._finish(apply_mod.apply_set_steps(context, material, kind=kind, ctx_cache=ctx_cache,
                                                       target=target))
     if rep.get('error'):
-        return dict(error=rep['error'])
+        return None, None, rep
     rows = target.rows[::-1]  # Blender's pixels: the bottom row first
     if rows.shape[2] == 1:
         rows = np.repeat(rows, 3, axis=2)
-    rows = np.ascontiguousarray(rows)
-    missing = target.missing
+    return np.ascontiguousarray(rows), target.missing, rep
+
+
+def composite(layer, parts, strength):
+    """P19: LO x AO, the product per texel; Albedo + GI, albedo x (1 + strength x (tint - 1)) in linear with the
+    tint = the stored GI / its luminance (neutral where it has none), sRGB-encoded again. parts: the copies' rows."""
+    if layer == 'LO_AO':
+        a, b = (p.astype(np.float64) / 65535.0 for p in parts)
+        return np.rint(np.clip(a * b, 0.0, 1.0) * 65535.0).astype(np.uint16)
+    alb = apply_mod.core.srgb_decode(parts[0].astype(np.float64) / 65535.0)
+    g = parts[1].astype(np.float64) / 65535.0
+    y = g @ REC709
+    tint = np.where((y > 0)[..., None], g / np.maximum(y, 1e-30)[..., None], 1.0)
+    out = apply_mod.core.srgb_encode(alb * (1.0 + float(strength) * (tint - 1.0)))
+    return np.rint(np.clip(out, 0.0, 1.0) * 65535.0).astype(np.uint16)
+
+
+def build(context, material, layer, size, ctx_cache=None):
+    """The preview of one texture set: dict(rows=uint16 (H, W, 3), the bottom row first, magenta on faces without a
+    master; missing (their pixel count), report, uv, note), or dict(error=...). A composite (P19) is made of its two
+    layers' copies."""
+    parts = COMPOSITES.get(layer, (layer,))
+    row = store._state['sets'].get(material.name)
+    if row is None:
+        return dict(error='not in the last Refresh (press Refresh)')
+    if any(KINDS[p] in ('ao', 'curv', 'lo', 'gi') for p in parts) and row.get('channels_only'):
+        return dict(error='its objects skip the AO bake: no AO or curvature')  # auto-bake decision 110: no AO
+    got = []
+    for p in parts:
+        rows, miss, rep = _copy(context, material, KINDS[p], size, ctx_cache)
+        if rows is None:
+            return dict(error=rep['error'])
+        got.append((rows, miss, rep))
+    rows, missing, rep = got[0]
+    if len(got) > 1:  # P19: a composite; magenta where either layer has no master
+        rows = composite(layer, [g[0] for g in got], context.scene.fss_ao_bake.preview_gi_strength)
+        for _r, miss, _rep in got[1:]:
+            missing = miss if missing is None else (missing if miss is None else missing | miss)
     n_missing = int(missing.sum()) if missing is not None else 0
     if n_missing:
         rows[missing] = MAGENTA
@@ -438,6 +482,8 @@ def draw(layout, context):
     row = box.row(align=True)
     row.prop(s, 'preview_layer', text='')
     row.prop(s, 'preview_resolution', text='')
+    if current_layer(s) == 'ALBEDO_GI':  # P19: preview only
+        box.prop(s, 'preview_gi_strength')
     box.operator('fss.ao_preview_update', icon='FILE_REFRESH')
     if not _state['on']:
         return

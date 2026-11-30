@@ -17,8 +17,12 @@ ANIMATED_PROP = "fss_animated_tags"  # scene: the tags of objects marked as anim
 WHOLE_PROP = "fss_whole_tags"  # scene: the tags of objects whose loose pieces the LOD export never drops one by one
 NO_TEXTURE_PROP = "fss_no_texture_tags"  # scene: the tags of objects that need no texture, for example gauge screens
 NO_EXPORT_PROP = "fss_no_export_tags"  # scene: the tags of objects that no export writes, with their children
+# light-occlusion journal decision 16: the openings the light of the LO and GI bakes comes in by, and decals (decisions
+# 10 to 12: no master of any layer, no AO cast, one-sided in LO and GI)
+LIGHT_PORTAL_PROP = "fss_light_portal_tags"
+DECAL_PROP = "fss_decal_tags"
 MARK_PROPS = (AO_NO_OCCLUDER_PROP, AO_SKIP_BAKE_PROP, INVISIBLE_PROP, ANIMATED_PROP, WHOLE_PROP, NO_TEXTURE_PROP,
-              NO_EXPORT_PROP)
+              NO_EXPORT_PROP, LIGHT_PORTAL_PROP, DECAL_PROP)
 
 
 def get_tags(obj) -> list:
@@ -131,6 +135,18 @@ def is_no_export(obj, scene) -> bool:
             return True
         obj = obj.parent
     return False
+
+
+def is_light_portal(obj, scene) -> bool:
+    """Light-occlusion journal decision 16: True when a tag of the object marks it as a Light Portal (the LO and GI
+    bakes' light comes in through it; it is neither baked nor an occluder)."""
+    return bool(set(get_tags(obj)).intersection(get_mark_tags(scene, LIGHT_PORTAL_PROP)))
+
+
+def is_decal(obj, scene) -> bool:
+    """Decision 10 of the light-occlusion journal: True when a tag of the object marks it as a decal (no master of any
+    layer, no AO cast; one-sided in LO and GI)."""
+    return bool(set(get_tags(obj)).intersection(get_mark_tags(scene, DECAL_PROP)))
 
 
 def is_whole(obj, scene) -> bool:
@@ -357,6 +373,34 @@ class FSS_OT_TagToggleNoExport(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class FSS_OT_TagToggleLightPortal(bpy.types.Operator):
+    bl_idname = 'fss.tag_toggle_light_portal'
+    bl_label = 'Light Portal Tag'
+    bl_description = ("Objects with this tag are the openings the light of the LO and GI bakes comes in by (the windows): "
+                      "they shine white from both sides. They get no master and never darken other objects")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    tag: bpy.props.StringProperty(name='Tag')
+
+    def execute(self, context):
+        _toggle_mark_tag(context.scene, LIGHT_PORTAL_PROP, self.tag)
+        return {'FINISHED'}
+
+
+class FSS_OT_TagToggleDecal(bpy.types.Operator):
+    bl_idname = 'fss.tag_toggle_decal'
+    bl_label = 'Decal Tag'
+    bl_description = ("Objects with this tag are decals: they get no master of any layer and cast no AO. In the LO and "
+                      "GI bakes their front shows their colour and alpha, their back lets all light through")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    tag: bpy.props.StringProperty(name='Tag')
+
+    def execute(self, context):
+        _toggle_mark_tag(context.scene, DECAL_PROP, self.tag)
+        return {'FINISHED'}
+
+
 class FSS_OT_TagRename(bpy.types.Operator):
     bl_idname = "fss.tag_rename"
     bl_label = "Rename Tag"
@@ -468,6 +512,8 @@ class FSS_PT_Tags(bpy.types.Panel):
             whole_tags = set(get_mark_tags(scene, WHOLE_PROP))
             no_texture_tags = set(get_mark_tags(scene, NO_TEXTURE_PROP))
             no_export_tags = set(get_mark_tags(scene, NO_EXPORT_PROP))
+            portal_tags = set(get_mark_tags(scene, LIGHT_PORTAL_PROP))
+            decal_tags = set(get_mark_tags(scene, DECAL_PROP))
             column = layout.column(align=True)
             for tag in sorted(counts):
                 skipped = tag in skip_tags
@@ -534,6 +580,10 @@ class FSS_PT_Tags(bpy.types.Panel):
                                     depress=tag in no_texture_tags).tag = tag
                 action_row.operator(FSS_OT_TagToggleNoExport.bl_idname, text="", icon='EXPORT',
                                     depress=tag in no_export_tags).tag = tag
+                action_row.operator(FSS_OT_TagToggleLightPortal.bl_idname, text="", icon='LIGHT_SUN',
+                                    depress=tag in portal_tags).tag = tag
+                action_row.operator(FSS_OT_TagToggleDecal.bl_idname, text="", icon='IMAGE_PLANE',
+                                    depress=tag in decal_tags).tag = tag
                 action_row.separator(factor=0.5)
                 action_row.operator(FSS_OT_TagDelete.bl_idname, text="", icon='TRASH').tag = tag
         else:
@@ -553,6 +603,8 @@ CLASSES = (
     FSS_OT_TagToggleWhole,
     FSS_OT_TagToggleNoTexture,
     FSS_OT_TagToggleNoExport,
+    FSS_OT_TagToggleLightPortal,
+    FSS_OT_TagToggleDecal,
     FSS_OT_TagRename,
     FSS_OT_TagDelete,
     FSS_PT_Tags,
@@ -571,9 +623,13 @@ def register():
     bpy.types.Scene.fss_whole_tags = bpy.props.StringProperty(name="Whole Mesh Tags")
     bpy.types.Scene.fss_no_texture_tags = bpy.props.StringProperty(name="No Texture Tags")
     bpy.types.Scene.fss_no_export_tags = bpy.props.StringProperty(name="No Export Tags")
+    bpy.types.Scene.fss_light_portal_tags = bpy.props.StringProperty(name="Light Portal Tags")
+    bpy.types.Scene.fss_decal_tags = bpy.props.StringProperty(name="Decal Tags")
 
 
 def unregister():
+    del bpy.types.Scene.fss_decal_tags
+    del bpy.types.Scene.fss_light_portal_tags
     del bpy.types.Scene.fss_no_export_tags
     del bpy.types.Scene.fss_no_texture_tags
     del bpy.types.Scene.fss_whole_tags

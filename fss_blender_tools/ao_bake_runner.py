@@ -177,7 +177,10 @@ def update_index(entry):
     index['schema'] = core.SCHEMA
     index['settings'] = dict(ao_distance=SET['ao_distance'], samples=SET['samples'], baker=BAKER,
                              optix_samples=OPTIX_SAMPLES, **core.method_settings())
-    index.setdefault('masters', {})[entry['key']] = entry
+    old = index.setdefault('masters', {}).get(entry['key'])
+    if old and old.get('lo') and 'lo' not in entry:  # light-occlusion journal: an AO or channel bake keeps the LO
+        entry['lo'] = old['lo']
+    index['masters'][entry['key']] = entry
     tmp = path + '.tmp'
     with open(tmp, 'w', encoding='utf-8') as f:
         json.dump(index, f, indent=1)
@@ -205,6 +208,13 @@ def setup_scene():
     scene.render.threads = int(SET['threads'])
     scene.world = bpy.data.worlds.new('FSS_AO_BAKE_WORLD')
     scene.world.light_settings.distance = float(SET['ao_distance'])
+    setup_device(scene)
+    return coll
+
+
+def setup_device(scene):
+    """Cycles' device of a bake scene: the GPU the Device setting asks for when there is one, else the CPU."""
+    cy = scene.cycles
     cy.device = 'CPU'
     try:
         prefs = bpy.context.preferences.addons['cycles'].preferences
@@ -228,7 +238,6 @@ def setup_scene():
                 log('device GPU asked, none found: CPU')
     except Exception as exc:  # noqa: BLE001
         log(f'device setup: {exc}; CPU')
-    return coll
 
 
 def build_mesh(name, positions, tris, corner_normals, uv_tc2=None):
@@ -2228,9 +2237,26 @@ def channel_item(item, coll, ao=False):
     return res
 
 
+_LO = {}
+
+
+def lo_module():
+    """The LO and GI bakes (light-occlusion journal decision 16), loaded by file path like the core."""
+    if 'mod' not in _LO:
+        spec = importlib.util.spec_from_file_location('_fss_ao_bake_lo', os.path.join(HERE, 'ao_bake_lo.py'))
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules['_fss_ao_bake_lo'] = mod
+        spec.loader.exec_module(mod)
+        mod.init(globals(), core)
+        _LO['mod'] = mod
+    return _LO['mod']
+
+
 def run_item(item, coll):
     """One job item (a generator, as bake_item): its AO (with curvature and denoise), or its curvature and denoise
-    alone, then its material channels (decision 79)."""
+    alone, then its material channels (decision 79); an LO item (layer 'LO'), its LO and GI."""
+    if item.get('layer') == 'LO':  # light-occlusion journal decision 16
+        return (yield from lo_module().lo_item(item))
     res = None
     vc_ao = item.get('ao', True) and 'ao' in VC  # decision 88: the AO from the vertex colour, not traced
     if item.get('ao', True) and not vc_ao:
@@ -2424,7 +2450,15 @@ def main():
     state.update(master_format='jxl', jxl_library=lib.version())
     log(f'masters as lossless JPEG XL (libjxl {lib.version()}, effort {lib.EFFORT})')
     _run['coll'] = setup_scene()
-    start_baker()
+    lo_items = sum(1 for it in ITEMS if it.get('layer') == 'LO')
+    if lo_items < len(ITEMS):
+        start_baker()
+    else:
+        state.update(baker='Cycles')
+    if lo_items:  # light-occlusion journal decision 16: Cycles only
+        log(f"LO and GI of {lo_items} master(s) by Cycles"
+            + (" (FSS OptiX bakes the AO only)" if BAKER != 'CYCLES' else '')
+            + f": {', '.join(f'{k} {v}' for k, v in (SET.get('lo') or {}).items())}")
     write_status()
     if bpy.app.background:
         while step():

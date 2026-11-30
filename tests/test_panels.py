@@ -1430,6 +1430,91 @@ def test_ao_preview_rows():
           f"while on: '{seen['on']}' and the notes; drawing wrote nothing)")
 
 
+def test_ao_lo_gi_rows():
+    """Light-occlusion journal decision 16: the Run grid's LO and GI rows after the channels' (Bake Selected with the
+    count; no Apply tick, a greyed line saying so); the LO and GI settings under the grid only while LO or GI is ticked
+    (Bounce Surfaces and LO Density expanded, Grey, Bounces, LO Samples; the Cycles note with another Baker); the
+    Object box's LO and GI grades once baked; the defaults of P17 and decision 16. Drawing writes nothing."""
+    from fss_blender_tools import ao_bake, ao_bake_store as store
+    s = bpy.context.scene.fss_ao_bake
+    assert (s.bake_lo, s.bake_gi, s.lo_bounce, round(s.lo_grey, 4), s.lo_bounces, s.lo_samples, s.lo_density) == (
+        False, False, 'SURFACE', 0.21, 8, 1024, '4')
+    assert s.bl_rna.properties['lo_bounces'].soft_min == 1 and s.bl_rna.properties['lo_bounces'].hard_max == 32
+    assert abs(s.bl_rna.properties['lo_grey'].hard_max - 0.9) < 1e-6
+    lo_props = ['lo_bounce', 'lo_grey', 'lo_bounces', 'lo_samples', 'lo_density']
+
+    def draw():
+        calls = []
+        bpy.types.FSS_PT_ao_run.draw(SimpleNamespace(layout=_Layout(calls)), bpy.context)
+        props = [(a[1], kw) for n, a, kw in calls if n == 'prop' and a[0] == s]
+        labels = [kw.get('text') for n, _a, kw in calls if n == 'label']
+        return calls, props, labels
+    keep = (s.baker,)
+    saved = dict(store._state)
+    counts = {a: len(getattr(bpy.data, a)) for a in ('materials', 'images', 'objects', 'meshes')}
+    seen = {}
+    try:
+        n = len(bpy.context.selected_objects)
+        s.baker = 'CYCLES'
+        _calls, props, labels = draw()
+        names = [p_ for p_, _kw in props]
+        i = names.index('bake_emis')
+        assert names[i + 1:i + 4] == ['apply_emis', 'bake_lo', 'bake_gi'], names[i:i + 4]
+        assert dict(props)['bake_lo']['text'] == f'LO Bake Selected ({n})', dict(props)['bake_lo']
+        assert dict(props)['bake_gi']['text'] == f'GI Bake Selected ({n})'
+        assert 'Apply LO: not yet (Preview only)' in labels and 'Apply GI: not yet (Preview only)' in labels, labels
+        assert not any(p_.startswith('apply_lo') or p_.startswith('apply_gi') for p_ in names)
+        assert not set(lo_props) & set(names), names
+        seen['rows'] = [dict(props)['bake_lo']['text'], 'Apply LO: not yet (Preview only)']
+        for tick in ('bake_lo', 'bake_gi'):
+            setattr(s, tick, True)
+            _calls, props, labels = draw()
+            names = [p_ for p_, _kw in props]
+            assert [p_ for p_ in names if p_ in lo_props] == lo_props, names
+            kw = dict(props)
+            assert kw['lo_bounce'].get('expand') and kw['lo_density'].get('expand'), kw
+            assert 'LO and GI bake with Cycles' not in labels
+            setattr(s, tick, False)
+        s.bake_lo, s.baker = True, 'AUTO'
+        _calls, _props, labels = draw()
+        assert 'LO and GI bake with Cycles' in labels, labels
+        s.bake_lo, s.baker = False, 'CYCLES'
+        seen['settings'] = lo_props
+        assert store.settings_dict(bpy.context.scene)['lo'] == dict(bounce='SURFACE', grey=0.21, bounces=8,
+                                                                    samples=1024, density=4)
+        # the Object box: the grades of the LO and GI once baked
+        me = bpy.data.meshes.new('PANEL_LO_MESH')
+        me.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
+        obj = bpy.data.objects.new('PANEL_LO', me)
+        bpy.context.scene.collection.objects.link(obj)
+        try:
+            _select([obj], obj)
+
+            def box_lines():
+                calls = []
+                ao_bake._draw_object(_Layout(calls), bpy.context)
+                return [kw.get('text') for n_, _a, kw in calls if n_ == 'label' and (kw.get('text') or '').split(':')[0]
+                        in ('LO', 'GI')]
+            store._state.update(items={'k': dict(users=['PANEL_LO'], lo_grades={'lo': 'MISSING', 'gi': 'MISSING'})},
+                                by_object={'PANEL_LO': 'k'})
+            assert box_lines() == [], box_lines()
+            store._state['items']['k']['lo_grades'] = {'lo': 'UP_TO_DATE', 'gi': 'SETTINGS'}
+            got = box_lines()
+            assert got == ['LO: up to date', 'GI: settings changed'], got
+            seen['box'] = got
+        finally:
+            bpy.data.objects.remove(obj)
+            bpy.data.meshes.remove(me)
+    finally:
+        (s.baker,) = keep
+        s.bake_lo = s.bake_gi = False
+        store._state.clear()
+        store._state.update(saved)
+    assert {a: len(getattr(bpy.data, a)) for a in counts} == counts
+    print(f"PASS: test_ao_lo_gi_rows (rows {seen['rows']}; settings {seen['settings']} while LO or GI is ticked, the "
+          f"Cycles note with Baker Auto; the Object box {seen['box']}; no datablock added)")
+
+
 def test_ao_texture_target_sections():
     """AO bake decisions 96 and 97: Texture Target draws an Albedo and an Emissive section, after AO and before
     Curvature Map, each only while its Apply tick is on: Target expanded; Separate File (the default) with Output
@@ -1540,6 +1625,7 @@ def main():
     test_ao_fetch_buttons()  # AO bake decision 93
     test_ao_texture_target_sections()  # AO bake decisions 96 and 97
     test_ao_preview_rows()  # light-occlusion journal decision 15
+    test_ao_lo_gi_rows()  # light-occlusion journal decision 16
     print("ALL TESTS PASSED")
 
 

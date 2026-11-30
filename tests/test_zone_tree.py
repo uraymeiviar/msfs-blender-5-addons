@@ -218,7 +218,7 @@ def test_tags_panel():
     assert 'PINNED' in known and 'UNPINNED' in known
 
     # Per row: rename before the name; merge, Keep, the two AO toggles, Invisible, Animated, Whole, No Texture, No
-    # Export, a gap, delete
+    # Export, Light Portal, Decal, a gap, delete
     order = [args[0] if name == 'operator' else name for name, args, _kwargs in calls
              if name in ('operator', 'separator', 'split')]
     row = order[len(order) - order[::-1].index('split'):]
@@ -228,7 +228,12 @@ def test_tags_panel():
                    tags.FSS_OT_TagToggleAOSkipBake.bl_idname, tags.FSS_OT_TagToggleInvisible.bl_idname,
                    tags.FSS_OT_TagToggleAnimated.bl_idname, tags.FSS_OT_TagToggleWhole.bl_idname,
                    tags.FSS_OT_TagToggleNoTexture.bl_idname,
-                   tags.FSS_OT_TagToggleNoExport.bl_idname, 'separator', tags.FSS_OT_TagDelete.bl_idname], row
+                   tags.FSS_OT_TagToggleNoExport.bl_idname, tags.FSS_OT_TagToggleLightPortal.bl_idname,
+                   tags.FSS_OT_TagToggleDecal.bl_idname, 'separator', tags.FSS_OT_TagDelete.bl_idname], row
+    # light-occlusion journal decision 16: Light Portal and Decal, icons Blender knows
+    assert all(kw['icon'] in bpy.types.UILayout.bl_rna.functions['operator'].parameters['icon'].enum_items
+               for kw in operators(calls, tags.FSS_OT_TagToggleLightPortal.bl_idname)
+               + operators(calls, tags.FSS_OT_TagToggleDecal.bl_idname))
 
     # The AO toggles start off and answer per object: each setting alone, and only for objects carrying the tag
     scene = bpy.context.scene

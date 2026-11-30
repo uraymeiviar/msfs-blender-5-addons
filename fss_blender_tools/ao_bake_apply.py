@@ -444,6 +444,11 @@ class PreviewTarget:
             self.layout = kind
             self.cols = (0,) if grey else CH_COLUMNS[kind]
             self.base = np.full((self.H, self.W, 1 if grey else 3), CH_NEW[kind], np.uint16)
+        elif kind in core.LO_KINDS:  # light-occlusion journal decision 16: LO grey, the GI tint in colour; white
+            grey = kind == 'lo'
+            self.layout = kind
+            self.cols = (0,) if grey else (0, 1, 2)
+            self.base = np.full((self.H, self.W, 1 if grey else 3), 65535, np.uint16)
         else:
             self.layout = 'GREY'
             self.base = None  # white (the curvature flat), made a band at a time, as a new greyscale file
@@ -472,6 +477,18 @@ def channel_problem(folder, stem, entry, kind, material, ev):
     if material.name in (c.get('skipped') or ()):
         return 'no Principled BSDF'
     if c.get('mesh_hash') != core.mesh_hash(ev):
+        return 'mesh changed'
+    return ''
+
+
+def lo_problem(folder, stem, entry, kind, ev):
+    """Light-occlusion journal decision 16: why a master's LO or GI is not shown on these faces ('' when it is):
+    missing; 'mesh changed' when baked for another mesh (shown anyway, as a channel)."""
+    lay = (((entry or {}).get('lo') or {}).get('layers') or {}).get(kind)
+    _img, mp, npz = core.master_paths(folder, stem, 'lo')
+    if not lay or not all(os.path.isfile(p) for p in core.lo_paths(folder, stem, kind) + [mp, npz]):
+        return 'missing'
+    if lay.get('mesh_hash') != core.mesh_hash(ev):
         return 'mesh changed'
     return ''
 
@@ -541,7 +558,8 @@ def _chan_open(folder, stem, kind, threads, extra=False):
     out = []
     try:
         opt = core.CHANNEL_EXTRA.get(kind, ()) if extra else ()
-        for comp in core.CHANNEL_KINDS[kind] + opt:
+        # light-occlusion journal decision 16: LO and GI (their images in the LO layout) the same way
+        for comp in (core.CHANNEL_KINDS.get(kind) or core.LO_KINDS[kind]) + opt:
             if comp in opt and not os.path.isfile(core.image_paths(folder, stem, comp)[0]):
                 continue
             m = core.open_master(folder, stem, kind=comp, threads=threads, map_page=f'.{comp}.mappage')
@@ -633,8 +651,11 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
     folder = store.bake_folder()
     settings = settings or material.fss_ao_apply
     curv = kind == 'curv'
-    chan = kind in core.CHANNEL_KINDS  # decision 82: a material channel
-    comps = core.CHANNEL_KINDS[kind] if chan else (kind,)
+    lo = kind in core.LO_KINDS  # light-occlusion journal decision 16: LO and GI, for the Preview only
+    if lo and not getattr(target, 'in_memory', False):
+        return dict(material=material.name, error='LO and GI are not applied to textures yet (Preview only)')
+    chan = kind in core.CHANNEL_KINDS or lo  # decision 82: a material channel (LO and GI copied as one)
+    comps = core.CHANNEL_KINDS[kind] if kind in core.CHANNEL_KINDS else core.LO_KINDS[kind] if lo else (kind,)
     if curv:
         settings = curvature_settings(settings, material)
     # decision 96: the albedo and emissive with their own padding
@@ -719,7 +740,8 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
         if mine and chan:  # decision 82: without an up-to-date master of the channel the faces keep their pixels
             report['faces'] += int(len(np.unique(ev['poly'][tri_ids])))
             entry = masters.get(stem)
-            why = channel_problem(folder, stem, entry, kind, material, ev)
+            why = (lo_problem(folder, stem, entry, kind, ev) if lo
+                   else channel_problem(folder, stem, entry, kind, material, ev))
             if why == 'mesh changed':  # decision 85: applied anyway, as the AO (decision 73)
                 report['mesh_changed'].append(item['name'])
                 why = ''
@@ -809,7 +831,8 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
             sel = in_set[src]
             uvpx = np.where(sel[:, None, None], uvpx, -1e6)
             tisl = np.zeros(len(tris), np.int64)
-            ck = (material.name, stem, W, H)  # decision 82: one copy_context for a set's channels at this size
+            # decision 82: one copy_context for a set's channels at this size (per layout: LO has its own)
+            ck = (material.name, stem, W, H) + (('lo',) if lo else ())
             ctx = ctx_cache.get(ck) if ctx_cache is not None and chan else None
             if ctx is None:
                 ctx = core.copy_context(pos_w, tris, uvpx, master, core.K_MIN, core.K_MAX)

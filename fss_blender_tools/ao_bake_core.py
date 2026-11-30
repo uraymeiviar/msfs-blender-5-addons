@@ -1570,6 +1570,7 @@ def denoise_master(folder, stem, pos, tris, cn, opts, threads=None, band=DN_BAND
 
 OIDN_GROUP_PX = 24
 OIDN_EDGE_PX = 4
+OIDN_HDR_PAD = 32  # light-occlusion journal: the LO bake's windows padded by this many edge pixels for OIDN
 OIDN_HALO = 128
 OIDN_WINDOW_PX = 8_000_000  # pixels of a window (its band and halo) at most
 OIDN_DEVICES = {'GPU': 0, 'CPU': 1}  # OIDN_DEVICE_TYPE_DEFAULT (the fastest it finds), OIDN_DEVICE_TYPE_CPU
@@ -1628,10 +1629,12 @@ def oidn_device(kind):
     raise RuntimeError('Open Image Denoise: no device could be made')
 
 
-def oidn_run(lib, dev, color, normal):
-    """OIDN's RT filter on one image: color (h, w) in 0..1, normal (h, w, 3); a white albedo. Returns (h, w)."""
-    h, w = color.shape
-    c3 = np.ascontiguousarray(np.repeat(color[..., None], 3, axis=2), np.float32)
+def oidn_run(lib, dev, color, normal, hdr=False):
+    """OIDN's RT filter on one image: color (h, w) in 0..1, normal (h, w, 3); a white albedo. Returns (h, w).
+    Light-occlusion journal (decision 16): color (h, w, 3) is filtered as a colour and returned (h, w, 3); hdr True for
+    values of any brightness (the light of the LO bake, far below 1 in deep spots)."""
+    h, w = color.shape[:2]
+    c3 = np.ascontiguousarray(color if color.ndim == 3 else np.repeat(color[..., None], 3, axis=2), np.float32)
     nbytes = c3.nbytes
     bufs = []
 
@@ -1649,7 +1652,7 @@ def oidn_run(lib, dev, color, normal):
         out = lib.oidnNewBuffer(dev, nbytes)
         bufs.append(out)
         lib.oidnSetFilterImage(f, b'output', out, 3, w, h, 0, 0, 0)
-        lib.oidnSetFilterBool(f, b'hdr', False)
+        lib.oidnSetFilterBool(f, b'hdr', bool(hdr))
         lib.oidnSetFilterBool(f, b'srgb', False)
         lib.oidnSetFilterBool(f, b'cleanAux', True)
         lib.oidnSetFilterInt(f, b'quality', 6)  # OIDN_QUALITY_HIGH
@@ -1664,7 +1667,7 @@ def oidn_run(lib, dev, color, normal):
         lib.oidnReleaseFilter(f)
         for b in bufs:
             lib.oidnReleaseBuffer(b)
-    return res[..., 0]
+    return res if color.ndim == 3 else res[..., 0]
 
 
 _SHIFTS = ((1, 0), (-1, 0), (0, 1), (0, -1))
@@ -1748,9 +1751,11 @@ def _push_pull(v, wgt):
     return np.where((wgt > 0)[..., None] if v.ndim == 3 else wgt > 0, v, up)
 
 
-def oidn_isolated(lib, dev, v0, nrm, isl, n_islands):
+def oidn_isolated(lib, dev, v0, nrm, isl, n_islands, hdr=False):
     """OIDN on a window with its islands isolated (see above): v0 (h, w) the AO, nrm (h, w, 3), isl (h, w) the island
-    of each face pixel (-1 none), n_islands the number of the master's islands. Returns (values, groups)."""
+    of each face pixel (-1 none), n_islands the number of the master's islands. Returns (values, groups).
+    Light-occlusion journal: v0 (h, w, 3) a colour (the LO bake's light), hdr as oidn_run."""
+    col = v0.ndim == 3
     out = v0.copy()
     if not (isl >= 0).any():
         return out, 0
@@ -1777,14 +1782,20 @@ def oidn_isolated(lib, dev, v0, nrm, isl, n_islands):
     for g in range(groups):
         lab = np.where((isl >= 0) & (color[np.maximum(isl, 0)] == g), isl, -1)
         sel = lab >= 0
-        vv = np.where(sel, v0, 0).astype(np.float32)
+        vv = np.where(sel[..., None] if col else sel, v0, 0).astype(np.float32)
         nn = np.where(sel[..., None], nrm, 0).astype(np.float32)
         lab2, (vv, nn) = _dilate_labels(lab, OIDN_EDGE_PX, (vv, nn))
         wgt = (lab2 >= 0).astype(np.float32)
-        vv = _push_pull(np.where(lab2 >= 0, vv, 0), wgt)
+        vv = _push_pull(np.where((lab2 >= 0)[..., None] if col else lab2 >= 0, vv, 0), wgt)
         nn = _push_pull(np.where((lab2 >= 0)[..., None], nn, 0), wgt)
         nn /= np.maximum(np.linalg.norm(nn, axis=2, keepdims=True), 1e-6)
-        res = oidn_run(lib, dev, vv, nn)
+        if hdr:  # light-occlusion journal: the window padded with its edge pixels, so no island meets its border
+            P_ = OIDN_HDR_PAD
+            pw = ((P_, P_), (P_, P_)) + (((0, 0),) if col else ())
+            res = oidn_run(lib, dev, np.pad(vv, pw, mode='edge'), np.pad(nn, ((P_, P_), (P_, P_), (0, 0)),
+                                                                          mode='edge'), hdr)[P_:-P_, P_:-P_]
+        else:
+            res = oidn_run(lib, dev, vv, nn)
         out[sel] = res[sel]
     return out, groups
 
@@ -2531,19 +2542,48 @@ def image_paths(folder, stem, kind='ao'):
 
 def master_paths(folder, stem, kind='ao'):
     """(image, map, npz) of a master; image is its .ao.jxl, or its .ao.png when only that exists (a master of 0.55, or
-    one baked without the JPEG XL library); kind 'curv': the curvature image of the same layout (decision 54)."""
+    one baked without the JPEG XL library); kind 'curv': the curvature image of the same layout (decision 54). A kind
+    of the LO layout (layout_of: LO, GI and their raw bake) has that layout's .lo.map and .lo.npz."""
     jx, pn = image_paths(folder, stem, kind)
     base = os.path.join(folder, stem)
     image = pn if (os.path.isfile(pn) and not os.path.isfile(jx)) else jx
-    return image, base + '.ao.map', base + '.ao.npz'
+    lay = layout_of(kind)
+    return image, base + f'.{lay}.map', base + f'.{lay}.npz'
 
 
 def all_master_files(folder, stem):
-    """Every file a master can have (for a rename): the AO's, and its material channels' (decision 79)."""
+    """Every file a master can have (for a rename): the AO's, and its material channels' (decision 79), its LO and
+    GI (light-occlusion journal decision 16)."""
     base = os.path.join(folder, stem)
     return [base + ext for ext in ('.ao.jxl', '.ao.png', '.ao.map', '.ao.npz', THUMB_EXT, '.curv.jxl', '.curv.png',
                                    '.ao.raw.jxl', '.ao.raw.png')] + [p for g in CHANNEL_GROUPS
-                                                                     for p in channel_paths(folder, stem, g, True)]
+                                                                     for p in channel_paths(folder, stem, g, True)] + [
+        p for g in LO_GROUPS for p in lo_paths(folder, stem, g)] + [base + '.lo.map', base + '.lo.npz']
+
+
+# LO and GI (light-occlusion journal, decision 16): the light that comes in through the Light Portals, baked per mesh
+# into a layout of its own, the AO master's islands at LO Density (a fraction of the AO master's density):
+# <stem>.lo.map and <stem>.lo.npz as the AO's .ao.map and .ao.npz, and one 16-bit grey JPEG XL image per component:
+# <stem>.lo.jxl, the LO (linear, the share of the light a white sky would give); <stem>.gi_r.jxl, .gi_g.jxl,
+# .gi_b.jxl, the GI tint divided by its largest channel (linear; neutral is 1, 1, 1: the tint is c / lum(c)). While a
+# bake runs, the raw light E (sRGB-encoded, so the deep spots keep their steps) is <stem>.lo_raw_r/_g/_b.jxl (and
+# .lo_raw_y.jxl, the grey bake of Bounce Surfaces Grey) until the denoise has split it into LO and GI.
+LO_GROUPS = ('lo', 'gi')
+LO_KINDS = {'lo': ('lo',), 'gi': ('gi_r', 'gi_g', 'gi_b')}
+LO_NAMES = {'lo': 'LO', 'gi': 'GI'}
+LO_RAW = ('lo_raw_r', 'lo_raw_g', 'lo_raw_b', 'lo_raw_y')
+LO_DENSITIES = (2, 4, 8)  # LO Density: the AO master's density divided by this
+
+
+def layout_of(kind):
+    """The layout an image kind belongs to: 'lo' for LO, GI and their raw bake, else 'ao'."""
+    return 'lo' if kind == 'lo' or kind.startswith(('lo_', 'gi_')) else 'ao'
+
+
+def lo_paths(folder, stem, group):
+    """The images of an LO group ('lo' or 'gi'): <stem>.<kind>.jxl per component."""
+    base = os.path.join(folder, stem)
+    return [base + f'.{k}.jxl' for k in LO_KINDS[group]]
 
 
 # Material channels (auto-bake decisions 79 to 83): a master's albedo, roughness, metal and emissive, baked from the
@@ -2616,7 +2656,8 @@ class ChannelWriter:
         self.image = base + f'.{kind}.jxl'
         if not lib.available():
             raise lib.JxlError(f'{self.image}: the JPEG XL library is not loaded ({lib.error()})')
-        self.map_path, self.npz = base + '.ao.map', base + '.ao.npz'
+        lay = layout_of(kind)  # light-occlusion journal: an LO image's map and layout are the LO layout's
+        self.map_path, self.npz = base + f'.{lay}.map', base + f'.{lay}.npz'
         self.map_mode, self.map_differs, self.W, self.H = map_mode, 0, int(W), int(H)
         self.stats = {}
         self.img = lib.Writer(self.image + '.tmp', W, H, threads=threads or lib.THREADS)

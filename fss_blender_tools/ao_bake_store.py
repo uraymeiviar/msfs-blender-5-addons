@@ -62,7 +62,7 @@ CURV_GRADES = ('UP_TO_DATE', 'WIDTH', 'MISSING', 'NEEDS_AO')
 # for an AO bake (no master, its mesh changed, or its raw bake is gone)
 DN_GRADES = ('UP_TO_DATE', 'STALE', 'NEEDS_AO')
 GRADE_TEXT = {'UP_TO_DATE': 'up to date', 'SURROUNDINGS': 'surroundings changed', 'MESH': 'mesh changed',
-              'MISSING': 'missing'}
+              'MISSING': 'missing', 'SETTINGS': 'settings changed'}
 
 # the last refresh (computed by refresh(), read by the panel and Apply)
 _state = dict(items={}, by_object={}, excluded={}, sets={}, refreshed=None, folder=None)
@@ -553,7 +553,12 @@ def _visible_meshes(view_layer):
 
 
 def bake_exclusion(obj, scene):
-    """Why a visible LOD0 mesh gets no master, or ''."""
+    """Why a visible LOD0 mesh gets no master, or ''. Light-occlusion journal: a Light Portal is never baked (decision
+    16), nor is a decal (decision 10: no master of any layer)."""
+    if tags.is_light_portal(obj, scene):
+        return LIGHT_PORTAL
+    if tags.is_decal(obj, scene):
+        return DECAL
     skip_ao = False
     if not tags.is_ao_baked(obj, scene):
         if MATERIAL_RULE or tags.needs_no_texture(obj, scene):
@@ -573,13 +578,17 @@ def bake_exclusion(obj, scene):
 
 
 SKIP_ONLY = 'skip materials only'  # the material rule (before decision 112)
+LIGHT_PORTAL = 'Light Portal tag'  # light-occlusion journal decision 16
+DECAL = 'Decal tag'  # light-occlusion journal decision 10
 SKIP_AO = 'Skip-AO-Bake tag'  # decision 112: a master of the material channels alone (decision 110)
 
 
 def is_occluder(obj, scene):
-    """Can shade others (decision 15); a mover too (decision 59: refresh() leaves out the movers it cannot sample)."""
+    """Can shade others (decision 15); a mover too (decision 59: refresh() leaves out the movers it cannot sample).
+    Light-occlusion journal: never a Light Portal (decision 16) or a decal (decision 10)."""
     return (tags.is_ao_occluder(obj, scene) and not tags.is_marked_invisible(obj, scene)
-            and not tags.is_no_export(obj, scene) and not all_skip(obj))
+            and not tags.is_no_export(obj, scene) and not all_skip(obj) and not tags.is_light_portal(obj, scene)
+            and not tags.is_decal(obj, scene))
 
 
 MOTION_TOL = 1e-4  # decision 59: placements this close (m, and rotation-scale matrix units) are the same
@@ -687,7 +696,8 @@ def settings_dict(scene):
                 baker=s.baker, optix_samples=int(s.optix_samples),  # OptiX baker decisions 22, 24
                 channel_samples=int(s.channel_samples), vertex_color=vertex_color_sources(s),
                 vc_attribute=s.vc_attribute,  # decision 91
-                custom_value=custom_value_sources(s))  # decision 99
+                custom_value=custom_value_sources(s),  # decision 99
+                lo=lo_settings(scene))  # light-occlusion journal decision 16
 
 
 VC_GROUPS = ('ao', 'albedo', 'rough', 'metal', 'emis')  # decisions 88, 95: the channels with a vertex colour source
@@ -720,6 +730,121 @@ def custom_values(obj):
         v = getattr(o, f'{g}_value', CV_DEFAULTS[g])
         out[g] = [round(float(c), 6) for c in v] if isinstance(CV_DEFAULTS[g], tuple) else round(float(v), 6)
     out['albedo'].append(round(float(getattr(o, 'albedo_alpha', 1.0)), 6))
+    return out
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# LO and GI (light-occlusion journal, decision 16; Session 10's P15 to P18)
+# ---------------------------------------------------------------------------------------------------------------------
+
+LO_GRADES = ('UP_TO_DATE', 'SETTINGS', 'MESH', 'MISSING')
+
+
+def lo_settings(scene):
+    """The LO and GI settings a master is baked with and graded against (P18): Bounce Surfaces, the grey, Bounces, LO
+    Samples and LO Density (the AO master's density divided by it)."""
+    s = scene.fss_ao_bake
+    return dict(bounce=str(s.lo_bounce), grey=round(float(s.lo_grey), 4), bounces=int(s.lo_bounces),
+                samples=int(s.lo_samples), density=int(s.lo_density))
+
+
+def lo_layers_wanted(s):
+    """The LO groups the bake toggles choose ('lo', 'gi')."""
+    return [g for g in core.LO_GROUPS if getattr(s, f'bake_{g}', False)]
+
+
+def lo_grade(item, entry, folder, group, want):
+    """P18: an LO group's grade (LO_GRADES): MISSING without its entry or a file of it (its images, the LO layout's
+    .lo.map and .lo.npz), MESH when baked for another mesh, SETTINGS when baked with other LO settings. A change
+    elsewhere in the scene or of an albedo is not detected (the artist bakes again)."""
+    lay = (((entry or {}).get('lo') or {}).get('layers') or {}).get(group)
+    if not lay or not folder:
+        return 'MISSING'
+    base = os.path.join(folder, item['key'])
+    files = core.lo_paths(folder, item['key'], group) + [base + '.lo.map', base + '.lo.npz']
+    if not all(os.path.isfile(p) for p in files):
+        return 'MISSING'
+    if lay.get('mesh_hash') != item['mesh_hash']:
+        return 'MESH'
+    if lay.get('settings') != want:
+        return 'SETTINGS'
+    return 'UP_TO_DATE'
+
+
+def lo_grades(item, entry, folder, want):
+    """{group: grade} of LO and GI for an item that can have them (not the material channels alone), else {}."""
+    if item.get('channels_only'):  # auto-bake decision 110: no AO, so no LO either
+        return {}
+    return {g: lo_grade(item, entry, folder, g, want) for g in core.LO_GROUPS}
+
+
+def lo_choice(stems, groups, selected):
+    """{stem: [groups]} a bake bakes of LO and GI (as channel_choice): selected, every chosen group; else those not up
+    to date."""
+    out = {}
+    for stem in stems:
+        have = _state['items'][stem].get('lo_grades') or {}
+        if not have:
+            continue
+        got = [g for g in core.LO_GROUPS if g in groups and (selected or have.get(g, 'MISSING') != 'UP_TO_DATE')]
+        if got:
+            out[stem] = got
+    return out
+
+
+def lo_scene_names(scene, meshes, occluders):
+    """The objects of an LO and GI bake's scene (decision 16), by name: the scene rule's occluders at any distance,
+    the Light Portals, the decals. Hidden objects are not among the visible meshes; the Non-AO-Occluder, Invisible and
+    No Export tags leave an object out (light passes it)."""
+    portals, decals = [], []
+    for o in meshes:
+        if tags.is_marked_invisible(o, scene) or tags.is_no_export(o, scene):
+            continue
+        if tags.is_light_portal(o, scene):
+            portals.append(o.name)
+        elif tags.is_decal(o, scene):
+            decals.append(o.name)
+    return dict(occluders=sorted(o.name for o in occluders), portals=sorted(portals), decals=sorted(decals))
+
+
+def lo_occluders(obj, scene, view_layer):
+    """Decision 16: an object's occluders in LO and GI: its occluder mode as for its AO (auto-bake decision 35),
+    without the AO distance: every occluder of the scene rule, none (Self Only), or its Custom list over them."""
+    rule = (_state.get('lo_scene') or {}).get('occluders') or []
+    mode = occluder_mode(obj, scene)
+    if mode == 'SELF':
+        return mode, []
+    if mode == 'CUSTOM':
+        return mode, custom_occluders(obj, view_layer, rule)
+    return mode, list(rule)
+
+
+def lo_job_items(context, lo):
+    """The job items of the LO and GI bakes (decision 16), after every other item: per master its groups (lo: {stem:
+    [groups]}), its occluders, poses and shared-mesh copies as its AO's (the copies combined as the AO's setting says,
+    the poses always Most Lit), the Light Portals and the decals."""
+    scene, view_layer = context.scene, context.view_layer
+    names = _state.get('lo_scene') or {}
+    out = []
+    for stem, groups in (lo or {}).items():
+        item = _state['items'][stem]
+        obj = bpy.data.objects[item['object']]
+        mode, occ = lo_occluders(obj, scene, view_layer)
+        job_item = dict(key=stem, layer='LO', lo=list(groups), kind=item['kind'], name=item['name'],
+                        object=item['object'], uv=item['uv'], skip_slots=item['skip_slots'], tex_size=item['tex_size'],
+                        mesh_hash=item['mesh_hash'], occluder_mode=mode, occluders=occ, poses=item.get('poses'),
+                        portals=list(names.get('portals') or ()), decals=list(names.get('decals') or ()))
+        if item.get('copies'):  # auto-bake decision 47: each copy in its own placement, poses and occluders
+            job_item['combine'] = item['combine']
+            copies = []
+            for c in item['copies']:
+                o = bpy.data.objects.get(c['object'])
+                if o is None:
+                    continue
+                c_mode, c_occ = lo_occluders(o, scene, view_layer)
+                copies.append(dict(object=c['object'], occluder_mode=c_mode, occluders=c_occ, poses=c.get('poses')))
+            job_item['copies'] = copies
+        out.append(job_item)
     return out
 
 
@@ -1139,11 +1264,15 @@ def refresh(context, relink=True, instances=None):
             write_index(folder, index)
     width = round(float(scene.fss_ao_bake.curv_width), 6)
     dn_want = denoise_opts(scene)
+    lo_want = lo_settings(scene)  # light-occlusion journal decision 16
+    _state['lo_scene'] = lo_scene_names(scene, meshes, occluders)
+    _state['lo_want'] = lo_want
     for stem, item in items.items():
         item['grade'] = grade(item, masters.get(stem), folder)
         item['cm_grade'] = curv_grade(item, masters.get(stem), folder, width)
         item['dn_grade'] = dn_grade(item, masters.get(stem), folder, dn_want)
         item['ch_grades'] = channel_grades(item, masters.get(stem), folder)
+        item['lo_grades'] = lo_grades(item, masters.get(stem), folder, lo_want)
     _state.update(items=items, by_object=by_object, excluded=excluded, refreshed=time.time(), folder=folder,
                   relinked=relinked, sets=texture_set_rows(items, masters), curv_width=width,
                   dn_want=dn_want, motion_frames=len(mo['frames']), moving=int(mo['moving'].sum()),
@@ -1264,25 +1393,30 @@ def bake_choice(stems, want_ao, want_cm, selected, denoise=None):
     return what, needs_ao
 
 
-def bake_auto(stems, want_ao, want_cm, denoise=None, groups=(), channels=None):
+def bake_auto(stems, want_ao, want_cm, denoise=None, groups=(), channels=None, lo_groups=(), lo=None):
     """The panel's Bake Selected: per master, its missing or stale parts as
     Missing and Stale bakes them (a stale denoise alone re-run from the raw bake, without rays); a master with
     nothing out of date is baked in full (everything ticked). Returns bake_choice's pair. groups: the chosen material
-    channels (decision 80), their choice per master put into `channels` ({stem: [groups]}) the same way."""
+    channels (decision 80), their choice per master put into `channels` ({stem: [groups]}) the same way; lo_groups
+    and lo: LO and GI the same way (light-occlusion journal decision 16)."""
     what, needs_ao, full = {}, [], []
     channels = {} if channels is None else channels
+    lo = {} if lo is None else lo
     for stem in stems:
         w, n = bake_choice([stem], want_ao, want_cm, False, denoise)
         c = channel_choice([stem], groups, False)
-        if w or n or c:
+        g = lo_choice([stem], lo_groups, False)
+        if w or n or c or g:
             what.update(w)
             needs_ao += n
             channels.update(c)
+            lo.update(g)
         else:
             full.append(stem)
     w, n = bake_choice(full, want_ao, want_cm, True, denoise)
     what.update(w)
     channels.update(channel_choice(full, groups, True))
+    lo.update(lo_choice(full, lo_groups, True))
     return what, needs_ao + n
 
 
@@ -1301,6 +1435,8 @@ def regrade():
         item['cm_grade'] = curv_grade(item, masters.get(stem), folder, _state.get('curv_width', 0.0))
         item['dn_grade'] = dn_grade(item, masters.get(stem), folder, _state.get('dn_want'))
         item['ch_grades'] = channel_grades(item, masters.get(stem), folder)
+        if 'lo_want' in _state:  # light-occlusion journal decision 16
+            item['lo_grades'] = lo_grades(item, masters.get(stem), folder, _state['lo_want'])
     _state['sets'] = texture_set_rows(_state['items'], masters)
 
 
@@ -1366,7 +1502,7 @@ def write_snapshot(folder):
 
 
 def make_job(context, stems, test_delay_s=0.0, tile_px=0, test_tile_delay_s=0.0, what=None, baker_window=False,
-             channels=None, channel_objects=None):
+             channels=None, channel_objects=None, lo=None):
     """The job file of a bake, and the snapshot of the current state the bake opens. what: {stem: (ao, cm, dn)}
     (decisions 55, 56), else the AO of each, with the curvature when CM is ticked. baker_window: FSS OptiX shows its
     window although the second Blender runs in the background (OptiX baker decision 28). channels: {stem: [groups]},
@@ -1402,6 +1538,7 @@ def make_job(context, stems, test_delay_s=0.0, tile_px=0, test_tile_delay_s=0.0,
                                                           posed=n in c['posed']) for n in c['occluders']])
                                   for c in item['copies']]
         items.append(job_item)
+    items += lo_job_items(context, lo)  # light-occlusion journal decision 16: LO and GI after everything else
     source = write_snapshot(folder)
     job = dict(schema=core.SCHEMA, blend=bpy.data.filepath, source=source, folder=folder, settings=settings_dict(scene),
                items=items, created=time.strftime('%Y-%m-%d %H:%M:%S'), test_delay_s=float(test_delay_s),
