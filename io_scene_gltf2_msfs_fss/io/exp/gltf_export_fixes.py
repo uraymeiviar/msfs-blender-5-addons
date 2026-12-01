@@ -35,6 +35,9 @@ import bpy
 # fss_blender_tools/merge.py: ORIGINAL_NAME_KEY, MERGED_FROM_KEY; multi_export sets ORIGINAL_NAME_KEY on duplicates
 _ORIGINAL_NAME_KEY = "msfs_original_name"
 _MERGED_FROM_KEY = "fss_merged_from"
+# fss_blender_tools/lod_model.py: EMPTIED_KEY, on a LOD export mesh whose pieces were all dropped by size
+_LOD_EMPTIED_KEY = "fss_lod_emptied"
+_NO_PRIMITIVES = "Mesh '{}' has no primitives"
 # Khronos joins two sentences without a separator
 _SKIN_PARENT = "Armature must be the parent of skinned mesh"
 
@@ -59,8 +62,9 @@ def _object_label(obj, bone=None):
 
 
 @contextlib.contextmanager
-def _labelled(export_settings, named, renames=()):
-    """named: (name, label) or None; renames: (old, new) text replacements, such as a mesh copy's name."""
+def _labelled(export_settings, named, renames=(), quiet=()):
+    """named: (name, label) or None; renames: (old, new) text replacements, such as a mesh copy's name;
+    quiet: messages starting with one of these are not logged."""
     log = export_settings.get("log") if named is not None else None
     if log is None:
         yield
@@ -74,7 +78,9 @@ def _labelled(export_settings, named, renames=()):
             if message.startswith(_SKIN_PARENT) and not message.startswith(_SKIN_PARENT + "."):
                 message = f"{_SKIN_PARENT}. {message[len(_SKIN_PARENT):]}"
             if labels:
-                (name, label), replacements = labels[-1]
+                (name, label), replacements, silenced = labels[-1]
+                if message.startswith(silenced):
+                    return
                 for old, new in replacements:
                     message = message.replace(old, new)
                 if f"'{name}'" not in message:
@@ -83,7 +89,7 @@ def _labelled(export_settings, named, renames=()):
 
         log._fss_warning = original
         log.warning = warning
-    labels.append((named, renames))
+    labels.append((named, renames, tuple(quiet)))
     try:
         yield
     finally:
@@ -95,13 +101,16 @@ def _labelled(export_settings, named, renames=()):
 
 def _gather_node(vnode, export_settings):
     obj = vnode.blender_object or getattr(vnode, "original_object", None)
-    renames = ()
+    renames = quiet = ()
     data = getattr(obj, "data", None)
     if isinstance(data, bpy.types.Mesh):
         source = data.get(_ORIGINAL_NAME_KEY)
         if isinstance(source, str) and source != data.name:
-            renames = ((f"Mesh {data.name} ", f"Mesh {source} "),)
-    with _labelled(export_settings, _object_label(obj, getattr(vnode, "blender_bone", None)), renames):
+            renames = ((f"Mesh {data.name} ", f"Mesh {source} "), (f"Mesh '{data.name}' ", f"Mesh '{source}' "))
+        # The LOD report lists these objects as emptied by size
+        if data.get(_LOD_EMPTIED_KEY):
+            quiet = (_NO_PRIMITIVES.format(data.name),)
+    with _labelled(export_settings, _object_label(obj, getattr(vnode, "blender_bone", None)), renames, quiet):
         return _originals["gather_node"](vnode, export_settings)
 
 

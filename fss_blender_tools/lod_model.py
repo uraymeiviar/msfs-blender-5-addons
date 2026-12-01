@@ -14,10 +14,14 @@ HIDE_KEY = 'fss_lod'
 SHOW_KEY = 'fss_lod_show_from'
 KEEP_KEY = 'fss_lod_keep'
 HIDDEN_KEY = '_fss_lod_hidden'
+# On a throwaway export mesh whose pieces were all dropped; the exporter's "no primitives" warning skips it
+# (io_scene_gltf2_msfs_fss/io/exp/gltf_export_fixes.py)
+EMPTIED_KEY = 'fss_lod_emptied'
 _export_plan = None
 _export_level = None
 _merged_meshes = 0
 _culled_pieces = 0
+_emptied_objects = []
 
 
 def mark(obj, key):
@@ -523,8 +527,8 @@ evaluated geometry in metres, and a part includes all of its exported descendant
 
 def begin_export(context, plan, level):
     """Called by the seven-file driver immediately before one exporter invocation."""
-    global _export_plan, _export_level, _merged_meshes, _culled_pieces
-    _export_plan, _export_level, _merged_meshes, _culled_pieces = plan, level, 0, 0
+    global _export_plan, _export_level, _merged_meshes, _culled_pieces, _emptied_objects
+    _export_plan, _export_level, _merged_meshes, _culled_pieces, _emptied_objects = plan, level, 0, 0, []
     context.scene.fss_lod_export_level = level
     restore_filter(context)
     # Hide the parts absent from this LOD in the source scene, so the exporter never duplicates, selects or walks
@@ -573,10 +577,12 @@ def end_export(context):
     context.scene.fss_lod_export_level = -1
 
 
-def drop_small_pieces(context, objects, parts_by_name, cutoff):
+def drop_small_pieces(context, objects, parts_by_name, cutoff, emptied=None):
     """Remove faces of disconnected pieces below cutoff on throwaway export meshes (decision 18).
 
-    Keep or a Whole tag on an object protects all its pieces. Returns the number of dropped pieces.
+    Keep or a Whole tag on an object protects all its pieces. Returns the number of dropped pieces; the source
+    names of objects left with no faces are appended to emptied. Such an object keeps its node (children,
+    animation) without a mesh.
     Objects without modifiers that share a mesh are exported as instances of one glTF mesh; when their trimmed
     results are identical (same mesh, same dropped pieces, same materials) they share one trimmed mesh, so the
     instancing survives.
@@ -613,6 +619,8 @@ def drop_small_pieces(context, objects, parts_by_name, cutoff):
         if not np.any(small):
             continue
         dropped += int(small.sum())
+        if np.all(small) and emptied is not None:
+            emptied.append(name)
         slots = [slot.material.original if slot.material else None for slot in evaluated.material_slots]
         key = None
         if not obj.modifiers:
@@ -626,6 +634,7 @@ def drop_small_pieces(context, objects, parts_by_name, cutoff):
             new_mesh.materials.append(material)
         if np.all(small):
             new_mesh.clear_geometry()
+            new_mesh[EMPTIED_KEY] = True
         else:
             bm = bmesh.new()
             bm.from_mesh(new_mesh)
@@ -665,7 +674,7 @@ def cull_export(context, exported, log):
     context.view_layer.update()
     if _export_level > 0:
         parts_by_name = {part.name: part for part in _export_plan['parts']}
-        _culled_pieces = drop_small_pieces(context, kept, parts_by_name, decision.cutoff)
+        _culled_pieces = drop_small_pieces(context, kept, parts_by_name, decision.cutoff, _emptied_objects)
         if _culled_pieces:
             context.view_layer.update()
 
@@ -688,14 +697,20 @@ def report_file(path, plan, level):
     line = (f'[FSS LOD] _LOD{level:02}: {len(plan["parts"])} objects in, '
             f'{len(decision.by_mark)} culled by mark, {len(decision.by_size)} culled by size, '
             f'{_culled_pieces} culled by size (pieces), '
+            f'{len(_emptied_objects)} emptied by size (all pieces below cut-off), '
             f'{_merged_meshes} merged meshes; {count:,} vertices (exact stored POSITION accessors, '
             f'instances counted once); intended {intended:.2%}..{upper:.2%}; '
             f'effective minSize {effective:.2%}')
     if plan['target'] == 'fs20':
         line += '; FS20 table unverified; vertex correction disabled'
     line += '; MSFS seam/instance counting unverified'
-    print(line, flush=True)
-    print(line, file=sys.stderr, flush=True)
+    lines = [line]
+    if _emptied_objects:
+        lines.append(f'[FSS LOD] _LOD{level:02}: emptied by size, node kept without a mesh: '
+                     + ', '.join(sorted(_emptied_objects)))
+    for line in lines:
+        print(line, flush=True)
+        print(line, file=sys.stderr, flush=True)
     return count
 
 

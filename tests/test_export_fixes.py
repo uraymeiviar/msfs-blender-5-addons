@@ -107,6 +107,14 @@ def build_scene():
     bad.data.edges[-1].vertices = (0, 0)
     bad.data["msfs_original_name"] = "BAD_SOURCE_Mesh"
 
+    # Meshes without faces, export copies: one emptied by the LOD export (silent), one not (named after its source)
+    for name, emptied in (("EMPTIED", True), ("HOLLOW", False)):
+        mesh = bpy.data.meshes.new(f"{name}_COPY")
+        mesh["msfs_original_name"] = f"{name}_SOURCE_Mesh"
+        if emptied:
+            mesh["fss_lod_emptied"] = True
+        link(bpy.data.objects.new(name, mesh))
+
     # Skinned mesh under an empty instead of its armature
     armature = link(bpy.data.objects.new("ARM", bpy.data.armatures.new("ARM_Data")))
     skinned = new_cube("SKINNED", link(bpy.data.objects.new("HOLDER", None)))
@@ -179,6 +187,8 @@ def test_export():
     assert all("(object 'SKINNED')" in m for m in skin), skin
     find(messages, "different interpolation methods in one channel",
          "(object 'MIXED_CURVED', action 'MIXED_CURVED_ACTION', location)")
+    hollow = find(messages, "has no primitives")
+    assert hollow == ["Mesh 'HOLLOW_SOURCE_Mesh' has no primitives and will be omitted. (object 'HOLLOW')"], hollow
     print("names: OK")
 
     # Knob: Bezier location and scale that never change are LINEAR with their 2 keys

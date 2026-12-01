@@ -279,9 +279,11 @@ The **Advanced** sub-panel (inside **Export Settings**, closed by default) holds
 
 The deploy prints one line per LOD to the console, for example:
 
-`[FSS LOD] _LOD03: 3099 objects in, 210 culled by mark, 1245 culled by size, 812 culled by size (pieces), 41 merged meshes; 211,143 vertices ...`
+`[FSS LOD] _LOD03: 3099 objects in, 210 culled by mark, 1245 culled by size, 812 culled by size (pieces), 47 emptied by size (all pieces below cut-off), 41 merged meshes; 211,143 vertices ...`
 
 It ends with the exact vertex count of the file, the screen range from its `minSize` values, and the screen size from which MSFS will show it (`effective minSize`).
+
+**Emptied by size** counts objects that stay in the LOD but lose every loose piece. Their node stays, with its children and animation, and the file has no mesh for them. A second line lists them by name: `[FSS LOD] _LOD03: emptied by size, node kept without a mesh: ...`. If a large object such as a wall is listed, it is made of many small loose pieces: give it a tag with [Whole](fss-tools.md#tags) so it leaves all at once by its own size.
 
 ## Pitfalls
 

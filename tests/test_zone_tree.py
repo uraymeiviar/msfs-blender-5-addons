@@ -843,6 +843,26 @@ def test_whole():
     print("PASS: test_whole")
 
 
+def test_emptied():
+    """An object whose loose pieces are all below the cut-off stays, without faces, and is reported as emptied."""
+    bpy.ops.wm.read_homefile(use_empty=True)
+    context, scene = bpy.context, bpy.context.scene
+    objects = {name: new_pieces(name, sizes) for name, sizes in (
+        ("SPREAD", (0.02, 0.02, 0.02)), ("PLAIN", (1.0, 0.02)))}
+    context.view_layer.update()
+    plan = lod_model.build_plan(context)
+    parts = {part.name: part for part in plan['parts']}
+    decision = lod_rules.decide(plan['parts'], 3, plan['diameter'], plan['table'], cutoff=0.5)
+    assert {"SPREAD", "PLAIN"} <= decision.present, decision.present
+    emptied = []
+    dropped = lod_model.drop_small_pieces(context, list(objects.values()), parts, 0.5, emptied)
+    assert dropped == 4, dropped
+    assert emptied == ["SPREAD"], emptied
+    assert len(objects["SPREAD"].data.polygons) == 0 and objects["SPREAD"].data.get(lod_model.EMPTIED_KEY)
+    assert len(objects["PLAIN"].data.polygons) == 6 and lod_model.EMPTIED_KEY not in objects["PLAIN"].data
+    print("PASS: test_emptied")
+
+
 def shown_rows(name_filter=""):
     """The rows the list shows: what FSS_UL_MergeTree.filter_items leaves visible."""
     settings = bpy.context.scene.fss_merge
@@ -907,6 +927,7 @@ def main():
     test_totals()
     test_stray()
     test_whole()
+    test_emptied()
     test_gltf_leak()
     print("ALL TESTS PASSED")
 
