@@ -465,6 +465,20 @@ class FSS_OT_TagDelete(bpy.types.Operator):
         return {'FINISHED'}
 
 
+LEFT_SHARE = 0.37  # the Tags list's left part: the -, + and rename buttons and the name
+
+
+def name_units(context, icon_units):
+    """The tag name's width in the Tags list (UI units), the same in every row: what the left part leaves beside the
+    buttons at the region's width (at least 4)."""
+    region = context.region
+    unit = 20.0 * context.preferences.system.ui_scale
+    if region is None or region.type != 'UI' or region.width <= 0 or unit <= 0:  # a popup: a fixed width
+        return 8.0
+    # the panel's content: the region less its category tabs and the panel's margins (about 2.5 units)
+    return max(1.0, LEFT_SHARE * (region.width / unit - 2.5) - icon_units - 0.6)
+
+
 class FSS_PT_Tags(bpy.types.Panel):
     bl_idname = "FSS_PT_tags"
     bl_label = "Tags"
@@ -515,33 +529,43 @@ class FSS_PT_Tags(bpy.types.Panel):
             portal_tags = set(get_mark_tags(scene, LIGHT_PORTAL_PROP))
             decal_tags = set(get_mark_tags(scene, DECAL_PROP))
             column = layout.column(align=True)
+            icon_units = 3.0 if has_selection else 1.0
+            name_w = name_units(context, icon_units)
             for tag in sorted(counts):
                 skipped = tag in skip_tags
                 kept = tag in keep_tags
                 # A split, so the buttons on the right do not move with the length of the tag name
-                split = column.split(factor=0.37, align=True)
-                tag_row = split.row(align=True)
+                split = column.split(factor=LEFT_SHARE, align=True)
+                # the -, + and rename buttons joined in a group of their own, the name beside it: in one joined row a
+                # filled (embossed) name was laid over the + and every name started elsewhere
+                # Both at a fixed width, so every row asks for the same widths whatever its name: a long name is cut
+                # ("...") instead of squeezing that row's buttons
+                tag_row = split.row(align=False)
+                tag_row.alignment = 'LEFT'
+                icons = tag_row.row(align=True)
+                icons.ui_units_x = icon_units
 
                 if has_selection:
                     can_remove = any(has_tag(o, tag) for o in selected)
                     can_add = any(not has_tag(o, tag) for o in selected)
 
-                    sub_minus = tag_row.row(align=True)
+                    sub_minus = icons.row(align=True)
                     sub_minus.enabled = can_remove
                     sub_minus.alert = is_multi
                     op_minus = sub_minus.operator(FSS_OT_TagRemove.bl_idname, text="", icon='REMOVE')
                     op_minus.tag = tag
                     op_minus.active_only = False
 
-                    sub_plus = tag_row.row(align=True)
+                    sub_plus = icons.row(align=True)
                     sub_plus.enabled = can_add
                     sub_plus.alert = is_multi
                     op_plus = sub_plus.operator(FSS_OT_TagAdd.bl_idname, text="", icon='ADD')
                     op_plus.tag = tag
 
-                tag_row.operator(FSS_OT_TagRename.bl_idname, text="", icon='GREASEPENCIL').tag = tag
+                icons.operator(FSS_OT_TagRename.bl_idname, text="", icon='GREASEPENCIL').tag = tag
                 name_sub = tag_row.row(align=True)
                 name_sub.alignment = 'LEFT'
+                name_sub.ui_units_x = name_w
                 # Filled behind the text when a selected object has the tag
                 carried = any(has_tag(o, tag) for o in context.selected_objects)
                 name_sub.operator(

@@ -7,7 +7,10 @@ Manual (default <ActiveObjectName>_PARENT), Suffix (default _PARENT), Prefix (de
 Rename Meshes names the meshes of the selection and everything below it MESH_<object>, or MESH_SHARED_<first object>.
 Origin to Bounding Box computes the minimum-volume oriented bounding box (OBB) of each selected object's own geometry
 (children excluded), aligns the object's origin orientation to the OBB and moves its origin to the chosen point (from
-8 corners, 6 face centers or 12 edge centers) without moving the geometry or any child objects in world space.
+8 corners, 6 face centers or 12 edge centers) without moving the geometry or any child objects in world space. In Edit
+Mode the box is that of the selected vertices of each edited mesh; with faces selected, its Z is their area-weighted
+normal. Create Clickspot adds a box mesh around one object (as its child) or several siblings (under their parent), on
+the active object's origin axes, with the material and in the collection chosen in the panel.
 """
 
 import itertools
@@ -210,12 +213,108 @@ def compute_obb(obj, depsgraph):
     world_pts, axes = _world_points_and_axes(obj, depsgraph)
     if world_pts is None or len(world_pts) == 0:
         return None
+    ref_frame = np.array(obj.matrix_world.to_quaternion().to_matrix(), dtype=np.float64)
+    return _obb_of_points(world_pts, axes, ref_frame)
 
+
+def compute_box_on_axes(objects, depsgraph, ref_obj):
+    """The box around the own geometry of the objects on ref_obj's origin axes (rotation only, scale left out):
+    (rotation_matrix_3x3, b_min_3, b_max_3) in world space, or None without geometry."""
+    all_pts = []
+    for obj in objects:
+        world_pts, _axes = _world_points_and_axes(obj, depsgraph)
+        if world_pts is not None and len(world_pts):
+            all_pts.append(world_pts)
+    if not all_pts:
+        return None
+    frame = np.array(ref_obj.matrix_world.to_quaternion().to_matrix(), dtype=np.float64)
+    proj = np.concatenate(all_pts) @ frame
+    return Matrix(frame.tolist()), proj.min(axis=0), proj.max(axis=0)
+
+
+def _turn_about_z_to_reference(frame, ref_frame):
+    """Of the four quarter turns of frame about its own z, the one whose axes are closest to ref_frame."""
+    x, y, z = frame[:, 0], frame[:, 1], frame[:, 2]
+    turns = [np.column_stack((a, b, z)) for a, b in ((x, y), (y, -x), (-x, -y), (-y, x))]
+    return max(turns, key=lambda cand: float(np.trace(cand.T @ ref_frame)))
+
+
+def compute_selection_obb(obj):
+    """The OBB of the selected vertices of a mesh in object mode (its edit selection), or None if nothing is selected.
+
+    With selected faces, z is their area-weighted normal and x, y the smallest rectangle in that plane, turned to the
+    object's current axes; otherwise the minimum-volume box of the selected vertices, as for whole objects.
+    """
+    mesh = obj.data
+    count = len(mesh.vertices)
+    if count == 0:
+        return None
+    selected = np.zeros(count, dtype=bool)
+    mesh.vertices.foreach_get("select", selected)
+    if not selected.any():
+        return None
+    mat = np.array(obj.matrix_world, dtype=np.float64)
+    linear, translation = mat[:3, :3], mat[:3, 3]
+    local_pts = np.empty(count * 3, dtype=np.float32)
+    mesh.vertices.foreach_get("co", local_pts)
+    world_pts = local_pts.reshape(-1, 3).astype(np.float64)[selected] @ linear.T + translation
+    ref_frame = np.array(obj.matrix_world.to_quaternion().to_matrix(), dtype=np.float64)
+
+    if float(np.ptp(world_pts, axis=0).max()) < 1e-9:  # one vertex, or several at one place
+        proj = world_pts @ ref_frame
+        return Matrix(ref_frame.tolist()), proj[0], proj[0]
+
+    normal = None
+    if len(mesh.polygons) > 0:
+        face_sel = np.zeros(len(mesh.polygons), dtype=bool)
+        mesh.polygons.foreach_get("select", face_sel)
+        if face_sel.any():
+            normals = np.empty(len(mesh.polygons) * 3, dtype=np.float32)
+            areas = np.empty(len(mesh.polygons), dtype=np.float32)
+            mesh.polygons.foreach_get("normal", normals)
+            mesh.polygons.foreach_get("area", areas)
+            normal_mat = np.linalg.inv(linear).T if abs(np.linalg.det(linear)) > 1e-12 else ref_frame
+            world_normals = normals.reshape(-1, 3).astype(np.float64)[face_sel] @ normal_mat.T
+            lengths = np.linalg.norm(world_normals, axis=1, keepdims=True)
+            world_normals = world_normals / np.maximum(lengths, 1e-12)
+            total = (world_normals * areas[face_sel].astype(np.float64)[:, None]).sum(axis=0)
+            if float(np.linalg.norm(total)) < 1e-9:  # faces without area: their plain mean
+                total = world_normals.sum(axis=0)
+            if float(np.linalg.norm(total)) > 1e-9:
+                normal = total / float(np.linalg.norm(total))
+
+    if normal is not None:
+        frame = _turn_about_z_to_reference(_frame_from_axis(normal, world_pts), ref_frame)
+    else:
+        axes = [ref_frame[:, 0], ref_frame[:, 1], ref_frame[:, 2]]
+        if len(world_pts) >= 3:
+            centered = world_pts - world_pts.mean(axis=0)
+            _vals, vecs = np.linalg.eigh(centered.T @ centered)
+            axes.extend([vecs[:, 0], vecs[:, 1], vecs[:, 2]])
+        if len(mesh.edges) > 0:
+            edges = np.empty(len(mesh.edges) * 2, dtype=np.int32)
+            mesh.edges.foreach_get("vertices", edges)
+            edges = edges.reshape(-1, 2)
+            edges = edges[selected[edges[:, 0]] & selected[edges[:, 1]]]
+            all_world = local_pts.reshape(-1, 3).astype(np.float64) @ linear.T + translation
+            vecs = all_world[edges[:, 1]] - all_world[edges[:, 0]]
+            order = np.argsort(-np.linalg.norm(vecs, axis=1))[:64]
+            axes.extend(_dedup_axes(vecs[order], limit=12))
+        if len(world_pts) == 2:  # one edge: one axis along it, the axes nearest the object's
+            frame = _align_axes_to_reference(_frame_from_axis(world_pts[1] - world_pts[0], world_pts), ref_frame)
+        else:
+            return _obb_of_points(world_pts, _dedup_axes(axes, limit=32), ref_frame)
+
+    proj = world_pts @ frame
+    return Matrix(frame.tolist()), proj.min(axis=0), proj.max(axis=0)
+
+
+def _obb_of_points(world_pts, axes, ref_frame):
+    """(rotation_matrix_3x3, b_min_3, b_max_3) of the minimum-volume box over the candidate axes, axes near ref_frame."""
     fixed_scale = float(np.linalg.norm(world_pts.max(axis=0) - world_pts.min(axis=0)))
     if fixed_scale < 1e-12:
         fixed_scale = 1.0
 
-    ref_frame = np.array(obj.matrix_world.to_quaternion().to_matrix(), dtype=np.float64)
     best_frame = ref_frame
     best_score = _box_score(world_pts, ref_frame, fixed_scale)
 
@@ -393,6 +492,135 @@ class FSS_OT_AddEmptyParent(bpy.types.Operator):
         return {'FINISHED'}
 
 
+CLICKSPOT_SUFFIX = "_CLICKSPOT"
+# Corner i of the box has x, y, z at bit 0, 1, 2 of i (0: minimum, 1: maximum); faces wound outward
+_BOX_FACES = ((0, 2, 3, 1), (4, 5, 7, 6), (0, 1, 5, 4), (2, 6, 7, 3), (0, 4, 6, 2), (1, 3, 7, 5))
+
+
+CLICKSPOT_MIN_SIZE = 1e-5  # metres; a box thinner than this on any axis has no volume
+_edit_box_cache = {}  # the last Edit Mode check, keyed by object and selection counts (polls run at every redraw)
+
+
+def clickspot_name(anchor) -> str:
+    return f"{_without_marker(anchor.name)}{CLICKSPOT_SUFFIX}"
+
+
+def edit_selection_box(obj):
+    """The box around the selected vertices of obj's edit mesh on obj's origin axes, or None without a volume."""
+    import bmesh
+    bm = bmesh.from_edit_mesh(obj.data)
+    local = [tuple(v.co) for v in bm.verts if v.select]
+    if len(local) < 4:
+        return None
+    mat = np.array(obj.matrix_world, dtype=np.float64)
+    world_pts = np.array(local, dtype=np.float64) @ mat[:3, :3].T + mat[:3, 3]
+    frame = np.array(obj.matrix_world.to_quaternion().to_matrix(), dtype=np.float64)
+    proj = world_pts @ frame
+    b_min, b_max = proj.min(axis=0), proj.max(axis=0)
+    if float((b_max - b_min).min()) < CLICKSPOT_MIN_SIZE:
+        return None
+    return Matrix(frame.tolist()), b_min, b_max
+
+
+def _edit_selection_has_volume(obj) -> bool:
+    """edit_selection_box is not None, recomputed only when the selection counts change (moving vertices keeps it)."""
+    mesh = obj.data
+    key = (obj.as_pointer(), mesh.total_vert_sel, mesh.total_edge_sel, mesh.total_face_sel, len(mesh.vertices))
+    if key not in _edit_box_cache:
+        _edit_box_cache.clear()
+        _edit_box_cache[key] = edit_selection_box(obj) is not None
+    return _edit_box_cache[key]
+
+
+class FSS_OT_CreateClickspot(bpy.types.Operator):
+    bl_idname = "fss.create_clickspot"
+    bl_label = "Create Clickspot"
+    bl_description = ("Add a box mesh around the selected object (own geometry, children excluded) on its origin "
+                      "axes, as its child, with the chosen material and in the chosen collection. Several objects "
+                      "must have the same parent: one box around all of them on the active object's axes, under "
+                      "that parent. In Edit Mode, a box around the selected vertices, as a child of the edited object")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        scene = context.scene
+        if context.mode == 'EDIT_MESH':
+            obj = context.edit_object
+            if obj is None or obj.type != 'MESH':
+                return False
+        elif context.mode != 'OBJECT' or not context.selected_objects:
+            return False
+        elif not _have_same_parent(context.selected_objects):
+            cls.poll_message_set("The selected objects have different parents")
+            return False
+        if scene.fss_clickspot_material is None or scene.fss_clickspot_collection is None:
+            cls.poll_message_set("Choose the clickspot material and collection first")
+            return False
+        if context.mode == 'EDIT_MESH' and not _edit_selection_has_volume(context.edit_object):
+            cls.poll_message_set("Select vertices that span a box with depth on all three axes")
+            return False
+        return True
+
+    def execute(self, context):
+        scene = context.scene
+        edit_mode = context.mode == 'EDIT_MESH'
+        if edit_mode:
+            anchor = context.edit_object
+            selected = [anchor]
+            obb = edit_selection_box(anchor)
+            if obb is None:
+                self.report({'ERROR'}, "The selected vertices span no box with depth on all three axes")
+                return {'CANCELLED'}
+        else:
+            selected = list(context.selected_objects)
+            anchor = _anchor_object(context)
+            depsgraph = context.evaluated_depsgraph_get()
+            # On the origin axes the artist set (Origin to Bounding Box can set them), not the minimum-volume box
+            obb = compute_box_on_axes(selected, depsgraph, anchor)
+            if obb is None:
+                self.report({'ERROR'}, "The selection has no geometry to put a clickspot around")
+                return {'CANCELLED'}
+        rot_mat, b_min, b_max = obb
+        center = rot_mat @ Vector((0.5 * (b_min + b_max)).tolist())
+        corners = [rot_mat @ Vector([float(b_max[k] if (i >> k) & 1 else b_min[k]) for k in range(3)])
+                   for i in range(8)]
+
+        name = clickspot_name(anchor)
+        mesh = bpy.data.meshes.new(name)
+        clickspot = bpy.data.objects.new(name, mesh)
+        scene.fss_clickspot_collection.objects.link(clickspot)
+
+        if len(selected) == 1:
+            parent, parent_type, parent_bone = anchor, 'OBJECT', ""
+        else:
+            parent = anchor.parent
+            parent_type = anchor.parent_type if parent is not None else 'OBJECT'
+            parent_bone = anchor.parent_bone if parent is not None else ""
+        if parent is not None:
+            clickspot.parent = parent
+            clickspot.parent_type = parent_type
+            if parent_type == 'BONE':
+                clickspot.parent_bone = parent_bone
+        context.view_layer.update()
+        clickspot.matrix_world = Matrix.LocRotScale(center, rot_mat.to_quaternion(), Vector((1.0, 1.0, 1.0)))
+        context.view_layer.update()
+
+        # The corners through the object's actual matrix, so a parent with non-uniform scale does not skew the box
+        to_local = clickspot.matrix_world.inverted_safe()
+        mesh.from_pydata([tuple(to_local @ corner) for corner in corners], [], _BOX_FACES)
+        mesh.update()
+        mesh.materials.append(scene.fss_clickspot_material)
+
+        # In Edit Mode the artist stays in the mesh, with its selection
+        if not edit_mode and clickspot.name in context.view_layer.objects:
+            for obj in selected:
+                obj.select_set(False)
+            clickspot.select_set(True)
+            context.view_layer.objects.active = clickspot
+        self.report({'INFO'}, f"Created {clickspot.name} in {scene.fss_clickspot_collection.name}")
+        return {'FINISHED'}
+
+
 def _objects_below(roots) -> set:
     """The roots and every object below them, hidden ones too. One pass over the file: obj.children scans it each time."""
     children = {}
@@ -470,23 +698,38 @@ class FSS_OT_OriginToBounds(bpy.types.Operator):
     bl_idname = "fss.origin_to_bounds"
     bl_label = "Origin to Bounding Box"
     bl_description = ("Move the selected objects' origins to the chosen point of their oriented bounding box "
-                      "(own geometry only, children excluded) and align the origin orientation to the bounding box")
+                      "(own geometry only, children excluded) and align the origin orientation to the bounding box. "
+                      "In Edit Mode, the box of the selected vertices, edges or faces; with faces selected, Z "
+                      "follows their normal")
     bl_options = {'REGISTER', 'UNDO'}
 
     target: bpy.props.EnumProperty(name="Position", items=TARGET_ENUM_ITEMS, default="FACE_NZ")
 
     @classmethod
     def poll(cls, context):
+        if context.mode == 'EDIT_MESH':
+            return any(obj.type == 'MESH' for obj in context.objects_in_mode)
         return context.mode == 'OBJECT' and bool(context.selected_objects)
 
     def execute(self, context):
+        if context.mode != 'EDIT_MESH':
+            return self._run(context, list(context.selected_objects), selection=False)
+        # The edit mesh reaches obj.data, with its selection, only in object mode; back to Edit Mode afterwards
+        objects = [obj for obj in context.objects_in_mode if obj.type == 'MESH']
+        bpy.ops.object.mode_set(mode='OBJECT')
+        try:
+            return self._run(context, objects, selection=True)
+        finally:
+            bpy.ops.object.mode_set(mode='EDIT')
+
+    def _run(self, context, objects, selection):
         target_id = self.target or context.scene.fss_origin_target
         coords = np.array(TARGET_COORDS[target_id], dtype=np.float64)
         depsgraph = context.evaluated_depsgraph_get()
         changed = 0
         skipped = 0
 
-        for obj in list(context.selected_objects):
+        for obj in objects:
             if obj.library is not None or obj.override_library is not None or obj.data is None:
                 skipped += 1
                 continue
@@ -494,7 +737,7 @@ class FSS_OT_OriginToBounds(bpy.types.Operator):
                 skipped += 1
                 continue
 
-            obb = compute_obb(obj, depsgraph)
+            obb = compute_selection_obb(obj) if selection else compute_obb(obj, depsgraph)
             if obb is None:
                 skipped += 1
                 continue
@@ -538,7 +781,8 @@ class FSS_OT_OriginToBounds(bpy.types.Operator):
                 msg += f" ({skipped} skipped)"
             self.report({'INFO'}, msg)
         else:
-            self.report({'WARNING'}, "No editable geometry objects selected")
+            self.report({'WARNING'}, "Nothing selected in the edited meshes" if selection
+                        else "No editable geometry objects selected")
             return {'CANCELLED'}
         return {'FINISHED'}
 
@@ -618,7 +862,7 @@ class FSS_PT_Tools(bpy.types.Panel):
         else:
             name_split.prop(scene, "fss_empty_parent_suffix", text="")
         if not _have_same_parent(context.selected_objects):
-            layout.label(text="Add Parent: the selected objects have different parents", icon='INFO')
+            layout.label(text="Add Parent, Clickspot: the selected objects have different parents", icon='INFO')
 
         # Row 2: [Origin to Bounding Box] [Target pulldown]
         target = scene.fss_origin_target
@@ -630,11 +874,19 @@ class FSS_PT_Tools(bpy.types.Panel):
         # Row 3: [Rename Meshes]
         layout.operator(FSS_OT_RenameMeshes.bl_idname, icon='MESH_DATA')
 
+        # Row 4: [Create Clickspot] [Material] [Collection]; both are kept in the file
+        split = layout.split(factor=0.36, align=True)
+        split.operator(FSS_OT_CreateClickspot.bl_idname, text="Create Clickspot", icon='RESTRICT_SELECT_OFF')
+        pickers = split.split(factor=0.5, align=True)
+        pickers.prop(scene, "fss_clickspot_material", text="")
+        pickers.prop(scene, "fss_clickspot_collection", text="")
+
 
 CLASSES = (
     FSS_OT_SelectEmptyParentMode,
     FSS_MT_EmptyParentMode,
     FSS_OT_AddEmptyParent,
+    FSS_OT_CreateClickspot,
     FSS_OT_RenameMeshes,
     FSS_OT_SelectOriginTarget,
     FSS_OT_OriginToBounds,
@@ -673,9 +925,19 @@ def register():
         name="Name", get=_get_marker_name, set=_set_marker_name,
         description="The name after the marker (defaults to the active object's name)",
     )
+    bpy.types.Scene.fss_clickspot_material = bpy.props.PointerProperty(
+        name="Clickspot Material", type=bpy.types.Material,
+        description="The material Create Clickspot gives the new box; kept in the file",
+    )
+    bpy.types.Scene.fss_clickspot_collection = bpy.props.PointerProperty(
+        name="Clickspot Collection", type=bpy.types.Collection,
+        description="The collection Create Clickspot puts the new box in; kept in the file",
+    )
 
 
 def unregister():
+    del bpy.types.Scene.fss_clickspot_collection
+    del bpy.types.Scene.fss_clickspot_material
     del bpy.types.Scene.fss_empty_parent_marker_name
     del bpy.types.Scene.fss_empty_parent_prefix
     del bpy.types.Scene.fss_empty_parent_suffix
