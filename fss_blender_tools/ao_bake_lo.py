@@ -4,9 +4,9 @@ Loaded by ao_bake_runner.py by file path (like ao_bake_core.py) and given the ru
 (layer 'LO', after every other item) are baked here, each a generator like the runner's bake_item.
 
 The scene (decision 16): one scene for the job's LO items, built at the first of them: every object an LO item needs
-(its objects, the occluders of the scene rule at any distance, the Light Portals, the decals) as a temporary object of
-its evaluated mesh, in object space, placed at its world matrix moved by -shift (the centre of their boxes); a black
-world and no lights. Each surface a Diffuse BSDF of its surface colour (the Principled BSDF's Base Color before the MSFS
+(its objects, the LO blockers at any distance without the moving ones (decision 34), the Light Portals, the decals) as
+a temporary object of its evaluated mesh, in object space, placed at its world matrix moved by -shift (the centre of
+their boxes); a black world and no lights. Each surface a Diffuse BSDF of its surface colour (the Principled BSDF's Base Color before the MSFS
 .Apply AO Group, as the albedo channel reads it) mixed with a Transparent BSDF by its alpha; a decal's back fully
 transparent; a Light Portal a white emission of strength 1 on both sides (P15). At the bake point itself (Is Camera
 Ray: the bake's own shading point) every surface is a white Diffuse BSDF, so the DIFFUSE bake without colour gives
@@ -15,9 +15,18 @@ the light E arriving there, whatever the surface's own colour (a black surface i
 The bake (P16): Cycles DIFFUSE, direct and indirect, colour off, selected to active from the object's temporary
 object onto the core and skirt pieces of the LO layout (the AO master's islands at LO Density), per tile and view as
 the AO bake. LO = lum(E) (Rec. 709); with Bounce Surfaces Grey, LO from a second bake with every surface the grey.
-GI tint = E / lum(E), neutral where lum(E) < LIT. The poses of a mover: Most Lit (the highest LO, its colour taken
-along); a shared mesh's copies combined as its AO's setting says. The raw E is written sRGB-encoded (.lo_raw_*.jxl),
-denoised by OIDN (as a colour, hdr), then split into the LO and GI images (ao_bake_core.LO_KINDS) and removed."""
+GI tint = E / its largest channel, neutral where lum(E) < LIT. The poses of a mover (decision 34: only an object that
+moves itself): Most Lit (the highest LO, its colour taken along); a shared mesh's copies combined as its AO's setting says. The raw E is written sRGB-encoded (.lo_raw_*.jxl),
+denoised by OIDN (as a colour, hdr), then split into the LO and GI images (ao_bake_core.LO_KINDS) and removed.
+
+FSS OptiX (LO baker journal 20261202.optix-lo-baker.md, decisions 5 to 7): when the runner's FSS OptiX baker runs
+(R.NATIVE['baker']), the job's LO scene goes to it once (ao_bake_lo_native.scene_args: the same objects, materials,
+portals and decals as the Cycles scene) and each master as a target (its pieces and views); each tile is one request
+that returns E red, green, blue and E grey of the core and the skirt with the views combined as view_values combines
+Cycles' (copies as the item's combine, poses Most Lit by LO with the colour taken along). The values go into the same
+raw files, so the denoise, the split, the index and staleness are the Cycles path's; the index records the baker. When
+the baker fails on a master, that master and the rest of the job bake with Cycles (R.NativeFailed, decision 22 of the
+OptiX baker journal), and the log says why."""
 
 import math
 import os
@@ -34,9 +43,11 @@ GREY_NODE = 'FSS_LO_GREY'  # the Value node that switches a surface to the grey 
 NO_DENOISE = bool(os.environ.get('FSS_LO_BAKE_NO_DENOISE'))  # tests: the raw light split without the denoise
 KEEP_RAW = bool(os.environ.get('FSS_LO_BAKE_KEEP_RAW'))  # tests: the raw light kept beside the images
 DUMP = os.environ.get('FSS_LO_BAKE_DUMP') or ''  # tests: each view's tile values saved into this folder (.npz)
+KILL_BAKER = bool(os.environ.get('FSS_LO_BAKE_TEST_KILL_BAKER'))  # tests: FSS OptiX ends once a master's target is in
 # measurements: a portal emits on its front only, black behind (the prototype's portal, not P15)
 PORTAL_FRONT = bool(os.environ.get('FSS_LO_BAKE_PORTAL_FRONT'))
 S = {}  # the job's LO scene, built at its first LO item
+_NATIVE = {}  # ao_bake_lo_native, loaded at the first master FSS OptiX bakes
 
 
 class _Globals:
@@ -75,10 +86,82 @@ def _outputs_to(nt, shader):
         nt.links.new(shader, o.inputs['Surface'])
 
 
+LUMA = (0.2126, 0.7152, 0.0722)  # Rec. 709, as LO = lum(E)
+MAX_REFLECT = 0.999  # decision 26's highest grey
+
+
+def loss_scaled_value(colour, scale):
+    """Light-occlusion journal decision 36: a colour (r, g, b[, a]) with its loss scaled, its hue kept: its luminance
+    L becomes 1 - scale x (1 - L) (0 to MAX_REFLECT), the channels scaled by the same factor and each at most
+    MAX_REFLECT; a black colour (no hue) becomes that grey. The alpha unchanged."""
+    c = [float(x) for x in tuple(colour)[:3]]
+    lum_ = sum(w * x for w, x in zip(LUMA, c))
+    lp = min(max(1.0 - scale * (1.0 - lum_), 0.0), MAX_REFLECT)
+    out = [min(x * lp / lum_, MAX_REFLECT) for x in c] if lum_ > 1e-6 else [lp] * 3
+    return tuple(out) + (tuple(colour)[3] if len(tuple(colour)) > 3 else 1.0,)
+
+
+def loss_scaled_socket(nt, colour, scale):
+    """loss_scaled_value in nodes, for a colour fed by a socket: the luminance (a dot product with LUMA), its new value
+    (multiply-add, clamped, at most MAX_REFLECT), the colour scaled by new / old; a black colour gets the grey."""
+    nodes, links = nt.nodes, nt.links
+
+    def vmath(op):
+        n = nodes.new('ShaderNodeVectorMath')
+        n.operation = op
+        return n
+
+    def smath(op, clamp=False):
+        n = nodes.new('ShaderNodeMath')
+        n.operation = op
+        n.use_clamp = clamp
+        return n
+    dot = vmath('DOT_PRODUCT')
+    links.new(colour, dot.inputs[0])
+    dot.inputs[1].default_value = LUMA
+    lum_ = dot.outputs['Value']
+    new = smath('MULTIPLY_ADD', clamp=True)  # L x scale + (1 - scale)
+    links.new(lum_, new.inputs[0])
+    new.inputs[1].default_value = scale
+    new.inputs[2].default_value = 1.0 - scale
+    cap = smath('MINIMUM')
+    links.new(new.outputs[0], cap.inputs[0])
+    cap.inputs[1].default_value = MAX_REFLECT
+    floor_ = smath('MAXIMUM')
+    links.new(lum_, floor_.inputs[0])
+    floor_.inputs[1].default_value = 1e-6
+    ratio = smath('DIVIDE')
+    links.new(cap.outputs[0], ratio.inputs[0])
+    links.new(floor_.outputs[0], ratio.inputs[1])
+    scaled = vmath('SCALE')
+    links.new(colour, scaled.inputs[0])
+    links.new(ratio.outputs[0], scaled.inputs['Scale'])
+    black = smath('LESS_THAN')  # 1 for a black colour: it takes the grey
+    links.new(lum_, black.inputs[0])
+    black.inputs[1].default_value = 1e-6
+    grey_ = smath('MULTIPLY')
+    links.new(cap.outputs[0], grey_.inputs[0])
+    links.new(black.outputs[0], grey_.inputs[1])
+    add = vmath('ADD')
+    links.new(scaled.outputs['Vector'], add.inputs[0])
+    links.new(grey_.outputs[0], add.inputs[1])
+    top = vmath('MINIMUM')
+    links.new(add.outputs['Vector'], top.inputs[0])
+    top.inputs[1].default_value = (MAX_REFLECT,) * 3
+    return top.outputs['Vector']
+
+
 def _lo_shader(nt, colour, colour_value, alpha, alpha_value, grey, decal):
     """The LO surface in node tree nt: (Transparent, Diffuse of the colour or the grey) by the alpha, a decal's back
-    transparent, the bake point white. colour, alpha: the sockets feeding them or None (their values then)."""
+    transparent, the bake point white. colour, alpha: the sockets feeding them or None (their values then). Decision
+    36: with Bounce Surfaces Surface Colour and a Loss Scale, the colour's loss scaled (loss_scaled_*)."""
     nodes, links = nt.nodes, nt.links
+    scale = float(lo_set().get('loss_scale', 1.0))
+    if lo_set()['bounce'] == 'SURFACE' and scale != 1.0:
+        if colour is not None:
+            colour = loss_scaled_socket(nt, colour, scale)
+        else:
+            colour_value = loss_scaled_value(colour_value, scale)
     sw = nodes.new('ShaderNodeValue')
     sw.name = GREY_NODE
     sw.outputs[0].default_value = 0.0
@@ -136,6 +219,7 @@ def lo_material(material, decal):
     if material is not None:
         p, _out = R.principled_of(material)
     if p is None:
+        S['grey_used'] = True  # decision 25: the bake depends on the grey
         mat = bpy.data.materials.new('FSS_LO_GREY_SURFACE')
         mat.use_nodes = True
         nt = mat.node_tree
@@ -275,7 +359,8 @@ def lo_scene():
     world.color = (0.0, 0.0, 0.0)
     scene.world = world
     R.setup_device(scene)
-    S.update(scene=scene, coll=coll, shift=shift, mats=[], mat_cache={}, fallback=[], static={}, base={},
+    S.update(scene=scene, coll=coll, shift=shift, mats=[], mat_cache={}, fallback=[], grey_used=False, static={},
+             base={},
              portals=portals, decals=decals, frames={}, pieces=[])
     to_bake = _translate(-shift)
     tris = 0
@@ -308,8 +393,10 @@ def lo_scene():
     nt.nodes.active = tex
     S['piece_mat'] = piece
     S['seconds'] = time.time() - t0
+    movers = max((int(it.get('lo_movers') or 0) for it in items), default=0)  # decision 34
     R.log(f"  LO scene: {len(objs)} objects ({len(portals)} Light Portals, {len(decals)} decals), {tris} triangles, "
-          f"{len(S['mats'])} surfaces, shift {', '.join(f'{x:.3f}' for x in shift)} m, in {S['seconds']:.1f} s"
+          f"{len(S['mats'])} surfaces, shift {', '.join(f'{x:.3f}' for x in shift)} m, in {S['seconds']:.1f} s; "
+          f"{movers} moving objects left out (they block no light)"
           + (f"; grey surfaces for {', '.join(sorted(set(S['fallback'])))} (no Principled BSDF)" if S['fallback']
              else ''))
     return S
@@ -479,6 +566,49 @@ def lum(rgb):
 
 
 # ---------------------------------------------------------------------------------------------------------------------
+# FSS OptiX
+# ---------------------------------------------------------------------------------------------------------------------
+
+def native_module():
+    """ao_bake_lo_native, loaded by file path like this module."""
+    if 'mod' not in _NATIVE:
+        import importlib.util
+        import sys
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'ao_bake_lo_native.py')
+        spec = importlib.util.spec_from_file_location('_fss_ao_bake_lo_native', path)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules['_fss_ao_bake_lo_native'] = mod
+        spec.loader.exec_module(mod)
+        _NATIVE['mod'] = mod
+    return _NATIVE['mod']
+
+
+def native_scene(bk):
+    """The job's LO scene in the baker bk, sent once (again for another baker). Returns the object index."""
+    import sys
+    if S.get('native_baker') is bk:
+        return S['native_index']
+    nm = native_module()
+    t0 = time.time()
+    args, index, info = nm.scene_args(R, sys.modules[__name__], core)
+    ready = bk.load_lo(**args)
+    del args
+    S.update(native_baker=bk, native_index=index, native_s=time.time() - t0)
+    R.log(f"  LO scene for {R.native.NAME}: {info['objects']} objects, {info['triangles']} triangles "
+          f"({ready['passable']} a ray may pass), {info['materials']} materials ({ready['direct']} direct, "
+          f"{info['program']} program floats, {info['uv_maps']} UV maps, {info['attributes']} colour attributes), "
+          f"{info['images']} images ({info['image_bytes'] / 2 ** 20:.0f} MB), {ready['bytes'] / 2 ** 20:.0f} MB sent; "
+          f"exported in {info['seconds']:.1f} s, built in the baker in {ready['seconds']:.2f} s "
+          f"({ready['gpu_bytes'] / 2 ** 20:.0f} MB on the GPU)")
+    if info['defaults']:
+        R.log('  LO scene: the Principled BSDF\'s own colour and alpha for '
+              + '; '.join(f'{k} ({v})' for k, v in sorted(info['defaults'].items())))
+    for note in info['notes']:
+        R.log(f'  LO scene: {note}')
+    return index
+
+
+# ---------------------------------------------------------------------------------------------------------------------
 # One master's LO and GI
 # ---------------------------------------------------------------------------------------------------------------------
 
@@ -569,9 +699,14 @@ def lo_item(item):
     ws0, _peak0 = core.process_memory()
     forced = int(R.JOB.get('tile_px') or 0)
     tile = forced or core.choose_tile(W, H, R.BUDGET, ws0 or 0, views=len(views))[0]
+    bk = R.NATIVE['baker']  # FSS OptiX (decision 5), or None: Cycles
+    baker = R.native.NAME if bk is not None else 'Cycles'
+    if bk is not None:  # the baker's largest tile
+        while tile > core.TILE_MIN and tile * tile > int(bk.ready['max_tile_pixels'] or tile * tile):
+            tile //= 2
     tiles = core.tile_grid(W, H, tile)
     n = len(tiles)
-    R.log(f"  {item['name']}: {' and '.join(core.LO_NAMES[g] for g in groups)} by Cycles, LO master {W} x {H} px "
+    R.log(f"  {item['name']}: {' and '.join(core.LO_NAMES[g] for g in groups)} by {baker}, LO master {W} x {H} px "
           f"({'its layout kept' if kept else 'a new layout'}; 1/{frac} of {D_ao:.6g} px/m from {d_from}), tile "
           f"{tile} px, {n} tile(s); {len(views)} view(s)" + (f', copies {combine.lower()}' if combine else '')
           + (', poses Most Lit' if any(v['most_lit'] for v in views) else '')
@@ -584,9 +719,81 @@ def lo_item(item):
     ns = len(m['skirt_pos'])
     posj = pos + delta
     skirt_pos = m['skirt_pos'] + delta if ns else m['skirt_pos']
-    times = dict(bake=0.0, denoise=0.0, split=0.0)
+    times = dict(bake=0.0, denoise=0.0, split=0.0, trace=0.0, scene=0.0, target=0.0)
     done = [0]
     calls = [0]
+    rays = [0]
+    if bk is not None:  # the job's LO scene once, this master's target
+        try:
+            tn = time.time()
+            index = native_scene(bk)
+            times['scene'] = time.time() - tn
+            tn = time.time()
+            ta = native_module().target_args(
+                __import__('sys').modules[__name__], index, item, views, m, posj, tris, cnm, skirt_pos, tri_src,
+                want_rgb, want_y, combine, samples, core.SEEDS[0] + R.SEED_OFFSET, R.native.pieces)
+            R.state.update(phase='')
+            bk.job_info(R._run['i'] + 1, len(R.ITEMS), item['name'])
+            ready = bk.load_lo_target(**ta)
+            del ta
+            times['target'] = time.time() - tn
+            if KILL_BAKER and bk.proc is not None:  # tests: the baker ends during the master
+                bk.proc.kill()
+                bk.proc.wait()
+        except Exception as exc:  # noqa: BLE001
+            raise R.NativeFailed('its LO scene or target') from exc
+        R.log(f"    {baker}: {ready['views']} view(s), {ready['core']} core and {ready['skirt']} skirt pieces, "
+              f"{ready['portal_triangles']} portal triangles, {samples} samples, "
+              f"{ready['gpu_bytes'] / 2 ** 20:.0f} MB on the GPU, in {times['target']:.2f} s")
+
+    def native_values(i, rect):
+        """The tile from FSS OptiX as view_values gives Cycles' (per piece (rgb, y, ok)); FSS_LO_BAKE_DUMP: each
+        view's own values saved first (only_view). None when cancelled in the tile."""
+        asked = [False]
+        last = [time.time()]
+
+        def on_progress(p):
+            if not asked[0] and os.path.exists(R.CANCEL):
+                asked[0] = True
+                bk.cancel_tile()
+            if (p.get('views') or 1) > 1:
+                R.state['pose'] = min(int(p['view']), int(p['views']))
+            if time.time() - last[0] >= R.STATUS_EVERY_S:
+                last[0] = time.time()
+                R.write_status()
+
+        def split4(X):
+            ok = X[..., 0] > -0.5
+            rgb = X[..., :3].astype(np.float64) if want_rgb else None
+            y = X[..., 3].astype(np.float64) if want_y else None
+            return rgb, y, ok
+        try:
+            if DUMP:
+                os.makedirs(DUMP, exist_ok=True)
+                for v in range(len(views)):
+                    got = bk.lo_bake_tile(rect, tile=done[0], tiles=n, on_progress=on_progress, only_view=v + 1)
+                    if got is None:
+                        return None
+                    for part, X in enumerate(got[:2]):
+                        rgb, y, ok = split4(X)
+                        if not ok.any():
+                            continue
+                        d = {}
+                        if rgb is not None:
+                            d['rgb'] = np.where(ok[..., None], rgb, -1.0)
+                        if y is not None:
+                            d['y'] = np.where(ok, y, -1.0)
+                        np.savez(os.path.join(DUMP, f"{key}.t{i}.v{v}.p{part}.npz"), **d)
+            got = bk.lo_bake_tile(rect, tile=done[0], tiles=n, on_progress=on_progress)
+        except Exception as exc:  # noqa: BLE001
+            raise R.NativeFailed(f'tile {done[0]} of {n}') from exc
+        if got is None:
+            return None
+        A, B, td = got
+        times['bake'] += td['seconds']
+        times['trace'] += td['trace_s']
+        rays[0] += int(td['rays'])
+        return [split4(A), split4(B)]
 
     def view_values(pcs, i, img, px):
         """Per piece (core, skirt): (rgb, y) combined over the views (None where not wanted or no piece)."""
@@ -701,18 +908,28 @@ def lo_item(item):
         wh = np.array([w, h], dtype=np.float64)
         csel = core.tris_in_window(cuv, x0, y0, w, h)
         ssel = core.tris_in_window(m['skirt_uv'], x0, y0, w, h) if ns else np.zeros(0, dtype=np.int64)
+        if bk is not None and (len(csel) or len(ssel)):
+            got = native_values(i, rect)
+            if got is None:  # cancelled in the tile: the job stops as after a tile (step closes this master)
+                if not os.path.exists(R.CANCEL):
+                    with open(R.CANCEL, 'w', encoding='utf-8') as f:
+                        f.write('cancel\n')
+                while True:
+                    yield done[0]
         if len(csel) or len(ssel):
-            ct = core_tris[csel]
-            pc = (posj[tris[ct]], cnm[ct], (cuv[csel] - off) / wh) if len(csel) else None
-            ps = ((skirt_pos[ssel], m['skirt_n'][ssel], (m['skirt_uv'][ssel] - off) / wh) if len(ssel) else None)
-            img = R.new_float_image('FSS_LO_TILE', w, h)
-            px = np.empty(w * h * 4, dtype=np.float32)
-            try:
-                got = yield from view_values((pc, ps), i, img, px)
-            finally:
-                S['piece_mat'].node_tree.nodes.active.image = None
-                bpy.data.images.remove(img)
-                del px
+            if bk is None:
+                ct = core_tris[csel]
+                pc = (posj[tris[ct]], cnm[ct], (cuv[csel] - off) / wh) if len(csel) else None
+                ps = ((skirt_pos[ssel], m['skirt_n'][ssel], (m['skirt_uv'][ssel] - off) / wh) if len(ssel)
+                      else None)
+                img = R.new_float_image('FSS_LO_TILE', w, h)
+                px = np.empty(w * h * 4, dtype=np.float32)
+                try:
+                    got = yield from view_values((pc, ps), i, img, px)
+                finally:
+                    S['piece_mat'].node_tree.nodes.active.image = None
+                    bpy.data.images.remove(img)
+                    del px
             A, B = got
             cm = A[2] if A is not None else np.zeros((h, w), bool)
             sm = np.zeros((h, w), bool)
@@ -753,6 +970,11 @@ def lo_item(item):
         finished = True
     finally:
         reset_scene()
+        if bk is not None and R.NATIVE['baker'] is bk:
+            try:
+                bk.release_lo_target()
+            except Exception:  # noqa: BLE001
+                pass
         if not finished:
             for w_ in writers:
                 w_.abort()
@@ -776,14 +998,25 @@ def lo_item(item):
     old_lo = entry.get('lo') or {}
     layers = dict(old_lo.get('layers') or {}) if kept else {}
     gb = 2 ** 30
+    rec = dict(st)
+    if rec.get('bounce') == 'SURFACE' and not S.get('grey_used'):
+        rec['grey'] = None  # light-occlusion journal decision 25: no surface used the grey, so it does not grade
+    # light-occlusion journal decision 47: the LO pose frames asked for (per copy), graded against the LO Poses
+    pose_key = [list(c['poses']) if c.get('poses') else None for c in (item.get('copies') or [item])]
+    pose_key = pose_key if any(k is not None for k in pose_key) else None
     for g in groups:
-        layers[g] = dict(mesh_hash=mh, settings=dict(st), baked_at=stamp, views=len(views), combine=combine,
+        layers[g] = dict(mesh_hash=mh, settings=dict(rec), baked_at=stamp, views=len(views), combine=combine,
+                         poses=pose_key,
                          most_lit=any(v['most_lit'] for v in views), denoise=dn, portals=len(S['portals']),
-                         decals=len(S['decals']), occluders=len(item['occluders']), baker='Cycles',
+                         decals=len(S['decals']), occluders=len(item['occluders']), baker=baker,
+                         baker_version=bk.version if bk is not None else bpy.app.version_string,
+                         baker_why=(R.NATIVE['why'] or None) if bk is None and R.BAKER != 'CYCLES' else None,
                          map_differs_px=int(differs))
     entry['lo'] = dict(W=W, H=H, density=float(D), ao_density=float(D_ao), fraction=frac, mesh_hash=mh,
                        tris=int(len(tri_src)), islands=int(m['n_islands']), layers=layers,
                        times=dict(build_s=round(t_build, 3), bake_s=round(times['bake'], 3),
+                                  **(dict(trace_s=round(times['trace'], 3), native_scene_s=round(times['scene'], 3),
+                                          target_s=round(times['target'], 3)) if bk is not None else {}),
                                   compose_s=round(t_compose, 3), denoise_split_s=round(times['denoise_split'], 3),
                                   scene_s=round(S.get('seconds', 0.0), 3), total_s=round(time.time() - t0, 3)),
                        calls=int(calls[0]), tile=int(tile), n_tiles=int(n),
@@ -791,11 +1024,13 @@ def lo_item(item):
     R.update_index(entry)
     if kept and differs:
         R.log(f"  {item['name']}: {differs} px of the stored LO map differ from this bake's coverage")
-    R.log(f"  {item['name']}: LO bake {times['bake']:.1f} s in {calls[0]} Cycles calls, composed in "
+    R.log(f"  {item['name']}: LO bake {times['bake']:.1f} s "
+          + (f"by {baker} (trace {times['trace']:.1f} s, {rays[0] / 1e9:.2f} G rays)" if bk is not None
+             else f"in {calls[0]} Cycles calls") + ", composed in "
           f"{t_compose:.2f} s, " + (f"denoised by OIDN ({dn['device']}) and split in {times['denoise_split']:.1f} s"
                                     if dn else f"split without denoise in {times['denoise_split']:.1f} s"))
     res = dict(status='baked', W=W, H=H, tile=int(tile), n_tiles=int(n), bake_s=round(times['bake'], 3),
-               total_s=round(time.time() - t0, 3), baker='Cycles', layers=groups, n_poses=len(views),
+               total_s=round(time.time() - t0, 3), baker=baker, layers=groups, n_poses=len(views),
                layout_kept=bool(kept), peak_working_set_gb=entry['lo']['peak_working_set_gb'])
     if notes:
         res['note'] = '; '.join(notes)

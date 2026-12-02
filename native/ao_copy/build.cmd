@@ -19,7 +19,7 @@ cl /nologo /c /O2 /MT /W3 /DNDEBUG /D_CRT_SECURE_NO_WARNINGS "%ZLIB%\adler32.c" 
     "%ZLIB%\inflate.c" "%ZLIB%\inffast.c" "%ZLIB%\inftrees.c" "%ZLIB%\zutil.c" "%ZLIB%\deflate.c" ^
     "%ZLIB%\trees.c" /Fo"%OBJ%\zlib\\" || exit /b 1
 cl /nologo /O2 /fp:precise /MT /EHsc /std:c++17 /W4 /WX /DNDEBUG /LD "%HERE%fss_ao_copy.cpp" "%HERE%fss_ao_open.cpp" ^
-    "%HERE%fss_ao_png.cpp" "%HERE%fss_ao_pixels.cpp" "%HERE%fss_ao_compose.cpp" "%HERE%fss_ao_scene.cpp" "%OBJ%\zlib\adler32.obj" "%OBJ%\zlib\crc32.obj" "%OBJ%\zlib\inflate.obj" ^
+    "%HERE%fss_ao_png.cpp" "%HERE%fss_ao_pixels.cpp" "%HERE%fss_ao_compose.cpp" "%HERE%fss_ao_scene.cpp" "%HERE%fss_ao_master.cpp" "%OBJ%\zlib\adler32.obj" "%OBJ%\zlib\crc32.obj" "%OBJ%\zlib\inflate.obj" ^
     "%OBJ%\zlib\inffast.obj" "%OBJ%\zlib\inftrees.obj" "%OBJ%\zlib\zutil.obj" "%OBJ%\zlib\deflate.obj" ^
     "%OBJ%\zlib\trees.obj" /Fo"%OBJ%\\" /Fe"%OUT%\fss_ao_copy.dll" ^
     /link /NOLOGO /INCREMENTAL:NO /IMPLIB:"%OBJ%\fss_ao_copy.lib" || exit /b 1

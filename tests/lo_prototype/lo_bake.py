@@ -3,7 +3,7 @@
     cpucap.exe 50 blender.exe -b --factory-startup tests/_work/ia/COCKPIT.blend --python tests/lo_prototype/lo_bake.py
         -- out=<folder> mode=holes|bake|check
            [passes=D,Bgrey,Breal,AO,D_s2,Breal_s2,white,Bgrey8,Bgrey16,Breal4,Breal16]
-           [targets=a,b,c,d,e] [px=256] [samples=256] [rays=4000] [save=<file.blend>] [enclosure=tight|loose] [fill=<v>]
+           [targets=a,b,c,d,e] [px=256] [samples=256] [rays=4000] [save=<file.blend>] [grey=0.21] [enclosure=tight|loose] [fill=<v>]
 
 The file is never saved over; `save` writes the prepared scene as a new file (tests/_work/lo_gi/ only). The copy's
 images point at the texture folder relative to the production file; they are read (never written) from `textures`
@@ -61,7 +61,8 @@ GREY = 0.21
 TEXTURES = r'G:\e-jets-e2\assets\visual\texture'  # read only: the images the copy's relative paths miss
 GLASS_CLASSES = ('GLASS', 'WNDSHIELD')
 HELPER_CLASSES = ('DECAL', 'DECAL_EM', 'DECAL_FROST', 'DECAL_BLEND', 'INVIS', 'OCCLUDER')
-# pass: (bake type, light passes, materials (0 grey, 1 real), diffuse bounces, seed, world (0 black, 1 white), portals)
+# pass: (bake type, light passes, materials (0 grey, 1 real, 2 full: Session 6, each surface's own Principled BSDF),
+# diffuse bounces (also the glossy ones for 2), seed, world (0 black, 1 white), portals)
 PASSES = {
     'D': ('DIFFUSE', ('DIRECT',), 0, 4, 1, 0.0, True),
     'D_s2': ('DIFFUSE', ('DIRECT',), 0, 4, 2, 0.0, True),
@@ -72,6 +73,8 @@ PASSES = {
     'Breal_s2': ('DIFFUSE', ('INDIRECT',), 1, 8, 2, 0.0, True),
     'Breal4': ('DIFFUSE', ('INDIRECT',), 1, 4, 1, 0.0, True),
     'Breal16': ('DIFFUSE', ('INDIRECT',), 1, 16, 1, 0.0, True),
+    'Bfull': ('DIFFUSE', ('INDIRECT',), 2, 8, 1, 0.0, True),
+    'Bfull_s2': ('DIFFUSE', ('INDIRECT',), 2, 8, 2, 0.0, True),
     'AO': ('AO', (), 0, 4, 1, 0.0, False),
     'white': ('DIFFUSE', ('DIRECT', 'INDIRECT'), 0, 4, 1, 1.0, False),
 }
@@ -79,7 +82,7 @@ PASSES = {
 
 def parse_args():
     args = dict(mode='bake', passes='D', targets='a,b,c,d,e', px='256', samples='256', rays='4000', save='',
-                textures=TEXTURES, enclosure='', fill='0')
+                textures=TEXTURES, enclosure='', fill='0', grey=str(GREY))
     for a in sys.argv[sys.argv.index('--') + 1:]:
         k, v = a.split('=', 1)
         args[k] = v
@@ -181,12 +184,41 @@ def rewrite_material(mat):
                 real.inputs['Color'].default_value = tuple(v)[:3] + (1.0,) if hasattr(v, '__len__') else (v, v, v, 1)
             a = p.inputs['Alpha']
             alpha_src, alpha_val = _through(a), float(a.default_value)
+        full = None
+        if p is not None:  # Session 6: the surface's own BSDF (roughness, metal, normal map ...), emission off
+            full = nt.nodes.new('ShaderNodeBsdfPrincipled')
+            for attr in ('distribution', 'subsurface_method'):
+                setattr(full, attr, getattr(p, attr))
+            for i, inp in enumerate(p.inputs):
+                if inp.name == 'Alpha' or i >= len(full.inputs) or not hasattr(full.inputs[i], 'default_value'):
+                    continue
+                src_i = _through(inp)
+                if src_i is not None:
+                    nt.links.new(src_i, full.inputs[i])
+                elif hasattr(inp, 'default_value'):
+                    full.inputs[i].default_value = inp.default_value
+            for link in list(full.inputs['Base Color'].links):
+                nt.links.remove(link)
+            if real.inputs['Color'].is_linked:
+                nt.links.new(real.inputs['Color'].links[0].from_socket, full.inputs['Base Color'])
+            else:
+                full.inputs['Base Color'].default_value = real.inputs['Color'].default_value
+            for link in list(full.inputs['Emission Strength'].links):
+                nt.links.remove(link)
+            full.inputs['Emission Strength'].default_value = 0.0
+            full.inputs['Alpha'].default_value = 1.0
         sw = nt.nodes.new('ShaderNodeMixShader')
         sw.name = 'LO_SWITCH'
         sw.inputs[0].default_value = 0.0
         nt.links.new(grey.outputs[0], sw.inputs[1])
         nt.links.new(real.outputs[0], sw.inputs[2])
         shader = sw
+        fm = nt.nodes.new('ShaderNodeMixShader')  # LO_FULL: 0 the switch's diffuse, 1 the full material
+        fm.name = 'LO_FULL'
+        fm.inputs[0].default_value = 0.0
+        nt.links.new(sw.outputs[0], fm.inputs[1])
+        nt.links.new((full or real).outputs[0], fm.inputs[2])
+        shader = fm
         if alpha_src is not None or alpha_val < 1.0:
             tr = nt.nodes.new('ShaderNodeBsdfTransparent')
             am = nt.nodes.new('ShaderNodeMixShader')
@@ -195,7 +227,7 @@ def rewrite_material(mat):
             else:
                 am.inputs[0].default_value = alpha_val
             nt.links.new(tr.outputs[0], am.inputs[1])
-            nt.links.new(sw.outputs[0], am.inputs[2])
+            nt.links.new(fm.outputs[0], am.inputs[2])
             shader = am
             kind += '+alpha'
     for o in outs:
@@ -207,11 +239,15 @@ def rewrite_material(mat):
 
 
 def set_switch(value):
+    """0 grey, 1 the real albedo (diffuse), 2 the full material (Session 6)."""
     for m in bpy.data.materials:
         if m.node_tree is not None:
             n = m.node_tree.nodes.get('LO_SWITCH')
             if n is not None:
-                n.inputs[0].default_value = value
+                n.inputs[0].default_value = min(value, 1.0)
+            f = m.node_tree.nodes.get('LO_FULL')
+            if f is not None:
+                f.inputs[0].default_value = 1.0 if value >= 2 else 0.0
 
 
 def world_mesh(obj, dg, name):
@@ -599,6 +635,10 @@ def run_passes(scene, portal, targets, passes, samples, out, ao_distance, fill=0
         set_switch(float(real))
         cy = scene.cycles
         cy.samples, cy.seed, cy.diffuse_bounces = samples, seed, bounces
+        full_mat = real == 2  # Session 6: glossy bounces and reflective caustics for the full material only
+        cy.glossy_bounces = bounces if full_mat else 0
+        cy.caustics_reflective = full_mat
+        cy.blur_glossy = 0.0
         for _o, img in targets.values():
             lc.fill(img, -1.0)
         dt = lc.bake(scene, objs, kind, lights)
@@ -616,6 +656,8 @@ def run_passes(scene, portal, targets, passes, samples, out, ao_distance, fill=0
 
 def main():
     args = parse_args()
+    global GREY
+    GREY = float(args['grey'])  # Session 6: the grey of every surface and of the box (decision 9)
     out = args['out']
     os.makedirs(out, exist_ok=True)
     scene = bpy.context.scene

@@ -28,7 +28,7 @@
 extern "C" {
 #endif
 
-#define FSS_AO_COPY_VERSION 8
+#define FSS_AO_COPY_VERSION 11
 
 #define FSS_AO_COPY_OK 0
 #define FSS_AO_COPY_E_ARGS (-1)     /* a null pointer, a size or a level out of range */
@@ -39,6 +39,7 @@ extern "C" {
 #define FSS_AO_COPY_E_LIBRARY (-6)  /* libjxl could not be loaded from the folder given */
 #define FSS_AO_COPY_E_UNSUPPORTED (-7) /* a PNG this library does not read (a palette, interlace, another depth) */
 #define FSS_AO_COPY_E_SPACE (-8)    /* an output buffer too small: the size it needs is returned */
+#define FSS_AO_COPY_E_STOPPED (-9)  /* fss_ao_copy_run: stopped by its flag (Cancel) */
 
 #define FSS_AO_COPY_MAX_LEVEL 64 /* sub-samples per pixel axis at most */
 
@@ -159,6 +160,136 @@ typedef struct fss_ao_soften {
 FSS_AO_COPY_API int32_t fss_ao_copy_soften(const fss_ao_master *master, const fss_ao_soften *soften, int64_t n,
                                            const int64_t *tri_ids, const double *P3, const double *vals,
                                            int64_t threads, double *out, int64_t *changed);
+
+/* The copy of one master (interface version 11, light-occlusion journal decision 46; source in fss_ao_master.cpp):
+ * the Python that ran per master around the calls above, in C++. */
+
+/* A hinge (_hinged_uv): u's UV triangle (3 x 2 target px, into out) laid flat across the edge of t opposite corner k;
+ * 0, or an error code. A caller's function (the Python fit, ao_bake_core.COPY_FIT 'PYTHON') is called on the thread
+ * that called fss_ao_copy_window or fss_ao_copy_run, never on another. */
+typedef int32_t (*fss_ao_hinge_fn)(void *user, int64_t t, int64_t k, int64_t u, double *out);
+
+/* The mesh of a copy (copy_master's arguments and copy_context). Every field 8 bytes. */
+typedef struct fss_ao_copy_mesh {
+    int64_t n_tris;           /* the master's triangles (tri_src's) */
+    const double *uvpx;       /* (n_tris, 3, 2) target px (-1e6 for the triangles not in the set) */
+    int64_t n_verts;
+    const double *pos;        /* (n_verts, 3) world positions */
+    const int64_t *tris;      /* (n_tris, 3) */
+    const int64_t *wt;        /* (n_tris, 3) welded vertex ids */
+    const int64_t *nb;        /* (n_tris, 3) the neighbour across the edge opposite each corner, -1 none */
+    const double *tri_normal; /* (n_tris, 3) unit normals */
+    const int64_t *kt;        /* (n_tris) sub-samples per pixel axis */
+    const int64_t *kt_raw;    /* (n_tris) before the cap (counts only; may be null) */
+} fss_ao_copy_mesh;
+
+/* copy_master's rule. Every field 8 bytes. */
+typedef struct fss_ao_copy_rule {
+    int64_t padding;              /* px of padding */
+    int64_t kmax;                 /* the cap of kt (the count of pixels at it) */
+    int64_t blend;                /* 1: decision 108 (inside pixels across faces blended) */
+    int64_t blend_min;            /* BLEND_MIN_LEVEL */
+    int64_t filter;               /* with blend: 0 box, 1 adaptive, 2 wide */
+    double fold_cos;              /* decision 78: padding beyond a fold sharper than this continues its own face */
+    int64_t chunk;                /* sub-samples of a block of inside pixels of one level (COPY_CHUNK) */
+    double soft_cos;              /* unused (Soften's angle is the soften struct's surface_cos) */
+    const fss_ao_soften *soften;  /* Soften Sharp Edges, or null */
+    fss_ao_hinge_fn hinge;        /* null: the C++ fit (fss_ao_copy_hinge) */
+    void *hinge_user;
+} fss_ao_copy_rule;
+
+/* copy_master(pos, tris, uvpx, tisl, master, (x0, y0, w, h), ...) for n_comp masters of one layout (a channel's
+ * components): out (n_comp x h x w; -1 where nothing is written), owner and steps (h x w int64), count (h x w int32),
+ * stats[9]: inside_px, padding_px, clamped_inside_points, clamped_padding_points, padding_without_neighbour,
+ * padding_at_folds, stacked_px (0 here), softened_px (the last component's), px_at_k_cap; levels[65]: the inside
+ * pixels at each level. Bit-identical to the numpy code it replaced (with the Python hinge). */
+FSS_AO_COPY_API int32_t fss_ao_copy_window(const fss_ao_master *masters, int64_t n_comp, const fss_ao_copy_mesh *mesh,
+                                           const fss_ao_copy_rule *rule, int64_t x0, int64_t y0, int64_t w, int64_t h,
+                                           int64_t threads, double *out, int64_t *owner, int64_t *steps,
+                                           int32_t *count, int64_t *stats, int64_t *levels);
+
+/* One master of apply_set_steps (its worker's bands). Every field 8 bytes. */
+typedef struct fss_ao_copy_job {
+    int64_t W, H;                    /* the target */
+    int64_t x0, y0, w, h;            /* the master's crop */
+    int64_t band_rows, halo;         /* target rows per band, the halo copied around a band */
+    double flat;                     /* NaN, or every value LO's mean (light-occlusion journal decision 24) */
+    double strength;                 /* AO Strength (1: as baked; decision 106) */
+    int64_t n_q;                     /* the target's components (the inside values kept of the first n_q) */
+    const volatile int64_t *stop;    /* not 0: stop at the next band or stage (may be null) */
+    volatile double *progress;       /* the share of the crop's rows done (may be null) */
+    const volatile int64_t *running; /* the workers copying now (may be null: 1) */
+    int64_t threads_all;             /* a band's threads: threads_fixed when > 0, else */
+    int64_t threads_min;             /*   max(min(threads_min, threads_all), threads_all / running) */
+    int64_t threads_fixed;
+} fss_ao_copy_job;
+
+typedef struct fss_ao_copy_result fss_ao_copy_result; /* opaque; freed by fss_ao_copy_result_take or _free */
+
+/* The bands of a master's crop, each copied with its halo (fss_ao_copy_window), LO's mean and AO Strength applied,
+ * the values quantized (rint(clip(v, 0, 1) x 65535)): the inside texels (owner >= 0, a value) and the padding texels
+ * (no owner, 1 to padding steps, a value) of the band's rows. counts[4]: inside texels, padding texels, stacked_px,
+ * softened_px (each band's window, halo included). FSS_AO_COPY_E_STOPPED when job->stop was set (nothing kept). */
+FSS_AO_COPY_API int32_t fss_ao_copy_run(const fss_ao_master *masters, int64_t n_comp, const fss_ao_copy_mesh *mesh,
+                                        const fss_ao_copy_rule *rule, const fss_ao_copy_job *job,
+                                        fss_ao_copy_result **result, int64_t *counts);
+
+/* The run's results copied out and freed: inside (h x w, 0 or 1), vals (min(n_comp, n_q) x inside texels, in
+ * row-major order), the padding texels' flat target index (row x W + column), step (int32) and values (n_comp x
+ * padding texels), in row-major order. */
+FSS_AO_COPY_API int32_t fss_ao_copy_result_take(fss_ao_copy_result *result, uint8_t *inside, uint16_t *vals,
+                                                int64_t *pend_idx, int32_t *pend_step, uint16_t *pend_vals);
+FSS_AO_COPY_API void fss_ao_copy_result_free(fss_ao_copy_result *result);
+
+/* soften_context's inputs. Every field 8 bytes. */
+typedef struct fss_ao_soften_in {
+    int64_t n_tris;
+    int64_t n_verts;
+    const double *pos;        /* (n_verts, 3) */
+    const int64_t *tris;      /* (n_tris, 3) */
+    const int64_t *wt;        /* (n_tris, 3) welded */
+    const double *tri_normal; /* (n_tris, 3) */
+    const double *uvpx;       /* (n_tris, 3, 2) target px */
+    const uint8_t *use;       /* (n_tris) the texture set's */
+    const double *cn;         /* (n_tris, 3, 3) corner normals, or null (every fold smooth) */
+    double sharp_cos;
+    double width;             /* m */
+    int64_t max_samples;
+    int64_t kd;               /* 1: the candidates here (a range search in float64); 0: the caller's */
+} fss_ao_soften_in;
+
+typedef struct fss_ao_soften_built fss_ao_soften_built; /* opaque; freed by fss_ao_soften_take or _free */
+
+/* soften_context: the folds (E, A, B, mX, mY, hX, hY, convex as fss_ao_soften, in edge_groups' order), the widths Wt
+ * (n_tris), and with kd 1 the candidates (start, n_tris + 1; cand). counts[2]: the folds, the candidates. */
+FSS_AO_COPY_API int32_t fss_ao_soften_build(const fss_ao_soften_in *in, int64_t threads, fss_ao_soften_built **built,
+                                            int64_t *counts);
+FSS_AO_COPY_API int32_t fss_ao_soften_take(fss_ao_soften_built *built, int64_t *E, double *A, double *B, double *mX,
+                                           double *mY, double *hX, double *hY, uint8_t *convex, double *Wt,
+                                           int64_t *start, int64_t *cand);
+FSS_AO_COPY_API void fss_ao_soften_free(fss_ao_soften_built *built);
+
+/* _neighbours(wt): the neighbour (n_tris, 3) across the edge opposite each corner (-1 none), edge_groups' choice. */
+FSS_AO_COPY_API int32_t fss_ao_copy_neighbours(const int64_t *wt, int64_t n_tris, int64_t *nb);
+
+/* The cover of a window: mask (h x w) 1 where raster_window's owner of the triangles uvpx (n_tris, 3, 2) is >= 0,
+ * rasterized band_rows rows at a time. */
+FSS_AO_COPY_API int32_t fss_ao_copy_cover(const double *uvpx, int64_t n_tris, int64_t x0, int64_t y0, int64_t w,
+                                          int64_t h, int64_t band_rows, int64_t threads, uint8_t *mask);
+
+/* _hinged_uv in C++ (decision 46: its least squares by a Jacobi rotation, not numpy's lstsq). */
+FSS_AO_COPY_API int32_t fss_ao_copy_hinge(const fss_ao_copy_mesh *mesh, int64_t t, int64_t k, int64_t u, double *out);
+
+/* Apply's Occlusion (interface version 10, light-occlusion journal decisions 38 and 39): the AO and the LO of a target
+ * combined per texel, the arithmetic of the Preview's nodes (ao_bake_preview.build) in float64 on the 16-bit values:
+ * ao = AO / 65535, lo = LO / 65535, M = min(1, max(0, level x pow(lo / pivot, contrast))) (pow: ucrtbase's, numpy's),
+ * formula 1: v = base x ao + (1 - base) x M; formula 2: v = ao x (base + (1 - base) x M); out = rint(min(1, max(0, v))
+ * x 65535) (round half to even). no_lo (may be null): 1 where the texel has no LO value, out = the AO there. W x H
+ * texels row-major, rows split over the threads (1 to 1024); out may be ao. pivot > 0. FSS_AO_COPY_E_LIBRARY when
+ * ucrtbase's pow cannot be loaded. */
+FSS_AO_COPY_API int32_t fss_ao_occlusion(const uint16_t *ao, const uint16_t *lo, const uint8_t *no_lo, int64_t W,
+                                         int64_t H, int64_t formula, double level, double contrast, double pivot,
+                                         double base, int64_t threads, uint16_t *out);
 
 /* The bake's post-processing (interface version 5, bake-post-native journal; source in fss_ao_compose.cpp). */
 

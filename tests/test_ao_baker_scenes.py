@@ -193,6 +193,7 @@ def item_scene(job, item):
                     static[oc.name] = add(oc, set(occ['skip_slots']))
                 vis.append(static[oc.name])
             got = None
+            most_lit = c.get('pose_combine') == 'LIGHTEST'  # decision 116
             if c.get('poses'):
                 ref = core.evaluated_triangles(o, bpy.context.evaluated_depsgraph_get())['co']
                 got = poses_of(o, c['poses'], ref, shift, posed, add)
@@ -200,14 +201,15 @@ def item_scene(job, item):
                     notes.append(f'{o.name}: its mesh deforms between poses: baked in the current frame')
             if got is None:
                 vis = vis + [add(oc, skip) for oc, skip in posed]
-                views.append(dict(transform=X, copy=ci, occluders=vis, cposes=1))
+                views.append(dict(transform=X, copy=ci, occluders=vis, cposes=1, most_lit=False))
             else:
                 for M, idx in got:
-                    views.append(dict(transform=M @ X, copy=ci, occluders=vis + idx, cposes=len(got)))
+                    views.append(dict(transform=M @ X, copy=ci, occluders=vis + idx, cposes=len(got),
+                                      most_lit=most_lit and len(got) > 1))
         order = {c: k for k, c in enumerate(dict.fromkeys(v['copy'] for v in views))}
         for v in views:
             v['copy'] = order[v['copy']]
-            share = v['cposes'] * (len(order) if combine in ('AVERAGE', 'ONE') else 1)
+            share = (1 if v['most_lit'] else v['cposes']) * (len(order) if combine in ('AVERAGE', 'ONE') else 1)
             v['samples'] = core.view_samples(samples, share, split)  # decision 49
     else:
         frames = item.get('poses') or None
@@ -225,8 +227,9 @@ def item_scene(job, item):
             notes.append('its mesh deforms between poses: baked in the current frame only')
             static += [add(o, skip) for o, skip in posed]
         if got:
-            vs = core.view_samples(samples, len(got), split)
-            views = [dict(transform=M, copy=0, samples=vs, occluders=static + idx) for M, idx in got]
+            lit = (item.get('pose_combine') or 'AVERAGE') == 'LIGHTEST' and len(got) > 1  # decision 116
+            vs = samples if lit else core.view_samples(samples, len(got), split)
+            views = [dict(transform=M, copy=0, samples=vs, occluders=static + idx, most_lit=lit) for M, idx in got]
         else:
             views = [dict(transform=np.eye(4), copy=0, samples=samples, occluders=static)]
     nf = int(item.get('falloff') or 0)
@@ -332,15 +335,30 @@ def suite(ch):
     check('falloff-not-darker', lighter, mean_off=round(float(vals[False].mean() / 65535), 5),
           mean_on=round(float(vals[True].mean() / 65535), 5),
           darker_pixels=int((vals[True] < vals[False] - 1).sum()))
-    # the wheel: 8 poses, PEG posed with it, SLAB against
+    # the wheel: 8 poses, PEG posed with it, SLAB against; each pose combine (decision 116), byte for byte, and Most
+    # Lit not darker than Average
     tb.build_wheel_scene()
-    job = job_items(['W'])
-    item = job['items'][0]
-    sc = item_scene(job, item)
-    check('wheel-item', len(sc['views']) == 8 and len(item.get('poses') or ()) == 8, poses=item.get('poses'),
-          occluders=[o['name'] for o in item['occluders']], posed=[o['name'] for o in item['occluders'] if o['posed']],
-          occluder_meshes=len(sc['occluders']))
-    combination_check(ch, sc, 'wheel-8-poses')
+    bpy.context.scene.fss_ao_bake.sample_quality = 'FULL'  # the same views and samples in both: max >= mean per pixel
+    wheel = {}
+    for mode in ('AVERAGE', 'LIGHTEST'):
+        bpy.context.scene.fss_ao_bake.pose_combine = mode
+        job = job_items(['W'])
+        item = job['items'][0]
+        sc = item_scene(job, item)
+        check(f'wheel-item-{mode.lower()}', len(sc['views']) == 8 and len(item.get('poses') or ()) == 8
+              and item.get('pose_combine') == mode and all(v['most_lit'] == (mode == 'LIGHTEST') for v in sc['views']),
+              poses=item.get('poses'), occluders=[o['name'] for o in item['occluders']],
+              posed=[o['name'] for o in item['occluders'] if o['posed']], occluder_meshes=len(sc['occluders']),
+              samples=sorted({v['samples'] for v in sc['views']}))
+        b = combination_check(ch, sc, f'wheel-8-poses-{mode.lower()}')
+        wheel[mode] = b.M16[core.code_filled(b.codes)].astype(np.float64)
+    bpy.context.scene.fss_ao_bake.pose_combine = 'LIGHTEST'
+    bpy.context.scene.fss_ao_bake.sample_quality = 'SPLIT'
+    check('wheel-most-lit-not-darker', bool(np.all(wheel['LIGHTEST'] >= wheel['AVERAGE'] - 1))
+          and wheel['LIGHTEST'].mean() > wheel['AVERAGE'].mean(),
+          mean_average=round(float(wheel['AVERAGE'].mean() / 65535), 5),
+          mean_most_lit=round(float(wheel['LIGHTEST'].mean() / 65535), 5),
+          darker_pixels=int((wheel['LIGHTEST'] < wheel['AVERAGE'] - 1).sum()))
     return failed
 
 

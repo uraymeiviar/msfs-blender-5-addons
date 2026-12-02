@@ -62,7 +62,8 @@ CURV_GRADES = ('UP_TO_DATE', 'WIDTH', 'MISSING', 'NEEDS_AO')
 # for an AO bake (no master, its mesh changed, or its raw bake is gone)
 DN_GRADES = ('UP_TO_DATE', 'STALE', 'NEEDS_AO')
 GRADE_TEXT = {'UP_TO_DATE': 'up to date', 'SURROUNDINGS': 'surroundings changed', 'MESH': 'mesh changed',
-              'MISSING': 'missing', 'SETTINGS': 'settings changed'}
+              'MISSING': 'missing', 'SETTINGS': 'settings changed',
+              'WHITE': 'white (the AO alone)'}  # light-occlusion journal decision 49: Flatten LO White
 
 # the last refresh (computed by refresh(), read by the panel and Apply)
 _state = dict(items={}, by_object={}, excluded={}, sets={}, refreshed=None, folder=None)
@@ -205,7 +206,14 @@ def _has_animation(idb):
     ad = getattr(idb, 'animation_data', None)
     if ad is None:
         return False
-    return bool(ad.action) or any(len(t.strips) for t in ad.nla_tracks) or bool(len(ad.drivers))
+    # Light-occlusion journal decision 17: a muted NLA track or strip, or an empty action, is no animation (as in
+    # _anim_range), so an object under a muted animation alone stands still and is an ordinary occluder.
+    act = ad.action
+    if act is not None and not getattr(act, 'is_empty', False):
+        return True
+    if any(not s.mute for t in ad.nla_tracks if not t.mute for s in t.strips):
+        return True
+    return bool(len(ad.drivers))
 
 
 def is_mover(obj, scene):
@@ -347,6 +355,45 @@ def pose_count(obj, scene):
     return n if n > 0 else int(scene.fss_ao_bake.poses)
 
 
+def lo_pose_count(obj, scene):
+    """Light-occlusion journal decision 47: the object's LO pose count (its override, else the scene's LO Poses)."""
+    n = int(getattr(getattr(obj, 'fss_ao_bake', None), 'lo_poses', 0) or 0)
+    return n if n > 0 else int(getattr(scene.fss_ao_bake, 'lo_poses', 1))
+
+
+def lo_pose_key(item):
+    """Light-occlusion journal decision 47: the LO pose frames an item's master is baked with (per copy for a shared
+    mesh's), as its LO entry stores them; None when every source is baked in one pose."""
+    srcs = item.get('copies') or [item]
+    key = [list(c['lo_poses']) if c.get('mover') and c.get('lo_poses') else None for c in srcs]
+    return key if any(k is not None for k in key) else None
+
+
+def lo_flatten(obj, scene, item=None):
+    """Light-occlusion journal decisions 24 and 49: how the object's LO is used: 'WHITE' (LO 1, so the AO alone in
+    the Occlusion; no LO or GI bake), 'MEAN' (its master's mean on every texel) or None (as baked). Its Flatten LO
+    override; Auto: White when it moves (animated itself or through a parent, tagged Animated, or seen moving by the
+    last Refresh, item['mover']), else as baked."""
+    mode = getattr(getattr(obj, 'fss_ao_bake', None), 'lo_flatten', 'AUTO') or 'AUTO'
+    if mode != 'AUTO':
+        return {'WHITE': 'WHITE', 'ON': 'MEAN'}.get(mode)
+    moves = bool(obj is not None and is_mover(obj, scene)) or bool((item or {}).get('mover'))
+    return 'WHITE' if moves else None
+
+
+def lo_white(item, scene=None):
+    """Decision 49: the item's LO is White (no LO or GI master needed)."""
+    scene = scene if scene is not None else bpy.context.scene
+    return lo_flatten(bpy.data.objects.get(item.get('object') or ''), scene, item) == 'WHITE'
+
+
+def pose_combine(obj, scene):
+    """Decision 116: how the object's poses are combined, 'LIGHTEST' (Most Lit) or 'AVERAGE': its override, else the
+    scene's Pose Combine."""
+    mode = getattr(getattr(obj, 'fss_ao_bake', None), 'pose_combine', 'DEFAULT') or 'DEFAULT'
+    return scene.fss_ao_bake.pose_combine if mode == 'DEFAULT' else mode
+
+
 def pose_frames(obj, scene, n=None):
     """Decision 34: (frames, note) of a mover's poses: n frames spread evenly over its animation range, both ends
     included; when both ends are the same pose (a full turn, decision 41), n frames spread over the range without its
@@ -472,11 +519,12 @@ def instance_choice(selected, active=None, picked=''):
     return min(selected)
 
 
-def custom_refs(obj):
+def custom_refs(obj, attr='custom'):
     """Decisions 60 and 63: the object's Custom list by object name: (ignore, with its children); an object listed
-    twice is ignored when one of its items ignores it."""
+    twice is ignored when one of its items ignores it. attr 'lo_custom': its Light Occluders (light-occlusion journal
+    decision 35)."""
     refs = {}
-    for ref in getattr(getattr(obj, 'fss_ao_bake', None), 'custom', ()):
+    for ref in getattr(getattr(obj, 'fss_ao_bake', None), attr, ()):
         o = ref.object
         if o is None:
             continue
@@ -514,20 +562,23 @@ def custom_state_chain(refs, chain):
     return None
 
 
-def custom_occluders(obj, view_layer, scene_names=()):
+def custom_occluders(obj, view_layer, scene_names=(), attr='custom', scene_on=None):
     """Decisions 35, 60 and 63: the occluders of a Custom object, by name, sorted: `scene_names` (the scene rule's
     occluders, given when Scene as occluder is on) minus the objects the list ignores, plus the objects it adds that
     can occlude (meshes with faces in the view layer, not the object itself). An item with With its children on
-    covers the object's children at every depth; an item nearer to an object wins."""
+    covers the object's children at every depth; an item nearer to an object wins. attr 'lo_custom' with scene_on
+    True: the Light Occluders over the LO scene's blockers (light-occlusion journal decision 35)."""
     settings = getattr(obj, 'fss_ao_bake', None)
     if settings is None:
         return []
-    refs = custom_refs(obj)
+    refs = custom_refs(obj, attr)
     candidates = {n: view_layer.objects.get(n) for n in refs}
-    for ref in settings.custom:
+    for ref in getattr(settings, attr, ()):
         if ref.object is not None and getattr(ref, 'children', False):
             candidates.update((c.name, c) for c in ref.object.children_recursive)
-    names = set(scene_names) if getattr(settings, 'custom_scene', False) else set()
+    if scene_on is None:
+        scene_on = getattr(settings, 'custom_scene', False)
+    names = set(scene_names) if scene_on else set()
     occ = set()
     for n in names | set(candidates):
         o = candidates.get(n) or view_layer.objects.get(n)
@@ -737,15 +788,21 @@ def custom_values(obj):
 # LO and GI (light-occlusion journal, decision 16; Session 10's P15 to P18)
 # ---------------------------------------------------------------------------------------------------------------------
 
-LO_GRADES = ('UP_TO_DATE', 'SETTINGS', 'MESH', 'MISSING')
+LO_GRADES = ('UP_TO_DATE', 'SETTINGS', 'MESH', 'MISSING', 'WHITE')  # decision 49: WHITE, Flatten LO White
 
 
 def lo_settings(scene):
     """The LO and GI settings a master is baked with and graded against (P18): Bounce Surfaces, the grey, Bounces, LO
     Samples and LO Density (the AO master's density divided by it)."""
     s = scene.fss_ao_bake
-    return dict(bounce=str(s.lo_bounce), grey=round(float(s.lo_grey), 4), bounces=int(s.lo_bounces),
-                samples=int(s.lo_samples), density=int(s.lo_density))
+    out = dict(bounce=str(s.lo_bounce), grey=round(float(s.lo_grey), 4), bounces=int(s.lo_bounces),
+               samples=int(s.lo_samples), density=int(s.lo_density))
+    # light-occlusion journal decision 36: Surface Colour's Loss Scale, a key only when not 100% (so the masters baked
+    # before it stay up to date)
+    scale = round(float(getattr(s, 'lo_loss_scale', 100.0)) / 100.0, 4)
+    if out['bounce'] == 'SURFACE' and scale != 1.0:
+        out['loss_scale'] = scale
+    return out
 
 
 def lo_layers_wanted(s):
@@ -766,7 +823,14 @@ def lo_grade(item, entry, folder, group, want):
         return 'MISSING'
     if lay.get('mesh_hash') != item['mesh_hash']:
         return 'MESH'
+    if (lay.get('settings') or {}).get('grey', 0) is None:  # decision 25: baked with no surface using the grey
+        want = dict(want, grey=None)
     if lay.get('settings') != want:
+        return 'SETTINGS'
+    # decision 47: the LO Poses; a master baked before it holds no 'poses': up to date only when it was baked in one
+    # pose (not Most Lit) and is wanted in one
+    want_p = lo_pose_key(item)
+    if ('poses' in lay and lay['poses'] != want_p) or ('poses' not in lay and (lay.get('most_lit') or want_p)):
         return 'SETTINGS'
     return 'UP_TO_DATE'
 
@@ -775,6 +839,8 @@ def lo_grades(item, entry, folder, want):
     """{group: grade} of LO and GI for an item that can have them (not the material channels alone), else {}."""
     if item.get('channels_only'):  # auto-bake decision 110: no AO, so no LO either
         return {}
+    if lo_white(item):  # decision 49: the LO taken as 1, nothing to bake
+        return {g: 'WHITE' for g in core.LO_GROUPS}
     return {g: lo_grade(item, entry, folder, g, want) for g in core.LO_GROUPS}
 
 
@@ -784,7 +850,7 @@ def lo_choice(stems, groups, selected):
     out = {}
     for stem in stems:
         have = _state['items'][stem].get('lo_grades') or {}
-        if not have:
+        if not have or 'WHITE' in have.values():  # decision 49: Flatten LO White bakes no LO or GI
             continue
         got = [g for g in core.LO_GROUPS if g in groups and (selected or have.get(g, 'MISSING') != 'UP_TO_DATE')]
         if got:
@@ -792,37 +858,64 @@ def lo_choice(stems, groups, selected):
     return out
 
 
-def lo_scene_names(scene, meshes, occluders):
-    """The objects of an LO and GI bake's scene (decision 16), by name: the scene rule's occluders at any distance,
-    the Light Portals, the decals. Hidden objects are not among the visible meshes; the Non-AO-Occluder, Invisible and
-    No Export tags leave an object out (light passes it)."""
-    portals, decals = [], []
+def is_lo_blocker(obj, scene):
+    """Light-occlusion journal decision 18: could block light in LO and GI, independent of the AO's rule (the AO looks
+    at close range, the light at the whole scene): every shown mesh, except a Light Portal, a decal, and an object
+    with the Non-AO-Occluder, Invisible or No Export tag (light passes it). Decision 34: lo_scene_names leaves the
+    moving ones out (lo_moves)."""
+    return (tags.is_ao_occluder(obj, scene) and not tags.is_marked_invisible(obj, scene)
+            and not tags.is_no_export(obj, scene) and not tags.is_light_portal(obj, scene)
+            and not tags.is_decal(obj, scene))
+
+
+def lo_moves(obj, scene, sampled=None):
+    """Light-occlusion journal decision 34: the object moves as Flatten LO's Auto sees it (decision 24): animated
+    itself or through a parent (muted tracks are no animation, decision 17), tagged Animated, or seen moving by
+    Refresh's motion sampling (sampled: name -> bool, for a constraint following a mover)."""
+    return is_mover(obj, scene) or bool(sampled is not None and sampled(obj.name))
+
+
+def lo_scene_names(scene, meshes, sampled=None):
+    """The objects of an LO and GI bake's scene (decisions 16, 18 and 34), by name: the blockers at any distance, the
+    Light Portals, the decals; and the movers left out (decision 34: a moving blocker or decal shades nothing else in
+    LO and GI, since its shade would stay where it stood). A moving Light Portal stays (its light, where it stands).
+    Hidden objects are not among the visible meshes. sampled: as lo_moves."""
+    portals, decals, movers = [], [], []
     for o in meshes:
         if tags.is_marked_invisible(o, scene) or tags.is_no_export(o, scene):
             continue
         if tags.is_light_portal(o, scene):
             portals.append(o.name)
         elif tags.is_decal(o, scene):
-            decals.append(o.name)
-    return dict(occluders=sorted(o.name for o in occluders), portals=sorted(portals), decals=sorted(decals))
+            (movers if lo_moves(o, scene, sampled) else decals).append(o.name)
+    blockers = []
+    for o in meshes:
+        if is_lo_blocker(o, scene):
+            (movers if lo_moves(o, scene, sampled) else blockers).append(o.name)
+    return dict(occluders=sorted(blockers), portals=sorted(portals), decals=sorted(decals), movers=sorted(movers))
 
 
 def lo_occluders(obj, scene, view_layer):
-    """Decision 16: an object's occluders in LO and GI: its occluder mode as for its AO (auto-bake decision 35),
-    without the AO distance: every occluder of the scene rule, none (Self Only), or its Custom list over them."""
-    rule = (_state.get('lo_scene') or {}).get('occluders') or []
-    mode = occluder_mode(obj, scene)
-    if mode == 'SELF':
-        return mode, []
-    if mode == 'CUSTOM':
-        return mode, custom_occluders(obj, view_layer, rule)
-    return mode, list(rule)
+    """Decisions 18, 34 and 35: an object's blockers in LO and GI: the scene's (is_lo_blocker, not moving), whatever
+    its AO's occluder mode (Self Only and Custom are short-range settings of the AO), with its Light Occluders: an
+    added object blocks where it stands (even moving), an ignored one never; a Light Portal or a decal is not added
+    (each has its own part in the scene)."""
+    names = _state.get('lo_scene') or {}
+    base = list(names.get('occluders') or [])
+    if not len(getattr(getattr(obj, 'fss_ao_bake', None), 'lo_custom', ())):
+        return 'SCENE', base
+    special = set(names.get('portals') or ()) | set(names.get('decals') or ())
+    occ = [n for n in custom_occluders(obj, view_layer, base, attr='lo_custom', scene_on=True) if n not in special]
+    return 'SCENE', occ
 
 
 def lo_job_items(context, lo):
     """The job items of the LO and GI bakes (decision 16), after every other item: per master its groups (lo: {stem:
     [groups]}), its occluders, poses and shared-mesh copies as its AO's (the copies combined as the AO's setting says,
-    the poses always Most Lit), the Light Portals and the decals."""
+    the poses always Most Lit), the Light Portals and the decals. Decision 34: poses only for an object that moves
+    itself (the AO's poses of a static object place the movers against it, which block no light in LO); decision 47:
+    its LO Poses over its own animation, not the AO's; lo_movers,
+    the count of moving objects left out, for the log."""
     scene, view_layer = context.scene, context.view_layer
     names = _state.get('lo_scene') or {}
     out = []
@@ -832,8 +925,10 @@ def lo_job_items(context, lo):
         mode, occ = lo_occluders(obj, scene, view_layer)
         job_item = dict(key=stem, layer='LO', lo=list(groups), kind=item['kind'], name=item['name'],
                         object=item['object'], uv=item['uv'], skip_slots=item['skip_slots'], tex_size=item['tex_size'],
-                        mesh_hash=item['mesh_hash'], occluder_mode=mode, occluders=occ, poses=item.get('poses'),
-                        portals=list(names.get('portals') or ()), decals=list(names.get('decals') or ()))
+                        mesh_hash=item['mesh_hash'], occluder_mode=mode, occluders=occ,
+                        poses=item.get('lo_poses') if item.get('mover') else None,  # decision 47: LO Poses
+                        portals=list(names.get('portals') or ()), decals=list(names.get('decals') or ()),
+                        lo_movers=len(names.get('movers') or ()))
         if item.get('copies'):  # auto-bake decision 47: each copy in its own placement, poses and occluders
             job_item['combine'] = item['combine']
             copies = []
@@ -842,7 +937,8 @@ def lo_job_items(context, lo):
                 if o is None:
                     continue
                 c_mode, c_occ = lo_occluders(o, scene, view_layer)
-                copies.append(dict(object=c['object'], occluder_mode=c_mode, occluders=c_occ, poses=c.get('poses')))
+                copies.append(dict(object=c['object'], occluder_mode=c_mode, occluders=c_occ,
+                                   poses=c.get('lo_poses') if c.get('mover') else None))  # decisions 34, 47
             job_item['copies'] = copies
         out.append(job_item)
     return out
@@ -1109,6 +1205,13 @@ def refresh(context, relink=True, instances=None):
                 occ_key[n] += (True,)
         return occ_key[n]
 
+    def lo_frames(obj, mover):
+        """Light-occlusion journal decision 47: the LO's pose frames of an object that moves, over its own animation
+        (the objects moving against it block no light in LO), n = its LO Poses; None for one pose."""
+        if not mover:
+            return None
+        return motion_frames(obj, scene, [obj], mo['frames'], n=lo_pose_count(obj, scene))[0]
+
     def surroundings(obj, mover, distance):
         """One object's occluders within its master's AO distance (a moving one's box over its motion), poses and
         surroundings key (decisions 15, 34, 35, 51, 59): (mode, occluder names, pose frames or None, pose note, posed
@@ -1142,7 +1245,9 @@ def refresh(context, relink=True, instances=None):
         if frames:
             key['poses'] = frames
             key['posed'] = posed
-            if split:  # decision 49: the poses share the samples
+            if pose_combine(obj, scene) == 'LIGHTEST':  # decision 116: a key only for Most Lit, so Average's stay
+                key['pose_combine'] = 'LIGHTEST'
+            elif split:  # decision 49: the poses share the samples
                 key['samples_per_view'] = core.view_samples(samples, len(frames), True)
         return mode, occ, frames, pose_note, posed, key, against, rng
     for me, objs in sorted(users.items(), key=lambda kv: kv[0].name):
@@ -1200,7 +1305,8 @@ def refresh(context, relink=True, instances=None):
                 m_o = moving(o) or unknown(o)
                 c_mode, c_occ, c_frames, c_note, c_posed, c_key, c_against, c_rng = surroundings(o, m_o, dist)
                 copies.append(dict(object=o.name, occluder_mode=c_mode, occluders=c_occ, poses=c_frames,
-                                   pose_note=c_note, posed=c_posed, mover=m_o, against=c_against, pose_range=c_rng))
+                                   pose_note=c_note, posed=c_posed, mover=m_o, against=c_against, pose_range=c_rng,
+                                   pose_combine=pose_combine(o, scene), lo_poses=lo_frames(o, m_o)))
                 keys.append([o.name, c_key])
             sur = dict(base, ao_distance=dist, shared=True, combine=combine, copies=keys, sample_split=split)
             if falloff:
@@ -1233,7 +1339,8 @@ def refresh(context, relink=True, instances=None):
                     skip_slots=skip, tex_size=tex, sets=sets, grade='MISSING', occluder_mode=mode, poses=frames,
                     pose_note=pose_note, posed=posed, copies=copies, combine=combine, ao_distance=dist,
                     falloff=falloff, falloff_curve=curve if falloff else None, against=against, pose_range=rng,
-                    master_layout=layout, channels_only=chan)
+                    master_layout=layout, channels_only=chan, pose_combine=pose_combine(first, scene),
+                    lo_poses=None if shared else lo_frames(first, mover))
         if one:  # decision 77: the copy graded and baked, where it came from, the copy the master was baked from
             item.update(instance=one[0].name, instance_from=one[1], baked_from=one[2])
         items[stem] = item
@@ -1265,7 +1372,9 @@ def refresh(context, relink=True, instances=None):
     width = round(float(scene.fss_ao_bake.curv_width), 6)
     dn_want = denoise_opts(scene)
     lo_want = lo_settings(scene)  # light-occlusion journal decision 16
-    _state['lo_scene'] = lo_scene_names(scene, meshes, occluders)
+    # decision 34: the movers as Flatten LO sees them, Refresh's motion sampling included
+    _state['lo_scene'] = lo_scene_names(
+        scene, meshes, sampled=lambda n: n in mo['index'] and bool(mo['moving'][mo['index'][n]]))
     _state['lo_want'] = lo_want
     for stem, item in items.items():
         item['grade'] = grade(item, masters.get(stem), folder)
@@ -1420,6 +1529,35 @@ def bake_auto(stems, want_ao, want_cm, denoise=None, groups=(), channels=None, l
     return what, needs_ao + n
 
 
+LAYER_NAMES = dict(ao='AO', curv='Curvature', **core.CHANNEL_NAMES)
+
+
+def layout_losses(what, channels):
+    """Light-occlusion journal decision 48: what a bake would remove. A master whose mesh changed (its index entry's
+    mesh hash is not the item's, or its .ao.map or .ao.npz is gone) gets a new layout in the bake, which removes what
+    was baked into the old one (decision 81). Returns {stem: [groups]} of the layers on disk ('ao', 'curv', the material
+    channels) that this bake (what: {stem: (ao, cm, dn)}, channels: {stem: [groups]}) does not bake again."""
+    folder = _state.get('folder') or bake_folder()
+    masters = read_index(folder).get('masters', {}) if folder else {}
+    out = {}
+    for stem in sorted(set(what) | set(channels)):
+        item, entry = _state['items'].get(stem), masters.get(stem)
+        if item is None or entry is None:
+            continue
+        _img, mp, npz = core.master_paths(folder, stem)
+        if entry.get('mesh_hash') == item['mesh_hash'] and os.path.isfile(mp) and os.path.isfile(npz):
+            continue  # the layout is kept
+        ao, cm, _dn = what.get(stem, (False, False, False))
+        baked = ({'ao'} if ao else set()) | ({'curv'} if cm else set()) | set(channels.get(stem) or ())
+        have = [g for g in ('ao', 'curv') if any(os.path.isfile(p) for p in core.image_paths(folder, stem, g))]
+        have += [g for g in core.CHANNEL_GROUPS
+                 if any(os.path.isfile(p) for p in core.channel_paths(folder, stem, g))]
+        lost = [g for g in have if g not in baked]
+        if lost:
+            out[stem] = lost
+    return out
+
+
 def regrade():
     """After a bake: the grades again from index.json, with the hashes of the last refresh."""
     folder = _state.get('folder')
@@ -1523,7 +1661,8 @@ def make_job(context, stems, test_delay_s=0.0, tile_px=0, test_tile_delay_s=0.0,
                         poses=item.get('poses'), pose_note=item.get('pose_note', ''),
                         ao_distance=item['ao_distance'], falloff=item.get('falloff', 0),
                         falloff_curve=item.get('falloff_curve') or 'LINEAR',
-                        master_layout=item.get('master_layout') or 'AUTO')
+                        master_layout=item.get('master_layout') or 'AUTO',
+                        pose_combine=item.get('pose_combine') or 'AVERAGE')
         ao, cm, dn = (what or {}).get(stem, (True, bool(scene.fss_ao_bake.curvature), False))
         job_item.update(ao=bool(ao), cm=bool(cm), dn=bool(dn))
         if (channels or {}).get(stem):  # decision 79

@@ -74,7 +74,8 @@ class BakedMaster:
 def views_scene(pos, target_tris, occluders=(), views=None, samples=1024):
     """(meshes, instances, views) of a scene block: mesh 0 the target, then each occluder (positions (v, 3) in bake
     space, triangles (t, 3)) as one instance in place. views: [dict(transform (3 x 4 or 4 x 4), copy, samples,
-    occluders: indices into occluders)], the copies' views consecutive; None: one view of every occluder."""
+    occluders: indices into occluders, most_lit: the copy's poses Most Lit, auto-bake decision 116)], the copies' views
+    consecutive; None: one view of every occluder."""
     meshes = [(pos, target_tris)] + [(p, t) for p, t in occluders]
     instances = [(0, True, client.IDENTITY)] + [(k + 1, False, client.IDENTITY) for k in range(len(occluders))]
     if views is None:
@@ -83,24 +84,29 @@ def views_scene(pos, target_tris, occluders=(), views=None, samples=1024):
     for v in views:
         tr = np.asarray(v['transform'], dtype=np.float64)
         tr = tr[:3, :4] if tr.shape == (4, 4) else tr.reshape(3, 4)
-        out.append((tr.ravel(), int(v['copy']), int(v['samples']), [0] + [k + 1 for k in v['occluders']]))
+        copy = int(v['copy']) | (client.VIEW_POSES_MOST_LIT if v.get('most_lit') else 0)
+        out.append((tr.ravel(), copy, int(v['samples']), [0] + [k + 1 for k in v['occluders']]))
     return meshes, instances, out
 
 
 def combine_views(means, views, combine):
     """The baker's combination (AoTileBaker) of the views' means (float32 arrays, -1 where not baked) in numpy: per
-    copy its views summed in float64 and divided by their count; the copies averaged, or the lightest, or the
-    darkest; clamped to 0..1, float32; -1 where not baked."""
+    copy its views summed in float64 and divided by their count, or with most_lit (decision 116) their lightest; the
+    copies averaged, or the lightest, or the darkest; clamped to 0..1, float32; -1 where not baked."""
     owned = means[0] >= 0
     result = None
     copies = 0
     pose_sum = np.zeros(means[0].shape, np.float64)
     poses = 0
     for k, v in enumerate(views):
-        pose_sum = pose_sum + means[k].astype(np.float64)
+        mean = means[k].astype(np.float64)
+        if v.get('most_lit'):
+            pose_sum = mean if poses == 0 else np.maximum(pose_sum, mean)
+        else:
+            pose_sum = pose_sum + mean
         poses += 1
         if k + 1 == len(views) or views[k + 1]['copy'] != v['copy']:
-            c = pose_sum / float(poses)
+            c = pose_sum / (1.0 if v.get('most_lit') else float(poses))
             if result is None:
                 result = c if combine in ('LIGHTEST', 'DARKEST') else 0.0 + c
             elif combine == 'LIGHTEST':

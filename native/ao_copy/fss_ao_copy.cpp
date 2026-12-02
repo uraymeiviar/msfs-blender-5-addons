@@ -44,6 +44,7 @@ inline int64_t clip64(int64_t v, int64_t lo, int64_t hi) { return v < lo ? lo : 
 
 // np.maximum(a, b) with b not NaN: NaN in a propagates
 inline double np_max(double a, double b) { return (a != a) ? a : (a >= b ? a : b); }
+inline double np_min(double a, double b) { return (a != a) ? a : (a <= b ? a : b); }
 
 // numpy's pairwise summation (DOUBLE_pairwise_sum)
 double pairwise(const double *a, int64_t n) {
@@ -578,10 +579,13 @@ FSS_AO_COPY_API int32_t fss_ao_copy_raster(const double *uvpx, int64_t n_tris, i
 // blend false: the owner's sub-samples only (the rule the references were recorded with); true (auto-bake decision
 // 108): each sub-sample read on the triangle covering it (the last, as rasterize_ids), all averaged; adaptive
 // (decision 109, with blend): a pixel whose sub-samples lie on several faces weights them by a tent toward its centre,
-// as sharp as the largest angle between those faces' normals (0 degrees: equal weights, 90 or more: a full tent)
+// as sharp as the largest angle between those faces' normals (0 degrees: equal weights, 90 or more: a full tent);
+// wide (light-occlusion journal decision 29, with blend): every pixel's sub-samples extended by half a pixel on each
+// side (ceil(L / 2) sub-samples, on the same grid), weighted by a tent of one pixel's radius around its centre, each
+// read on the triangle covering it (gaps between islands count nothing)
 static int32_t copy_inside(const fss_ao_master *master, const double *uvpx, int64_t n_px, const int64_t *px,
                            const int64_t *owner, const int64_t *level, const int64_t *origin, int64_t threads,
-                           double *out, int64_t *clamped, bool blend, bool adaptive = false) {
+                           double *out, int64_t *clamped, bool blend, bool adaptive = false, bool wide = false) {
     if (!master_ok(master) || !uvpx || !clamped || n_px < 0 || threads < 1 || threads > 1024) return FSS_AO_COPY_E_ARGS;
     *clamped = 0;
     if (n_px == 0) return FSS_AO_COPY_OK;
@@ -599,28 +603,102 @@ static int32_t copy_inside(const fss_ao_master *master, const double *uvpx, int6
         std::vector<Tri> tris((size_t)T);
         for (int64_t t = 0; t < T; t++) make_tri(uvpx + 6 * t, tris[(size_t)t]);
         Bins bins;
+        if (wide) {  // decision 29: the cells of the neighbouring pixels too
+            xmin--;
+            ymin--;
+            xmax++;
+            ymax++;
+        }
         bins.build(tris, xmin, ymin, xmax, ymax);
         const Master m(master);
         int64_t most = 0;
         for (size_t c = 0; c + 1 < bins.start.size(); c++) most = std::max(most, bins.start[c + 1] - bins.start[c]);
         int64_t nthreads = std::max<int64_t>(1, std::min<int64_t>(threads, (n_px + PX_CHUNK - 1) / PX_CHUNK));
         const int64_t S = FSS_AO_COPY_MAX_LEVEL * FSS_AO_COPY_MAX_LEVEL;
-        std::vector<double> buf((size_t)(nthreads * (2 * S + FSS_AO_COPY_MAX_LEVEL)));
-        std::vector<int64_t> cand((size_t)(nthreads * (most + 1)));
-        std::vector<int64_t> faces((size_t)(nthreads * S));
+        const int64_t SW = 4 * S;  // decision 29: up to 2L x 2L sub-samples
+        const int64_t NC = wide ? 4 * (most + 1) : most + 1;
+        std::vector<double> buf((size_t)(nthreads * (2 * SW + FSS_AO_COPY_MAX_LEVEL)));
+        std::vector<int64_t> cand((size_t)(nthreads * NC));
+        std::vector<int64_t> faces((size_t)(nthreads * SW));
         std::vector<int64_t> counts((size_t)nthreads, 0);
         int32_t rc = parallel(n_px, nthreads, [&](int64_t b, int64_t e, int64_t tid) {
-            double *wv = buf.data() + tid * (2 * S + FSS_AO_COPY_MAX_LEVEL);
-            double *vw = wv + S;
-            double *sub = vw + S;
-            int64_t *cd = cand.data() + tid * (most + 1);
-            int64_t *fs = faces.data() + tid * S;
+            double *wv = buf.data() + tid * (2 * SW + FSS_AO_COPY_MAX_LEVEL);
+            double *vw = wv + SW;
+            double *sub = vw + SW;
+            int64_t *cd = cand.data() + tid * NC;
+            int64_t *fs = faces.data() + tid * SW;
             int64_t n_cl = 0;
             for (int64_t n = b; n < e; n++) {
                 const int64_t X = px[2 * n], Y = px[2 * n + 1], t = owner[n], L = level[n];
                 const int64_t gx = origin[2 * n], gy = origin[2 * n + 1];
                 const double Ld = (double)L;
                 const Tri &own = tris[(size_t)t];
+                if (blend && wide) {
+                    // decision 29: the candidates of the 3 x 3 pixels around (the cells of the four corners), the
+                    // last triangle first, each once
+                    int64_t nc = 0;
+                    int64_t cells[4];
+                    int64_t ncell = 0;
+                    for (int64_t cy = -1; cy <= 1; cy += 2)
+                        for (int64_t cx = -1; cx <= 1; cx += 2) {
+                            int64_t cb, ce;
+                            bins.cell(X + cx, Y + cy, cb, ce);
+                            bool seen = false;
+                            for (int64_t q = 0; q < ncell; q++) seen = seen || cells[q] == cb;
+                            if (seen) continue;
+                            cells[ncell++] = cb;
+                            for (int64_t i = cb; i < ce; i++) {
+                                const Tri &c = tris[(size_t)bins.ids[(size_t)i]];
+                                if (X + 1 >= c.bx0 && X - 1 <= c.bx1 && Y + 1 >= c.by0 && Y - 1 <= c.by1)
+                                    cd[nc++] = bins.ids[(size_t)i];
+                            }
+                        }
+                    std::sort(cd, cd + nc, [](int64_t p, int64_t q) { return p > q; });
+                    nc = (int64_t)(std::unique(cd, cd + nc) - cd);
+                    const int64_t E = (L + 1) / 2, N = L + 2 * E;
+                    const int64_t ax0 = (X - gx) * L - E, ay0 = (Y - gy) * L - E;
+                    const double cxp = (double)X + 0.5, cyp = (double)Y + 0.5;
+                    for (int64_t ay = 0; ay < N; ay++) {
+                        const int64_t sb = ay0 + ay;
+                        const double ry = (double)gy + ((double)sb + 0.5) / Ld;
+                        const double wy = 1.0 - std::fabs(ry - cyp);
+                        for (int64_t ax = 0; ax < N; ax++) {
+                            const int64_t sa = ax0 + ax;
+                            const double rx = (double)gx + ((double)sa + 0.5) / Ld;
+                            const int64_t s = ay * N + ax;
+                            const double w = wy * (1.0 - std::fabs(rx - cxp));
+                            int64_t f = -1;
+                            if (w > 0.0)
+                                for (int64_t k = 0; k < nc; k++)
+                                    if (covers(tris[(size_t)cd[k]], sa, sb, rx, ry, gx, gy, Ld)) {
+                                        f = cd[k];
+                                        break;
+                                    }
+                            if (f < 0) {
+                                wv[s] = 0.0;
+                                vw[s] = 0.0;
+                                continue;
+                            }
+                            double b0, b1, b2;
+                            bary(tris[(size_t)f], rx, ry, b0, b1, b2);
+                            bool c = false;
+                            double v = m.read(f, b0, b1, b2, true, c);
+                            n_cl += c ? 1 : 0;
+                            wv[s] = w;
+                            vw[s] = v * w;
+                        }
+                    }
+                    double sw = np_sum(wv, N * N);
+                    if (sw > 0) {
+                        out[n] = np_sum(vw, N * N) / np_max(sw, 1e-30);
+                    } else {
+                        double b0, b1, b2;
+                        bary(own, (double)X + 0.5, (double)Y + 0.5, b0, b1, b2);
+                        bool c = false;
+                        out[n] = m.read(t, b0, b1, b2, true, c);
+                    }
+                    continue;
+                }
                 // the triangles after the owner that can cover a sample of this pixel (blend: every triangle that
                 // can), the last first
                 int64_t cb, ce, nc = 0;
@@ -746,8 +824,9 @@ FSS_AO_COPY_API int32_t fss_ao_copy_inside_filter(const fss_ao_master *master, c
                                                   const int64_t *px, const int64_t *owner, const int64_t *level,
                                                   const int64_t *origin, int64_t threads, int64_t filter, double *out,
                                                   int64_t *clamped) {
-    if (filter < 0 || filter > 1) return FSS_AO_COPY_E_ARGS;
-    return copy_inside(master, uvpx, n_px, px, owner, level, origin, threads, out, clamped, true, filter == 1);
+    if (filter < 0 || filter > 2) return FSS_AO_COPY_E_ARGS;  // 2: Wide (light-occlusion journal decision 29)
+    return copy_inside(master, uvpx, n_px, px, owner, level, origin, threads, out, clamped, true, filter == 1,
+                       filter == 2);
 }
 
 FSS_AO_COPY_API int32_t fss_ao_copy_padding(const fss_ao_master *master, int64_t n_px, const int64_t *px,
@@ -806,6 +885,40 @@ FSS_AO_COPY_API int32_t fss_ao_copy_padding(const fss_ao_master *master, int64_t
         return FSS_AO_COPY_E_INTERNAL;
     }
     return FSS_AO_COPY_OK;
+}
+
+FSS_AO_COPY_API int32_t fss_ao_occlusion(const uint16_t *ao, const uint16_t *lo, const uint8_t *no_lo, int64_t W,
+                                         int64_t H, int64_t formula, double level, double contrast, double pivot,
+                                         double base, int64_t threads, uint16_t *out) {
+    if (W < 0 || H < 0 || threads < 1 || threads > 1024 || (formula != 1 && formula != 2) || !(pivot > 0.0))
+        return FSS_AO_COPY_E_ARGS;
+    if (W == 0 || H == 0) return FSS_AO_COPY_OK;
+    if (!ao || !lo || !out) return FSS_AO_COPY_E_ARGS;
+    try {
+        const CrtPow crt;
+        if (!crt.fn) return FSS_AO_COPY_E_LIBRARY;
+        const pow_fn cpow = crt.fn;
+        const double rest = 1.0 - base;
+        return parallel(H, threads, [&](int64_t y0, int64_t y1, int64_t) {
+            for (int64_t i = y0 * W, e = y1 * W; i < e; i++) {
+                if (no_lo && no_lo[i]) {
+                    out[i] = ao[i];
+                    continue;
+                }
+                const double a = (double)ao[i] / 65535.0;
+                const double l = (double)lo[i] / 65535.0;
+                double m = level * cpow(l / pivot, contrast);
+                m = np_min(np_max(m, 0.0), 1.0);
+                double v = formula == 1 ? base * a + rest * m : a * (base + rest * m);
+                v = np_min(np_max(v, 0.0), 1.0) * 65535.0;
+                out[i] = (uint16_t)std::nearbyint(v);
+            }
+        });
+    } catch (const std::bad_alloc &) {
+        return FSS_AO_COPY_E_MEMORY;
+    } catch (...) {
+        return FSS_AO_COPY_E_INTERNAL;
+    }
 }
 
 }  // extern "C"

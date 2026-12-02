@@ -36,6 +36,7 @@ file opens and after a bake.
 """
 
 import fnmatch
+import json
 import os
 import time
 
@@ -50,8 +51,8 @@ from . import ao_bake_store as store
 DEVICES = [('CPU', 'CPU', 'Bake on the CPU'), ('GPU', 'GPU', 'Bake on the first GPU type found (OptiX, CUDA, HIP, oneAPI)')]
 BAKERS = [  # OptiX baker journal decision 22
     ('AUTO', 'Auto', "FSS OptiX when it can run here (an NVIDIA GPU), else Cycles"),
-    ('OPTIX', 'FSS OptiX', "The add-on's own AO baker on the NVIDIA GPU (OptiX), with its own denoiser; where it "
-     "cannot run, or fails, Cycles bakes and the report says why"),
+    ('OPTIX', 'FSS OptiX', "The add-on's own baker of AO, LO and GI on the NVIDIA GPU (OptiX), with its own "
+     "denoiser; where it cannot run, or fails, Cycles bakes and the report says why"),
     ('CYCLES', 'Cycles', "Blender's Cycles bakes every master (CPU or GPU, Device)")]
 _res_items = {}  # Blender keeps no reference to a dynamic enum's strings: kept here, per material
 
@@ -94,6 +95,29 @@ def _get_curv_resolution(self):
 
 def _set_curv_resolution(self, value):
     self['curv_resolution'] = value
+
+
+def _get_lo_loss(self):
+    """Light-occlusion journal decision 30 (replacing decision 28's Light Reach): Lost per Bounce, the share of the
+    light a surface does not send back, in percent: 100 x (1 - grey); the grey stays the stored setting."""
+    return (1.0 - float(self.lo_grey)) * 100.0
+
+
+def _set_lo_loss(self, value):
+    self.lo_grey = min(max(1.0 - float(value) / 100.0, 0.0), 0.999)
+
+
+def lo_loss_text(s):
+    """Decision 28: what the grey means for the light, on one line: after how many bounces it is halved, and how much
+    the Bounces limit cuts off."""
+    import math
+    g = float(s.lo_grey)
+    if g <= 0.5:
+        half = 'at the first bounce'
+    else:
+        half = f'every {math.log(0.5) / math.log(g):.0f} bounces'
+    cut = g ** int(s.lo_bounces) * 100.0
+    return f'Grey {g:.3f}: halves {half}' + (f'; {cut:.0f}% cut off at {int(s.lo_bounces)}' if cut >= 1.0 else '')
 
 
 def _get_albedo_resolution(self):
@@ -188,6 +212,14 @@ def _source_set(g):
     return set_
 
 
+POSE_COMBINES = [
+    ('LIGHTEST', 'Most Lit', "Each pixel takes its lightest pose, so a surface that one pose leaves open stays lit; "
+     "every pose is baked with all the samples (as many times slower as there are poses)"),
+    ('AVERAGE', 'Average', "The poses are averaged, so a shadow only some poses have shows faintly; with Split "
+     "Samples the poses share the samples")]
+POSE_COMBINE_NAMES = {k: n for k, n, _d in POSE_COMBINES}
+
+
 class FSS_AOBakeSettings(bpy.types.PropertyGroup):
     distance: bpy.props.FloatProperty(name="AO Distance", default=0.25, min=0.001, soft_max=1.0, unit='LENGTH',
                                       precision=3, description="How far other geometry darkens a surface, one value "
@@ -241,6 +273,7 @@ class FSS_AOBakeSettings(bpy.types.PropertyGroup):
         "in mesh (its layout is used). 50 % grey flat, lighter convex, darker concave")
     curv_width: bpy.props.FloatProperty(
         name="Curvature Width", default=0.0005, min=0.00001, soft_max=0.005, unit='LENGTH', precision=2,
+        update=preview.on_copy_setting,
         description="How far from a sharp edge its curvature band reaches, and the width over which a smooth bend is "
         "measured, in the model's units: the same on every island. Changing it makes the curvature masters stale "
         "(bake CM; the AO is not touched)")
@@ -296,6 +329,13 @@ class FSS_AOBakeSettings(bpy.types.PropertyGroup):
         name="Apply AO to Texture", default=True,
         description="Run writes the selected objects' AO masters into their texture sets' AO target (Texture "
         "Target), after the bake when one is ticked")
+    # light-occlusion journal decisions 38 and 39: what Apply AO writes, the AO or one of the Preview's two LO and AO
+    # combinations with its M Level, Contrast, Pivot and B; the numbers keep a saved file's choice
+    apply_occlusion: bpy.props.EnumProperty(
+        name="Occlusion", default='AO', items=apply_mod.OCCLUSION_ITEMS,
+        description="What Apply AO writes where the AO goes: the AO, or the AO combined with the LO by the formula "
+        "the Preview shows under the same name, with the Preview's M Level, Contrast, Pivot and B. Texels without "
+        "an LO master keep the AO. Copies the LO too, so Apply takes longer")
     apply_cm: bpy.props.BoolProperty(
         name="Apply CM to Texture", default=False,
         description="Run writes the selected objects' curvature masters into their texture sets' curvature file "
@@ -382,17 +422,34 @@ class FSS_AOBakeSettings(bpy.types.PropertyGroup):
         ('SURFACE', 'Surface Colour', "The light bounces off each surface's own colour"),
         ('GREY', 'Grey', "The LO bounces off every surface as the Grey value; the GI still takes the surfaces' "
          "colours")], description="What the light of the LO bake bounces off")
-    lo_grey: bpy.props.FloatProperty(name="Grey", default=0.21, min=0.0, max=0.9, precision=2,
-                                     description="The surfaces' grey with Bounce Surfaces Grey (and of a surface "
-                                     "without a Principled BSDF)")
-    lo_bounces: bpy.props.IntProperty(name="Bounces", default=8, min=0, soft_min=1, max=32,
+    lo_grey: bpy.props.FloatProperty(name="Grey", default=0.21, min=0.0, max=0.999, precision=3,  # decision 26
+                                     description="Bounce Surfaces Grey: the grey every surface bounces as. "
+                                     "Surface Colour: the grey of a surface without a colour to read (an empty "
+                                     "material slot or a material without a Principled BSDF) only")
+    lo_loss: bpy.props.FloatProperty(  # light-occlusion journal decision 30
+        name="Lost per Bounce", get=_get_lo_loss, set=_set_lo_loss, min=0.1, max=100.0, precision=2,
+        subtype='PERCENTAGE',
+        description="Bounce Surfaces Grey: the share of the light every surface loses at each bounce (100% minus "
+        "the grey). Less is lost, the further the light reaches and the brighter and flatter the LO: 10% is grey "
+        "0.9, 1% is 0.99, 0.1% is 0.999. A small loss needs more Bounces")
+    # light-occlusion journal decision 36: Surface Colour's calibration, the loss of each surface scaled, its hue kept
+    lo_loss_scale: bpy.props.FloatProperty(
+        name="Loss Scale", default=100.0, min=0.0, soft_max=200.0, precision=1, subtype='PERCENTAGE',
+        description="Bounce Surfaces Surface Colour: each surface loses this share of what its own colour loses at a "
+        "bounce, its hue kept (100%: the colour as it is). Below 100% the light reaches further: the LO is brighter "
+        "and flatter, most in places lit only by bounces; above, darker. A calibration, not physical; a surface "
+        "reflects at most 99.9%")
+    lo_bounces: bpy.props.IntProperty(name="Bounces", default=8, min=0, soft_min=1, max=1024,  # decision 26
                                       description="How many times the light of the LO and GI bakes bounces")
     lo_samples: bpy.props.IntProperty(name="LO Samples", default=1024, min=1, soft_max=4096,
                                       description="Cycles samples per LO master pixel")
     lo_density: bpy.props.EnumProperty(name="LO Density", default='4', items=[
-        ('2', '1/2', "The LO and GI masters at half the AO master's density"),
-        ('4', '1/4', "The LO and GI masters at a quarter of the AO master's density (the texture's own)"),
-        ('8', '1/8', "The LO and GI masters at an eighth of the AO master's density")],
+        # light-occlusion journal decision 27: the AO master's own density too (four times the texels of 1/2); the
+        # numbers keep the values saved files hold (1/2, 1/4, 1/8 were 0, 1, 2)
+        ('1', '1/1', "The LO and GI masters at the AO master's density: the finest, the slowest bake", 3),
+        ('2', '1/2', "The LO and GI masters at half the AO master's density", 0),
+        ('4', '1/4', "The LO and GI masters at a quarter of the AO master's density (the texture's own)", 1),
+        ('8', '1/8', "The LO and GI masters at an eighth of the AO master's density", 2)],
         description="The density of the LO and GI masters, a fraction of the AO master's")
     samples: bpy.props.IntProperty(name="Samples", default=256, min=1, soft_max=1024,
                                    description="Cycles samples per master pixel")
@@ -401,7 +458,7 @@ class FSS_AOBakeSettings(bpy.types.PropertyGroup):
                                            "(Albedo, Roughness, Metal, Emissive): each averages the material over "
                                            "the pixel")
     baker: bpy.props.EnumProperty(name="Baker", items=BAKERS, default='AUTO',
-                                  description="What bakes the AO masters. A master baked by the other baker is not "
+                                  description="What bakes the AO, LO and GI masters. A master baked by the other baker is not "
                                   "stale; Bake Selected bakes it again")
     optix_samples: bpy.props.IntProperty(name="Samples", default=4096, min=1, soft_max=16384,
                                          description="FSS OptiX samples per master pixel")
@@ -417,33 +474,42 @@ class FSS_AOBakeSettings(bpy.types.PropertyGroup):
                                                "logical processors, at least 2; a number above this PC's logical "
                                                "processors uses them all")
     padding: bpy.props.IntProperty(name="Padding", default=8, min=0, max=64, subtype='PIXEL',
+                                   update=preview.on_copy_setting,
                                    description="Pixels written around each island by Apply, in the AO, the "
                                    "roughness and the metal")
     curv_padding: bpy.props.IntProperty(name="Padding", default=8, min=0, max=64, subtype='PIXEL',
+                                        update=preview.on_copy_setting,
                                         description="Pixels written around each island by Apply, in the curvature "
                                         "map")
     albedo_padding: bpy.props.IntProperty(name="Padding", default=8, min=0, max=64, subtype='PIXEL',
+                                          update=preview.on_copy_setting,
                                           description="Pixels written around each island by Apply, in the albedo")
     emis_padding: bpy.props.IntProperty(name="Padding", default=8, min=0, max=64, subtype='PIXEL',
+                                        update=preview.on_copy_setting,
                                         description="Pixels written around each island by Apply, in the emissive")
     soften_edges: bpy.props.BoolProperty(
-        name="Soften Sharp Edges", default=False,
+        name="Soften Sharp Edges", default=False, update=preview.on_copy_setting,
         description="Apply treats convex sharp edges (a lip, a rim; faces more than 30 degrees apart) as slightly "
         "rounded: the darker side brightens toward the brighter side's value at the edge, the brighter side keeps its "
         "AO. Inside corners keep their contact shadow. The masters are not changed")
     soften_width: bpy.props.FloatProperty(
         name="Width", default=0.0003, min=0.0, soft_max=0.005, unit='LENGTH', precision=2,
+        update=preview.on_copy_setting,
         description="How far from the edge the darker side brightens; at least one texel of the texture, so a narrow "
         "width still hides the one-texel step")
     edge_filter: bpy.props.EnumProperty(  # decision 109
-        name="Edge Filter", default='BOX',
-        description="How Apply weighs the samples of a texel that spans several faces",
+        name="Edge Filter", default='BOX', update=preview.on_copy_setting,
+        description="How Apply weighs the samples of a texel",
         items=[('BOX', "Box", "Every sample counts the same: each face by its share of the texel"),
                ('ADAPTIVE', "Adaptive", "Samples near the texel's centre count more, the more so the sharper the "
                 "fold between the faces (none on a flat join, a full tent at 90 degrees or more): crisper edges at "
-                "folds, still without stairs")])
+                "folds, still without stairs"),
+               # light-occlusion journal decision 29
+               ('WIDE', "Wide", "Every texel also takes the samples half a texel into its neighbours, weighted "
+                "toward its centre: thin contact shadows and rims as smooth lines instead of steps, the whole "
+                "texture slightly softer")])
     ao_strength: bpy.props.FloatProperty(  # decision 106
-        name="Strength", default=1.0, min=0.0, max=1.0, subtype='FACTOR',
+        name="Strength", default=1.0, min=0.0, max=1.0, subtype='FACTOR', update=preview.on_copy_setting,
         description="How much of the AO's darkening Apply writes: 1.0 all of it, 0.5 half (black becomes 50% grey), "
         "0.0 none (white). Every value moves toward white by the same share; the masters are not changed, so a new "
         "value needs only Apply")
@@ -459,11 +525,19 @@ class FSS_AOBakeSettings(bpy.types.PropertyGroup):
     emis_output_folder: bpy.props.StringProperty(
         name="Output Folder", subtype='DIR_PATH', get=_get_emis_folder, set=_set_emis_folder,
         description="Where Apply writes the emissive files; cleared, it goes back to the AO's Output Folder")
-    poses: bpy.props.IntProperty(name="Default Poses", default=5, min=1, max=64,
-                                 description="An object with something moving against it (it moves, or a part "
-                                 "near it does) is baked in this many poses spread evenly over that animation and "
-                                 "averaged, so a shadow that only one pose has does not stay. 1: the current frame "
-                                 "only. An object can override it")
+    poses: bpy.props.IntProperty(name="AO Poses", default=5, min=1, max=64,
+                                 description="The AO of an object with something moving against it (it moves, or a "
+                                 "part near it does) is baked in this many poses spread evenly over that animation and "
+                                 "combined as Pose Combine says. 1: the current frame only. Each pose is a bake of "
+                                 "its own. An object can override it")
+    # light-occlusion journal decision 47: the LO's own pose count (the LO keeps the most lit pose, it cannot average)
+    lo_poses: bpy.props.IntProperty(name="LO Poses", default=1, min=1, max=64,
+                                    description="The LO of an object that moves is baked in this many poses spread "
+                                    "evenly over its animation, and the most lit is kept. 1: the current frame only. "
+                                    "Each pose is a whole LO bake of its own. An object can override it")
+    pose_combine: bpy.props.EnumProperty(name="Pose Combine", default='LIGHTEST', items=POSE_COMBINES,
+                                         description="Decision 116: how a moving object's poses are combined; an "
+                                         "object can override it")
     occluders: bpy.props.EnumProperty(name="Default Occluders", default='SCENE', items=[
         ('SCENE', 'Scene Rule', 'Every visible mesh near the object darkens it (not Non-AO-Occluder or Invisible '
          'objects). Parts that move with it darken it as placed; parts that move against it darken it in each pose'),
@@ -486,15 +560,48 @@ class FSS_AOBakeSettings(bpy.types.PropertyGroup):
         description="How the bake runs; this panel shows the progress in both")
     # light-occlusion journal decision 15: the Preview's layer and image size
     preview_layer: bpy.props.EnumProperty(name="Preview Layer", items=preview.layer_items,
+                                          update=preview.on_layer,
                                           description="The layer Preview Selected shows; only the layers whose "
                                           "masters exist (last Refresh) are offered")
     preview_resolution: bpy.props.EnumProperty(name="Preview Resolution", default='1024',
-                                               items=preview.RESOLUTION_ITEMS,
+                                               items=preview.RESOLUTION_ITEMS, update=preview.on_copy_setting,
                                                description="The size of the preview images, independent of the "
                                                "textures' size")
     preview_gi_strength: bpy.props.FloatProperty(name="GI Strength", default=0.25, min=0.0, max=1.0,
+                                                 update=preview.on_value,
                                                  description="How strongly Albedo + GI tints the albedo with the GI "
                                                  "(the preview only)")  # light-occlusion journal P19
+    # light-occlusion journal Session 14: the LO and AO combinations of the Preview (the preview only)
+    # light-occlusion journal decision 32 (replacing Gain and Curve): M = min(1, Level x (LO / Pivot) ^ Contrast);
+    # Contrast dragged from 0.1 to 10 as decision 31's Curve, any value typed
+    preview_lo_level: bpy.props.FloatProperty(
+        name="M Level", default=0.18, min=0.0, soft_max=1.0, precision=3, update=preview.on_value,
+        description="M at the Pivot: the brightness, like the sky's. With Contrast 1 every LO is scaled by Level / "
+        "Pivot (Level equal to the Pivot: LO as baked)")
+    preview_lo_contrast: bpy.props.FloatProperty(
+        name="M Contrast", default=1.0, min=0.0, soft_min=0.1, soft_max=10.0, update=preview.on_value,
+        description="How far values move away from the Pivot: 1 keeps the baked ratios (physical); above 1 the "
+        "values above the Pivot brighter and those below darker (more contrast), below 1 the other way. 0.5 is as "
+        "strong as 2. Useful from about 0.2 to 5")
+    preview_lo_pivot: bpy.props.FloatProperty(
+        name="M Pivot", default=0.18, min=0.001, soft_max=1.0, precision=3, update=preview.on_value,
+        description="The LO value Contrast turns around: it keeps M equal to Level there. A fixed number, the same "
+        "for every part")
+    preview_lo_base: bpy.props.FloatProperty(name="B (Base)", default=0.21, min=0.0, max=1.0,
+                                             update=preview.on_value,
+                                             description="B in B x AO + (1 - B) x LO*M: the AO's share of the mix (1: the AO "
+                                             "alone, 0: the LO alone); in AO x (B + (1 - B) x LO*M): the floor the "
+                                             "light lifts from (1: the AO alone)")
+    # light-occlusion journal Session 15: the LO and AO combinations times the albedo, or as the material's occlusion
+    preview_lo_albedo: bpy.props.BoolProperty(name="× Albedo", default=False,
+                                              update=preview.on_check,
+                                              description="Show the result times the material's albedo (its colour "
+                                              "before the MSFS AO multiply), flat")
+    preview_lo_full: bpy.props.BoolProperty(name="Full Material", default=False,
+                                            update=preview.on_check,
+                                            description="Render the material itself with the result as its "
+                                            "occlusion (its .Apply AO Group's AO input); a material without that "
+                                            "group shows the result flat")
 
 
 OBJECT_OCCLUDERS = [
@@ -505,6 +612,20 @@ OBJECT_OCCLUDERS = [
      'plus its added ones; posed with this object when it moves')]
 SCENE_OCCLUDER_NAMES = {'SCENE': 'Scene Rule', 'SELF': 'Self Only'}
 _occluder_items = []  # Blender keeps no reference to a dynamic enum's strings: kept here
+
+
+_pose_combine_items = []  # Blender keeps no reference to a dynamic enum's strings: kept here
+
+
+def object_pose_combine_items(self, context):
+    """Decision 116: the object's pose combine choices; Default names the scene's Pose Combine."""
+    scene = getattr(context, 'scene', None) if context is not None else None
+    default = (POSE_COMBINE_NAMES.get(scene.fss_ao_bake.pose_combine, 'Most Lit') if scene is not None
+               else 'Most Lit')
+    items = [('DEFAULT', f'Default ({default})', "The scene's Pose Combine", 0)]
+    items += [(k, n, d, i + 1) for i, (k, n, d) in enumerate(POSE_COMBINES)]
+    _pose_combine_items[:] = items
+    return items
 
 
 def object_occluder_items(self, context):
@@ -524,8 +645,8 @@ def pose_mode_items(self, context):
     """A moving object's pose choices; Default names the scene's Default Poses."""
     scene = getattr(context, 'scene', None) if context is not None else None
     n = int(scene.fss_ao_bake.poses) if scene is not None else 5
-    items = [('DEFAULT', f'Default ({n})', "The scene's Default Poses", 0),
-             ('MANUAL', 'Manual', "This object's own number of poses", 1)]
+    items = [('DEFAULT', f'Default ({n})', "The scene's AO Poses", 0),
+             ('MANUAL', 'Manual', "This object's own number of AO poses", 1)]
     _pose_items[:] = items
     return items
 
@@ -539,6 +660,30 @@ def _set_pose_mode(self, value):
         self.poses = 0
     elif self.poses <= 0:
         self.poses = int(bpy.context.scene.fss_ao_bake.poses)
+
+
+_lo_pose_items = []  # Blender keeps no reference to a dynamic enum's strings: kept here
+
+
+def lo_pose_mode_items(self, context):
+    """Light-occlusion journal decision 47: a moving object's LO pose choices; Default names the scene's LO Poses."""
+    scene = getattr(context, 'scene', None) if context is not None else None
+    n = int(scene.fss_ao_bake.lo_poses) if scene is not None else 1
+    items = [('DEFAULT', f'Default ({n})', "The scene's LO Poses", 0),
+             ('MANUAL', 'Manual', "This object's own number of LO poses", 1)]
+    _lo_pose_items[:] = items
+    return items
+
+
+def _get_lo_pose_mode(self):
+    return 1 if self.lo_poses > 0 else 0
+
+
+def _set_lo_pose_mode(self, value):
+    if not value:
+        self.lo_poses = 0
+    elif self.lo_poses <= 0:
+        self.lo_poses = int(bpy.context.scene.fss_ao_bake.lo_poses)
 
 
 SHARED_COMBINE_NAMES = {'AVERAGE': 'Average', 'LIGHTEST': 'Most Lit', 'DARKEST': 'Darkest',
@@ -697,8 +842,10 @@ def _is_pickable(self, obj):
     return _listable(obj) and obj is not self.id_data
 
 
-def _add_ref(settings, obj):
-    ref = settings.custom.add()
+def _add_ref(settings, obj, attr='custom'):
+    """An item of the AO's Custom list (attr 'custom') or of the Light Occluders (light-occlusion journal decision
+    35, attr 'lo_custom'), as Add."""
+    ref = getattr(settings, attr).add()
     ref.object = obj
     ref.children = obj.type != 'MESH'  # an empty or other parent stands for its children
     return ref
@@ -715,15 +862,47 @@ def _pick_update(self, context):
     self.pick = None
 
 
+def _lo_pick_update(self, context):
+    """Light-occlusion journal decision 35: the eyedropper field adds the picked object to the Light Occluders (as
+    Add) and empties itself."""
+    obj = self.lo_pick
+    if obj is None:
+        return
+    if obj is not self.id_data and all(r.object is not obj for r in self.lo_custom):
+        _add_ref(self, obj, 'lo_custom')
+        self.lo_custom_index = len(self.lo_custom) - 1
+    self.lo_pick = None
+
+
 class FSS_AOObjectSettings(bpy.types.PropertyGroup):
     """Per-object overrides of the bake (decisions 34 and 35); `fss_` on the object, so the glTF extras drop them."""
-    poses: bpy.props.IntProperty(name="Poses", default=0, min=0, max=64,
-                                 description="This object's pose count when something moves against it. 0: the "
-                                 "scene's Default Poses")
-    pose_mode: bpy.props.EnumProperty(name="Poses", get=_get_pose_mode, set=_set_pose_mode, items=pose_mode_items,
-        description="How many poses this object is baked in (something moves against it)")
-    occluders: bpy.props.EnumProperty(name="Occluders", items=object_occluder_items, default=0,
-                                      description="What darkens this object")
+    poses: bpy.props.IntProperty(name="AO Poses", default=0, min=0, max=64,
+                                 description="This object's AO pose count when something moves against it. 0: the "
+                                 "scene's AO Poses")
+    pose_mode: bpy.props.EnumProperty(name="AO Poses", get=_get_pose_mode, set=_set_pose_mode, items=pose_mode_items,
+        description="How many poses this object's AO is baked in (something moves against it)")
+    # light-occlusion journal decision 47: the LO's own pose count
+    lo_poses: bpy.props.IntProperty(name="LO Poses", default=0, min=0, max=64,
+                                    description="This object's LO pose count when it moves; the most lit pose is "
+                                    "kept. 0: the scene's LO Poses")
+    lo_pose_mode: bpy.props.EnumProperty(name="LO Poses", get=_get_lo_pose_mode, set=_set_lo_pose_mode,
+                                         items=lo_pose_mode_items,
+                                         description="How many poses this object's LO is baked in (it moves)")
+    pose_combine: bpy.props.EnumProperty(name="Pose Combine", items=object_pose_combine_items, default=0,
+                                         description="Decision 116: how this object's poses are combined")
+    # light-occlusion journal decision 35: named AO Occluders beside the Light Occluders
+    occluders: bpy.props.EnumProperty(name="AO Occluders", items=object_occluder_items, default=0,
+                                      description="What darkens this object's AO")
+    # light-occlusion journal decisions 24 and 49: a moving object's LO not as baked (its shading is wrong in its
+    # other positions): White (the AO alone, no LO bake), or its mean
+    lo_flatten: bpy.props.EnumProperty(
+        name="Flatten LO", default='AUTO', update=preview.on_copy_setting,
+        description="How this object's LO is used. A part that moves would keep shading baked for one position",
+        items=[('AUTO', "Auto", "White when the object moves (animated itself or through a parent, or tagged "
+                "Animated), else as baked"),
+               ('WHITE', "White", "LO 1: the AO alone decides the occlusion. No LO or GI is baked for it"),
+               ('ON', "Mean", "One value, the mean of its baked LO, on every texel"),
+               ('OFF', "Off", "Always as baked")])
     custom: bpy.props.CollectionProperty(type=FSS_AOOccluderRef)
     custom_index: bpy.props.IntProperty()
     custom_scene: bpy.props.BoolProperty(
@@ -733,6 +912,13 @@ class FSS_AOObjectSettings(bpy.types.PropertyGroup):
     pick: bpy.props.PointerProperty(type=bpy.types.Object, name="Add", poll=_is_pickable, update=_pick_update,
                                     description="Pick an object (eyedropper or name) to add it to the list without "
                                     "changing the selection")
+    # light-occlusion journal decision 35: the LO and GI blockers start from the scene (static meshes, decision 34);
+    # this list adds (where they stand now, even moving) or ignores objects for this object's light
+    lo_custom: bpy.props.CollectionProperty(type=FSS_AOOccluderRef)
+    lo_custom_index: bpy.props.IntProperty()
+    lo_pick: bpy.props.PointerProperty(type=bpy.types.Object, name="Add", poll=_is_pickable, update=_lo_pick_update,
+                                       description="Pick an object (eyedropper or name) to add it to the Light "
+                                       "Occluders without changing the selection")
     rough_value: bpy.props.FloatProperty(name="Roughness", default=1.0, min=0.0, max=1.0, subtype='FACTOR',
                                          description="Decision 99: this object's roughness when Roughness bakes from "
                                          "Custom (kept with the object, whatever its material)")
@@ -1081,10 +1267,40 @@ def excluded_lines(limit=8):
     return lines
 
 
+def baked_kinds(status):
+    """Light-occlusion journal Session 41 (decision 42): {stem: Apply's kinds} the finished bake changed (its items
+    baked or updated: the AO, the curvature, the material channels, LO and GI), from its job.json and results; None
+    when the job is not readable."""
+    folder = store.bake_folder()
+    try:
+        with open(os.path.join(folder, 'job.json'), encoding='utf-8') as f:
+            items = json.load(f).get('items') or []
+    except (OSError, ValueError, TypeError):
+        return None
+    out, pos = {}, 0
+    for r in status.get('results') or ():
+        i = next((i for i in range(pos, len(items)) if items[i].get('key') == r.get('key')), None)
+        if i is None:
+            continue
+        it, pos = items[i], i + 1
+        if r.get('status') not in ('baked', 'updated'):
+            continue
+        kinds = out.setdefault(it['key'], set())
+        if it.get('layer') == 'LO':
+            kinds.update(it.get('lo') or ())
+            continue
+        if it.get('ao', True) or it.get('dn'):
+            kinds.add('ao')
+        if it.get('cm'):
+            kinds.add('curv')
+        kinds.update(it.get('channels') or ())
+    return out
+
+
 def finish_bake():
     st = _state()
     status = store.finish_run() or {}
-    st.running = False
+    st.running = False  # running again while the bake's last step (the Preview's copies) runs
     results = status.get('results', [])
     by = {}
     for r in results:
@@ -1110,20 +1326,48 @@ def finish_bake():
     shown = [f"{status.get('state', 'ended')} {status.get('n_done', 0)} of {status.get('n_total', 0)}, in "
              f"{float(status.get('elapsed_s', 0) or 0):.1f} s, {time.strftime('%Y-%m-%d %H:%M')}"]
     shown += [f"failed: {r['name']} ({r.get('reason', '')})" for r in by.get('failed', [])]
-    st.report = '\n'.join(shown)
     sync_state(bpy.context)
     read_index_on_open()
-    _redraw()
-    if _run_next['objects'] is not None:  # decision 75: Run's apply after its bake (not after a cancelled one)
-        if status.get('state') == 'cancelled':
-            _run_next['objects'] = None
-        elif bpy.app.background:
-            _start_queued_apply()
-        else:
-            bpy.app.timers.register(_start_queued_apply, first_interval=0.1)
+    # light-occlusion journal decision 37: the kept copies are of the old masters; Session 41 (decision 42): only the
+    # kinds the bake changed, of the texture sets that hold what it baked
+    baked = baked_kinds(status)
+    preview.drop_baked(baked)
+    lo_stems = {k for k, kinds in (baked or {}).items() if kinds & set(store.core.LO_KINDS)}
+    lo_sets = sorted(n for n, row in store._state['sets'].items() if lo_stems & set(row.get('items', ())))
+    materials = [bpy.data.materials[n] for n in lo_sets if n in bpy.data.materials]
+
+    def done(extra=()):
+        """The bake reported done: after its last step, the preview's copies (decision 42), when it has one."""
+        st.running = False
+        for line in extra:
+            print('AO Bake:', line)
+        st.report = '\n'.join(shown + [line for line in extra if 'cancelled' in line or 'failed' in line])
+        _redraw()
+        if not materials:
+            preview.request_update()  # light-occlusion journal Session 16: the shown preview follows the new masters
+        if _run_next['objects'] is not None:  # decision 75: Run's apply after its bake (not after a cancelled one)
+            if status.get('state') == 'cancelled':
+                _run_next['objects'] = None
+            elif bpy.app.background:
+                _start_queued_apply()
+            else:
+                bpy.app.timers.register(_start_queued_apply, first_interval=0.1)
+
+    if materials and status.get('state') != 'cancelled' and not ao_unavailable():
+        # decision 42: the bake's last step: the baked sets' copies for the Preview, then the bake reports done (and
+        # Run's Apply starts: the copy reads the masters, Apply writes the textures)
+        st.running, st.current = True, "Copying the preview"
+        _redraw(sidebar_only=True)
+        s = bpy.context.scene.fss_ao_bake
+        preview.bake_copies(materials, preview.current_layer(s), int(s.preview_resolution), done)
+    else:
+        if materials and status.get('state') == 'cancelled':
+            preview.request_update()
+        done()
 
 
-_run_next = dict(objects=None)  # decision 75: the objects Run applies once its bake has finished (names)
+_run_next = dict(objects=None)
+_start_plan = {}  # light-occlusion journal decision 48: the bake planned by invoke, while its dialog is open  # decision 75: the objects Run applies once its bake has finished (names)
 
 
 def _start_queued_apply():
@@ -1244,9 +1488,12 @@ class FSS_OT_AORun(bpy.types.Operator):
             self.report({'WARNING'}, 'AO Run: ' + '; '.join(problems))
             return {'CANCELLED'}
         names = [o.name for o in context.selected_objects]
-        _run_next['objects'] = names if apply else None
-        if bake:
-            got = bpy.ops.fss.ao_bake_start(scope='AUTO', hidden=self.hidden, wait=self.wait)
+        _run_next['objects'] = None
+        if bake:  # light-occlusion journal decision 48: invoked, so a new layout's losses are asked about first
+            mode = 'INVOKE_DEFAULT' if context.window is not None and not self.wait else 'EXEC_DEFAULT'
+            got = bpy.ops.fss.ao_bake_start(mode, scope='AUTO', hidden=self.hidden, wait=self.wait, then_apply=apply)
+            if got == {'RUNNING_MODAL'}:
+                return {'FINISHED'}  # the dialog: the bake (and the apply after it) when it is confirmed
             if got == {'FINISHED'} and (store.running() or self.wait):
                 return {'FINISHED'}  # the apply starts when the bake has finished
         if apply:  # no bake, or nothing to bake
@@ -1301,6 +1548,14 @@ class FSS_OT_AOBakeStart(bpy.types.Operator):
     test_delay: bpy.props.FloatProperty(default=0.0, options={'HIDDEN', 'SKIP_SAVE'})  # tests: pause per object
     test_tile_delay: bpy.props.FloatProperty(default=0.0, options={'HIDDEN', 'SKIP_SAVE'})  # tests: pause per tile
     tile: bpy.props.IntProperty(default=0, min=0, options={'HIDDEN', 'SKIP_SAVE'})  # tests: force the tile size
+    # light-occlusion journal decision 48: what a master whose mesh changed loses to its new layout. The dialog's
+    # default is Bake Them Too; a script or a background Blender keeps decision 81's Remove
+    lost_layers: bpy.props.EnumProperty(name="Layers of the Old Layout", default='REMOVE', options={'SKIP_SAVE'},
+                                        items=[('BAKE', "Bake Them Too", "Bake those layers again in this bake, in "
+                                                "the new layout, so the masters keep them (the bake takes longer)"),
+                                               ('REMOVE', "Remove Them", "Bake only what is ticked; the layers "
+                                                "baked for the old mesh are removed")])
+    then_apply: bpy.props.BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})  # Run: its Apply after the bake
 
     @classmethod
     def poll(cls, context):
@@ -1309,10 +1564,53 @@ class FSS_OT_AOBakeStart(bpy.types.Operator):
         return (context.mode == 'OBJECT' and bool(bpy.data.filepath) and not store.running()
                 and _apply_run['gen'] is None)
 
+    def invoke(self, context, event):
+        """Light-occlusion journal decision 48: when a master whose mesh changed would lose layers to its new layout,
+        a dialog names them first (Bake Them Too, Remove Them, Cancel); otherwise the bake starts at once."""
+        plan = self._plan(context)
+        if isinstance(plan, set):
+            return plan
+        if plan['losses'] and context.window is not None and not self.wait:
+            _start_plan['plan'] = plan
+            self.lost_layers = 'BAKE'
+            return context.window_manager.invoke_props_dialog(self, width=520, title='Bake: Layers a New Layout '
+                                                              'Removes', confirm_text='Bake')
+        return self._launch(context, plan)
+
+    def draw(self, context):
+        plan = _start_plan.get('plan') or {}
+        losses = plan.get('losses') or {}
+        items = store._state['items']
+        col = self.layout.column(align=True)
+        col.label(text='The mesh of these objects changed: their masters get a new layout, which removes',
+                  icon='ERROR')
+        col.label(text='what was baked for the old mesh and is not ticked now:', icon='BLANK1')
+        for stem, groups in sorted(losses.items(), key=lambda kv: items[kv[0]]['name'])[:8]:
+            col.label(text=f"{items[stem]['name']}: " + ', '.join(store.LAYER_NAMES[g] for g in groups), icon='DOT')
+        if len(losses) > 8:
+            col.label(text=f"and {len(losses) - 8} more (the bake's report lists them)", icon='BLANK1')
+        self.layout.prop(self, 'lost_layers', expand=True)
+
+    def cancel(self, context):
+        _start_plan.pop('plan', None)
+
     def execute(self, context):
+        plan = _start_plan.pop('plan', None)  # from invoke's dialog; else (a script, Run) planned here
+        if plan is None:
+            plan = self._plan(context)
+            if isinstance(plan, set):
+                return plan
+        return self._launch(context, plan)
+
+    def _plan(self, context):
+        """The Refresh and the choice of what to bake: dict(what, channels, lo, losses), or the operator's result
+        when there is nothing to bake."""
+        preview.cancel_copy('a bake started')  # light-occlusion journal Session 40: the masters change
+        kept = preview.before_refresh()
         # decision 77: a bake of the selection bakes a One Instance mesh's selected copy; Missing and Stale keeps the
         # copy each master was baked from
         store.refresh(context, instances=bake_instances(context) if self.scope in ('AUTO', 'SELECTED') else None)
+        preview.after_refresh(kept)  # light-occlusion journal Session 41: the Preview's copies of unchanged sets kept
         sync_state(context)
         items = store._state['items']
         s = context.scene.fss_ao_bake
@@ -1336,6 +1634,7 @@ class FSS_OT_AOBakeStart(bpy.types.Operator):
         for stem in channels:  # a master whose material channels alone are baked
             what.setdefault(stem, (False, False, False))
         stems = list(what)
+        losses = store.layout_losses(what, channels)  # light-occlusion journal decision 48
         if needs_ao:
             self.report({'WARNING'}, f'AO Bake: {len(needs_ao)} object(s) need an AO bake before their curvature '
                         f'(no AO master, or its mesh changed): ' + ', '.join(needs_ao[:5])
@@ -1344,6 +1643,29 @@ class FSS_OT_AOBakeStart(bpy.types.Operator):
             if not needs_ao:
                 self.report({'INFO'}, 'AO Bake: nothing to bake')
             return {'CANCELLED'}
+        return dict(what=what, channels=channels, lo=lo, losses=losses)
+
+    def _launch(self, context, plan):
+        """The bake of the plan started (decision 48: with the old layout's layers baked again when chosen)."""
+        s = context.scene.fss_ao_bake
+        what, channels, lo, losses = plan['what'], plan['channels'], plan['lo'], plan['losses']
+        items = store._state['items']
+        said = '; '.join(f"{items[k]['name']}: " + ', '.join(store.LAYER_NAMES[g] for g in v)
+                         for k, v in sorted(losses.items(), key=lambda kv: items[kv[0]]['name']))
+        if losses and self.lost_layers == 'BAKE':
+            for stem, groups in losses.items():
+                ao, cm, dn = what.get(stem, (False, False, False))
+                what[stem] = (ao or 'ao' in groups, cm or 'curv' in groups, dn)
+                have = list(channels.get(stem) or ())
+                extra = [g for g in groups if g in store.core.CHANNEL_GROUPS and g not in have]
+                if extra:
+                    channels[stem] = have + extra
+            print("AO Bake: the old layout's layers baked again: " + said)
+        elif losses:
+            self.report({'WARNING'}, 'AO Bake: a new layout removes ' + said)
+        stems = list(what)
+        if self.then_apply:  # Run (decision 75): its Apply once this bake has finished
+            _run_next['objects'] = [o.name for o in context.selected_objects]
         visible = not (self.hidden or s.run_mode == 'HIDDEN')  # decision 36
         # OptiX baker decision 28: Foreground with FSS OptiX shows its window, the second Blender in the background
         baker_window = visible and s.baker != 'CYCLES' and native.available()[0]
@@ -1980,9 +2302,21 @@ class FSS_OT_AOCustomOccluders(bpy.types.Operator):
         ('TOGGLE', 'Add or Ignore', 'Switch the item between Add and Ignore'),
         ('CHILDREN', 'With Its Children', 'Switch whether the item also covers its children')], default='ADD')
     index: bpy.props.IntProperty(default=-1, options={'SKIP_SAVE'})
+    # light-occlusion journal decision 35: the AO's Custom list or the Light Occluders
+    which: bpy.props.EnumProperty(items=[('AO', 'AO Occluders', ''), ('LO', 'Light Occluders', '')], default='AO',
+                                  options={'SKIP_SAVE'})
 
     @classmethod
     def description(cls, context, properties):
+        if properties.which == 'LO':
+            return {'ADD': "Add the selected objects (but the active one) to the active object's Light Occluders: "
+                           "each blocks this object's light where it stands now, even when it moves",
+                    'REMOVE': 'Remove the highlighted object from the list',
+                    'CLEAR': "Empty the active object's Light Occluders",
+                    'TOGGLE': "Switch between Add (it blocks this object's light where it stands now, even when it "
+                              "moves) and Ignore (it never blocks this object's light)",
+                    'CHILDREN': "Switch whether the item also covers the object's children at every depth (an item on "
+                                "a child wins)"}[properties.action]
         return {'ADD': "Add the selected objects (but the active one) to the active object's occluders",
                 'REMOVE': 'Remove the highlighted object from the list',
                 'CLEAR': "Empty the active object's list of occluders",
@@ -1999,28 +2333,33 @@ class FSS_OT_AOCustomOccluders(bpy.types.Operator):
     def execute(self, context):
         obj = _active_mesh(context)
         s = obj.fss_ao_bake
+        attr = 'lo_custom' if self.which == 'LO' else 'custom'
+        refs = getattr(s, attr)
+        idx = attr + '_index'
         if self.action == 'ADD':
-            have = {r.object for r in s.custom if r.object is not None}
+            have = {r.object for r in refs if r.object is not None}
             added = 0
             for o in context.selected_objects:
                 if o != obj and _listable(o) and o not in have:
-                    _add_ref(s, o)
+                    _add_ref(s, o, attr)
                     added += 1
-            self.report({'INFO'}, f'{added} added to the occluders of {obj.name}')
+            what = 'Light Occluders' if self.which == 'LO' else 'occluders'
+            self.report({'INFO'}, f'{added} added to the {what} of {obj.name}')
         elif self.action == 'CHILDREN':
-            if 0 <= self.index < len(s.custom):
-                s.custom[self.index].children = not s.custom[self.index].children
-                s.custom_index = self.index
+            if 0 <= self.index < len(refs):
+                refs[self.index].children = not refs[self.index].children
+                setattr(s, idx, self.index)
         elif self.action == 'TOGGLE':
-            if 0 <= self.index < len(s.custom):
-                s.custom[self.index].ignore = not s.custom[self.index].ignore
-                s.custom_index = self.index
+            if 0 <= self.index < len(refs):
+                refs[self.index].ignore = not refs[self.index].ignore
+                setattr(s, idx, self.index)
         elif self.action == 'REMOVE':
-            if 0 <= s.custom_index < len(s.custom):
-                s.custom.remove(s.custom_index)
-                s.custom_index = min(s.custom_index, len(s.custom) - 1)
+            i = getattr(s, idx)
+            if 0 <= i < len(refs):
+                refs.remove(i)
+                setattr(s, idx, min(i, len(refs) - 1))
         else:
-            s.custom.clear()
+            refs.clear()
         return {'FINISHED'}
 
 
@@ -2093,6 +2432,7 @@ class FSS_OT_AOApply(bpy.types.Operator):
 
     def execute(self, context):
         """In one go (scripts and tests)."""
+        preview.cancel_copy('an Apply started')  # light-occlusion journal Session 40: one copy at a time
         got = self._materials(context)
         if got is None:
             return {'CANCELLED'}
@@ -2103,6 +2443,7 @@ class FSS_OT_AOApply(bpy.types.Operator):
         """From the panel: in steps on a timer, with progress and Cancel (decision 45)."""
         if context.window is None:
             return self.execute(context)
+        preview.cancel_copy('an Apply started')  # light-occlusion journal Session 40: one copy at a time
         got = self._materials(context)
         if got is None:
             return {'CANCELLED'}
@@ -2348,6 +2689,28 @@ class FSS_UL_AOOccluders(bpy.types.UIList):
                   ('  (ignored)' if item.ignore else ''))
 
 
+class FSS_UL_LightOccluders(bpy.types.UIList):
+    def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
+        """Light-occlusion journal decision 35: as the AO's list, the icon switching Add (green plus) and Ignore (red
+        cross, the row in red); an item without effect is greyed (known after a Refresh): Add on an object that
+        blocks light anyway (a static blocker), Ignore on one that blocks none anyway (a mover, decision 34)."""
+        row = layout.row(align=True)
+        if item.object is None:
+            row.label(text='(deleted)', icon='ERROR')
+            return
+        lo_scene = store._state.get('lo_scene') or {}
+        blocks = item.object.name in set(lo_scene.get('occluders') or ())
+        row.active = item.children or (blocks if item.ignore else not blocks)
+        row.alert = item.ignore
+        op = row.operator('fss.ao_bake_custom_occluders', text='', emboss=False,
+                          icon='CANCEL' if item.ignore else 'ADD')
+        op.action, op.index, op.which = 'TOGGLE', index, 'LO'
+        op = row.operator('fss.ao_bake_custom_occluders', text='', icon='CON_CHILDOF', depress=item.children)
+        op.action, op.index, op.which = 'CHILDREN', index, 'LO'
+        row.label(text=item.object.name + ('  + children' if item.children else '') +
+                  ('  (ignored)' if item.ignore else ''))
+
+
 OBJECT_ICONS = {'MESH': 'OUTLINER_OB_MESH', 'EMPTY': 'OUTLINER_OB_EMPTY', 'ARMATURE': 'OUTLINER_OB_ARMATURE',
                 'CURVE': 'OUTLINER_OB_CURVE', 'LIGHT': 'OUTLINER_OB_LIGHT', 'CAMERA': 'OUTLINER_OB_CAMERA'}
 
@@ -2489,10 +2852,18 @@ def _draw_object(layout, context):
     for g, gr in ((item or {}).get('ch_grades') or {}).items():  # decision 79: the channels its master has
         box.label(text=f'{store.core.CHANNEL_NAMES[g]}: {store.GRADE_TEXT[gr]}',
                   icon='CHECKMARK' if gr == 'UP_TO_DATE' else 'ERROR')
+    lo_baked = False
     for g, gr in ((item or {}).get('lo_grades') or {}).items():  # light-occlusion journal decision 16: once baked
         if gr != 'MISSING':
+            lo_baked = True
             box.label(text=f'{store.core.LO_NAMES[g]}: {store.GRADE_TEXT[gr]}',
-                      icon='CHECKMARK' if gr == 'UP_TO_DATE' else 'ERROR')
+                      icon='CHECKMARK' if gr in ('UP_TO_DATE', 'WHITE') else 'ERROR')
+    if lo_baked or store.lo_layers_wanted(scene.fss_ao_bake):  # decision 24
+        row = box.row(align=True)
+        row.prop(o, 'lo_flatten')
+        flat = store.lo_flatten(obj, scene, item)  # decision 49
+        word = {'WHITE': 'white', 'MEAN': 'mean'}.get(flat, 'as baked')
+        row.label(text=f'{word} (moves)' if flat and o.lo_flatten == 'AUTO' else word)
     if scene.fss_ao_bake.auto_distance:  # decision 51: shown only when it is the object's own, under Max Distance
         first = sorted(copies, key=lambda u: u.name)[0] if len(copies) > 1 else obj
         d = store.item_distance(first, scene)
@@ -2503,25 +2874,32 @@ def _draw_object(layout, context):
     info = _motion_info(obj)  # decision 59: from the last Refresh
     if info is None:  # before a Refresh: no line (decision 67); an object that moves (or a parent) shows its Poses
         if store.is_mover(obj, scene):
-            col.prop(o, 'pose_mode', text='Poses')
+            col.prop(o, 'pose_mode', text='AO Poses')
             if o.pose_mode == 'MANUAL':
-                col.prop(o, 'poses', text='Number of Poses')
+                col.prop(o, 'poses', text='Number of AO Poses')
+            col.prop(o, 'pose_combine')
     elif info['against']:
         rng = info['pose_range']
         n = len(info['against'])
         what = 'Moves against' if info['mover'] else 'Moving nearby:'
         span = f', frames {rng[0]:g} to {rng[1]:g}' if rng else ''
         col.label(text=f"{what} {n} object{'s' if n != 1 else ''}{span}", icon='INFO')
-        col.prop(o, 'pose_mode', text='Poses')
+        col.prop(o, 'pose_mode', text='AO Poses')
         if o.pose_mode == 'MANUAL':
-            col.prop(o, 'poses', text='Number of Poses')
+            col.prop(o, 'poses', text='Number of AO Poses')
+        col.prop(o, 'pose_combine')
         if info['pose_note']:
             col.label(text=info['pose_note'], icon='BLANK1')
     elif info['mover']:
         if info['pose_note']:
             col.label(text=f"Moves, {info['pose_note']}", icon='INFO')
         else:
-            col.label(text='Moves with everything around it: one pose', icon='INFO')
+            col.label(text='Moves with everything around it: one AO pose', icon='INFO')
+    if (store.is_mover(obj, scene) if info is None else info['mover']):
+        # light-occlusion journal decision 47: the LO's own poses (only the object's own motion matters to its LO)
+        col.prop(o, 'lo_pose_mode', text='LO Poses')
+        if o.lo_pose_mode == 'MANUAL':
+            col.prop(o, 'lo_poses', text='Number of LO Poses')
     if o.occluders == 'CUSTOM':  # decision 60
         box.prop(o, 'custom_scene')
         box.template_list('FSS_UL_AOOccluders', '', o, 'custom', o, 'custom_index', rows=3)
@@ -2532,6 +2910,21 @@ def _draw_object(layout, context):
         row.operator('fss.ao_bake_custom_occluders', text='Clear', icon='X').action = 'CLEAR'
         _lines(box, 'Add Selected: the selected objects but the active one\n'
                     'Click an icon: Add (darkens it) or Ignore (never darkens it)', 'INFO')
+    # light-occlusion journal decision 35: the scene's static meshes block this object's light (decision 34); the
+    # list adds (where they stand now, even moving) or ignores objects
+    n_lo = sum(1 for r in o.lo_custom if r.object is not None)
+    lo_body = _section(box, 'fss_lo_occluders', f'Light Occluders: Scene + {n_lo} listed' if n_lo
+                       else 'Light Occluders: Scene')
+    if lo_body is not None:
+        lo_body.template_list('FSS_UL_LightOccluders', '', o, 'lo_custom', o, 'lo_custom_index', rows=3)
+        lo_body.prop(o, 'lo_pick', text='Add', icon='EYEDROPPER')
+        row = lo_body.row(align=True)
+        for action, text, icon in (('ADD', 'Add Selected', 'ADD'), ('REMOVE', 'Remove', 'REMOVE'),
+                                   ('CLEAR', 'Clear', 'X')):
+            op = row.operator('fss.ao_bake_custom_occluders', text=text, icon=icon)
+            op.action, op.which = action, 'LO'
+        _lines(lo_body, 'The scene blocks light, moving parts excepted\n'
+                        'Click an icon: Add (blocks it where it stands) or Ignore (never)', 'INFO')
     # decision 115: the Detected tree in a section of its own, closed by default; closed, it is not computed
     body = _section(box, 'fss_ao_detected', 'Detected Occluders')
     if body is None:
@@ -2631,6 +3024,9 @@ class FSS_PT_AORun(bpy.types.Panel):
         ch_changed = {g: {k for k, it in sel_items if (it.get('ch_grades') or {}).get(g) == 'MESH'}
                       for g in store.core.CHANNEL_GROUPS}  # decision 85: a channel's mesh changed since its bake
         ao_changed = {k for k, it in sel_items if it.get('grade') == 'MESH' and not it.get('channels_only')}
+        # light-occlusion journal decision 39: the Occlusion offered when a selected object has an LO master
+        lo_selected = any((it.get('lo_grades') or {}).get('lo', 'MISSING') not in ('MISSING', 'WHITE')
+                          for _k, it in sel_items)
         # decision 84: one grid, a row per AO, CM and material channel, Bake Selected left and Apply right
         grid = layout.grid_flow(row_major=True, columns=2, even_columns=True, align=True)
         rows = [('AO', 'bake_ao', 'apply_ao', ao_changed), ('CM', 'curvature', 'apply_cm', ao_changed)]
@@ -2644,19 +3040,34 @@ class FSS_PT_AORun(bpy.types.Panel):
             cell.prop(s, apply_prop, text=f'Apply {name} to Texture ({n} objs, {sets})')
             if getattr(s, apply_prop):
                 changed |= stale
-        for g in store.core.LO_GROUPS:  # light-occlusion journal decision 16: no Apply yet (decision 14, step 3)
+            if apply_prop == 'apply_ao' and s.apply_ao and lo_selected:  # decision 39: Apply AO's Occlusion
+                grid.label(text='')  # the Bake column's cell
+                cell = grid.column(align=True)
+                cell.prop(s, 'apply_occlusion', text='')
+                if s.apply_occlusion != 'AO':  # the Preview's M and B, set here too
+                    for prop in ('preview_lo_level', 'preview_lo_contrast', 'preview_lo_pivot', 'preview_lo_base'):
+                        cell.prop(s, prop)
+        for g in store.core.LO_GROUPS:  # light-occlusion journal decision 16; decision 39: LO through the Occlusion
             name = store.core.LO_NAMES[g]
             grid.prop(s, f'bake_{g}', text=f'{name} Bake Selected ({n})')
             cell = grid.row(align=True)
             cell.enabled = False
-            cell.label(text=f'Apply {name}: not yet (Preview only)')
+            cell.label(text=(f"{name}: with Apply AO's Occlusion" if g == 'lo'
+                             else f'Apply {name}: not yet (Preview only)'))
         if s.bake_lo or s.bake_gi:  # the LO and GI settings (decision 16, P17)
             col = layout.column(align=True)
             row = col.row(align=True)
             row.label(text='Bounce Surfaces')
             row.prop(s, 'lo_bounce', expand=True)
-            col.prop(s, 'lo_grey')
+            # light-occlusion journal decision 25: with Surface Colour only surfaces without a colour use it
+            if s.lo_bounce == 'SURFACE':
+                col.prop(s, 'lo_loss_scale')  # decision 36
+                col.prop(s, 'lo_grey', text='Fallback Grey')
+            else:  # decisions 28 and 30: the grey as Lost per Bounce, and what it means for the light
+                col.prop(s, 'lo_loss')
             col.prop(s, 'lo_bounces')
+            if s.lo_bounce == 'GREY':
+                col.label(text=lo_loss_text(s), icon='LIGHT')
             col.prop(s, 'lo_samples')
             row = col.row(align=True)
             row.label(text='LO Density')
@@ -2718,6 +3129,16 @@ class FSS_PT_AORun(bpy.types.Panel):
 def _draw_progress(layout, st):
     """While a bake or Apply runs: only its progress and Cancel (decisions 44, 45; OptiX baker decision 30); Run's
     apply waiting for the bake (decision 75). Returns True when drawn. AO Bake draws it; Run is hidden meanwhile."""
+    if st.running and preview.copying() and preview._job['origin'] == 'bake':
+        # light-occlusion journal decision 42: the bake's last step, the Preview's copies of the baked sets
+        box = layout.box()
+        box.label(text='Baking', icon='RENDER_STILL')
+        col = box.column(align=True)
+        f = float(preview._job['done'])
+        col.progress(factor=f, text=f'Copying the preview, {f * 100:.0f} %')
+        col.label(text=preview._job['what'] or '...')
+        col.operator('fss.ao_preview_cancel', icon='CANCEL')
+        return True
     if st.running:
         box = layout.box()
         box.label(text='Baking', icon='RENDER_STILL')
@@ -2830,6 +3251,9 @@ def _draw_bake(layout, context, s):
     col.prop(s, 'channel_samples')  # the material channels always bake with Cycles
     col.separator()
     col.prop(s, 'poses')
+    if s.poses > 1:
+        col.prop(s, 'pose_combine')  # decision 116
+    col.prop(s, 'lo_poses')  # light-occlusion journal decision 47
     if s.poses > 1 or s.shared_combine != 'ONE':  # how the samples are spent over the views a master averages
         col.prop(s, 'sample_quality')
     col.separator()
@@ -3020,7 +3444,7 @@ CLASSES = (FSS_AOBakeSettings, FSS_AOMeshSettings, FSS_AOOccluderRef, FSS_AOObje
            FSS_AOSetRow,
            FSS_AOBakeState, FSS_OT_AOBakeRefresh, FSS_OT_AOBakeStart, FSS_OT_AOBakeCancel, FSS_OT_AOBakeSelect,
            FSS_OT_AOCustomOccluders, FSS_OT_AODetect, FSS_OT_AOTreeSet, FSS_OT_AOTreeFold, FSS_OT_AOTreeSelect, FSS_OT_AOTreeHighlight,
-           FSS_OT_AOTreeSelectAll, FSS_OT_AOTreeHighlightAll, FSS_OT_AOTreeToggle, FSS_OT_AOApply, FSS_OT_AOApplyCancel, FSS_UL_AOSets, FSS_UL_AOOccluders, FSS_UL_AODetected,
+           FSS_OT_AOTreeSelectAll, FSS_OT_AOTreeHighlightAll, FSS_OT_AOTreeToggle, FSS_OT_AOApply, FSS_OT_AOApplyCancel, FSS_UL_AOSets, FSS_UL_AOOccluders, FSS_UL_LightOccluders, FSS_UL_AODetected,
            FSS_OT_AORun, FSS_OT_AOFetchVertexColor, FSS_OT_AOObjectStep, FSS_PT_AOBake, FSS_PT_AORun)
 
 

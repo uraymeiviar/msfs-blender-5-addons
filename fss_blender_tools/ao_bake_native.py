@@ -31,12 +31,13 @@ MSG_HEADER = 16
 OFF_MAGIC, OFF_LAYOUT, OFF_SERVER_PID, OFF_CLIENT_PID, OFF_RING = 0, 8, 16, 20, 24
 OFF_TO_SERVER_HEAD, OFF_TO_SERVER_TAIL, OFF_TO_CLIENT_HEAD, OFF_TO_CLIENT_TAIL = 64, 128, 192, 256
 
-PROTOCOL = 1
+PROTOCOL = 2  # 2: LO and GI (LO baker journal 20261202.optix-lo-baker.md, Session 8)
 PROBE_INPUT = 12345
 HELLO, READY, JOB_INFO, ECHO, ECHO_DONE, CANCEL, CANCELLED, ERROR, BYE = range(1, 10)
 LOAD_SCENE, SCENE_READY, BAKE_TILE, PROGRESS, TILE_DONE, RELEASE_SCENE = range(10, 16)
 CURV_LOAD, CURV_READY, CURV_ROWS, CURV_DONE, CURV_RELEASE = range(16, 21)
 DN_LOAD, DN_READY, DN_WINDOW, DN_DONE, DN_RELEASE = range(21, 26)
+LO_LOAD, LO_READY, LO_TARGET, LO_TARGET_READY, LO_BAKE_TILE, LO_RELEASE = range(26, 32)
 DEVICE_STATES = {0: 'Ok', 1: 'NoDriver', 2: 'NoOptix', 3: 'NoDevice', 4: 'Failed'}
 ERROR_CODES = {1: 'UnknownMessage', 2: 'BadPayload', 3: 'BlockMissing', 4: 'BlockTooSmall', 5: 'BadScene', 6: 'OutOfMemory',
                7: 'NoDevice', 8: 'UnknownScene', 9: 'NotSupported', 10: 'DeviceFailed'}
@@ -62,11 +63,17 @@ DN_READY_FMT = '<IIIIIIQ128s'
 DN_WINDOW_FMT = '<IIIIIfQQQ64s'
 DN_DONE_FMT = '<IIIIQdQQQ'
 DN_RELEASE_FMT = '<II'
+LO_LOAD_FMT = '<IIQ64s'
+LO_READY_FMT = '<IIIIIIQQQ'
+LO_TARGET_FMT = '<IIQ64s'
+LO_TARGET_READY_FMT = '<IIIIIIQQ'
+LO_RELEASE_FMT = '<II'
 NO_OFFSET = 0xFFFFFFFFFFFFFFFF
 
 # The scene block (AoBakeProtocol.h): the header, then the sections at offsets that are multiples of 8
 SCENE_MAGIC = 0x3143534F41535346  # "FSSAOSC1"
-SCENE_VERSION = 2  # decision 105: the falloff field holds the curve (0 off, core.FALLOFF_CODE)
+SCENE_VERSION = 3  # decision 105: the falloff field holds the curve (0 off, core.FALLOFF_CODE); 3: decision 116
+VIEW_POSES_MOST_LIT = 0x80000000  # decision 116: on a view's copy, that copy's poses take each pixel's lightest
 SCENE_HEADER_FMT = '<QIIf' + 'I' * 11 + 'Q' * 9 + 'II' + '112x'
 SCENE_HEADER_BYTES = 256
 NO_TRIANGLE = 0xFFFFFFFF
@@ -88,6 +95,19 @@ DN_DEVICES = {'GPU': 0, 'CPU': 1}
 DN_FLAG_PLAIN = 1
 DN_FLAG_NO_BOUND = 2
 DN_WINDOW_PIXELS = 16 * 1024 * 1024
+
+# The LO scene block and the LO target block (AoBakeProtocol.h, LoSceneHeader and LoTargetHeader)
+LO_SCENE_MAGIC = 0x3143534F4C535346  # "FSSLOSC1"
+LO_SCENE_VERSION = 1
+LO_SCENE_HEADER_FMT = '<QII' + 'I' * 12 + 'ffff' + 'Q' * 12 + '80x'
+LO_TARGET_MAGIC = 0x3147544F4C535346  # "FSSLOTG1"
+LO_TARGET_VERSION = 1
+LO_TARGET_HEADER_FMT = '<Q' + 'I' * 12 + 'Q' * 5 + '160x'
+LO_HEADER_BYTES = 256
+LO_BOUNCE = {'SURFACE': 0, 'GREY': 1}
+LO_PATHS_BOTH, LO_PATHS_COLOUR, LO_PATHS_GREY = 0, 1, 2
+LO_FLAG_PORTAL, LO_FLAG_DECAL = 1, 2
+LO_NO_MATERIAL = 0xFFFFFFFF
 
 _k32 = ctypes.WinDLL('kernel32', use_last_error=True)
 _k32.OpenFileMappingW.restype = wintypes.HANDLE
@@ -266,6 +286,142 @@ def denoise_block(name, cn, muv, island, W, H, device='GPU', plain=False, no_bou
     return block, at
 
 
+def _lo_dtypes():
+    import numpy as np
+    obj = np.dtype([('first_vertex', '<u4'), ('vertex_count', '<u4'), ('first_triangle', '<u4'),
+                    ('triangle_count', '<u4')])
+    image = np.dtype([('width', '<u4'), ('height', '<u4'), ('extension', '<u4'), ('interpolation', '<u4'),
+                      ('texel_offset', '<u8')])
+    view = np.dtype([('transform', '<f4', (12,)), ('copy', '<u4'), ('samples', '<u4'), ('source', '<u4'),
+                     ('first', '<u4'), ('count', '<u4'), ('reserved', '<u4')])
+    inst = np.dtype([('object', '<u4'), ('reserved', '<u4'), ('transform', '<f4', (12,))])
+    assert (obj.itemsize, image.itemsize, view.itemsize, inst.itemsize) == (16, 24, 72, 56)
+    return obj, image, view, inst
+
+
+def _lo_block(name, header_fmt, fields, sections, extra=()):
+    """A block of a 256-byte header and its sections (numpy arrays), then the extra arrays, each at an offset that is
+    a multiple of 8; fields(offsets, extra_offsets, total) gives the header's values. Returns (mmap, bytes)."""
+    import numpy as np
+    offsets, extra_at = [], []
+    at = LO_HEADER_BYTES
+    for x in sections:
+        offsets.append(at)
+        at = (at + x.nbytes + 7) & ~7
+    for x in extra:
+        extra_at.append(at)
+        at = (at + x.nbytes + 7) & ~7
+    header = struct.pack(header_fmt, *fields(offsets, extra_at, at))
+    assert len(header) == LO_HEADER_BYTES, len(header)
+    block = make_block(name, at)
+    view = None
+    try:
+        block[:LO_HEADER_BYTES] = header
+        # each array straight into the block, no copy of it on the way (LO baker journal Session 10); an extra with
+        # write() (the images' texels) fills its own (h, w, 4) half-float rows of the block
+        for off, x in zip(offsets + extra_at, list(sections) + list(extra)):
+            if hasattr(x, 'write'):
+                view = np.frombuffer(block, '<f2', x.height * x.width * 4, off).reshape(x.height, x.width, 4)
+                x.write(view)
+            else:
+                b = np.ascontiguousarray(x).view(np.uint8).ravel()
+                view = np.frombuffer(block, np.uint8, len(b), off)
+                view[:] = b
+            view = None
+    except BaseException:
+        view = None
+        try:
+            block.close()
+        except BufferError:  # a view still held by the traceback: the block goes with it
+            pass
+        raise
+    return block, at
+
+
+class _ArrayTexels:
+    """An image given as an array (h, w, 4) for lo_scene_block, converted to half floats in the block a band of rows
+    at a time."""
+
+    def __init__(self, px, w, h):
+        self.px, self.width, self.height = px, int(w), int(h)
+        self.nbytes = self.width * self.height * 8
+
+    def write(self, out):
+        import numpy as np
+        px = np.asarray(self.px, dtype=np.float32).reshape(self.height, self.width, 4)
+        for r0 in range(0, self.height, 256):
+            out[r0:r0 + 256] = px[r0:r0 + 256]
+
+
+def lo_scene_block(name, objects, positions, triangles, normals, flags, tri_mat, uvs, attrs, materials, program,
+                   images, bounce='SURFACE', max_bounces=8, max_transparent=64, roulette_from=3, grey=0.21,
+                   loss_scale=1.0, extrusion=0.0, cast_distance=0.0):
+    """Writes an LO scene block and returns (mmap, bytes). objects (n, 4): first vertex, vertex count, first triangle,
+    triangle count (the objects' triangles consecutive, in order); positions (V, 3) object space; triangles (T, 3)
+    into the object's vertices; normals (T, 3, 3) object space; flags (T) LO_FLAG_*; tri_mat (T) a material or
+    LO_NO_MATERIAL; uvs (T, K, 3, 2); attrs (T, A, 3, 4); materials (M, 2) the alpha's and the colour's program
+    offsets; program: floats; images [(width, height, extension, interpolation, texels (h, w, 4) linear RGBA, rows
+    from the bottom)]; the texels an array, or an object with width, height, nbytes and write(out) that fills the
+    block's (h, w, 4) half floats itself (ao_bake_lo_native.Texels: the image read only then)."""
+    import numpy as np
+    obj_dt, image_dt = _lo_dtypes()[:2]
+    T = len(triangles)
+    uvs = np.ascontiguousarray(uvs, dtype='<f4').reshape(T, -1, 3, 2)
+    attrs = np.ascontiguousarray(attrs, dtype='<f4').reshape(T, -1, 3, 4)
+    objs = np.zeros(len(objects), obj_dt)
+    for k, o in enumerate(objects):
+        objs[k] = tuple(int(x) for x in o)
+    img_arr = np.zeros(len(images), image_dt)
+    texels = []
+    for k, (w, h, ext, interp, px) in enumerate(images):
+        img_arr[k] = (int(w), int(h), int(ext), int(interp), 0)
+        if not hasattr(px, 'write'):
+            px = _ArrayTexels(px, w, h)
+        assert (px.width, px.height) == (int(w), int(h)), (px.width, px.height, w, h)
+        texels.append(px)
+    sections = [objs, np.ascontiguousarray(positions, dtype='<f4').reshape(-1, 3),
+                np.ascontiguousarray(triangles, dtype='<u4').reshape(-1, 3),
+                np.ascontiguousarray(normals, dtype='<f4').reshape(-1, 9), np.ascontiguousarray(flags, dtype='<u4'),
+                np.ascontiguousarray(tri_mat, dtype='<u4'), uvs, attrs,
+                np.ascontiguousarray(materials, dtype='<u4').reshape(-1, 2),
+                np.ascontiguousarray(program, dtype='<f4'), img_arr]
+
+    def fields(offs, extra_at, total):
+        img_arr['texel_offset'] = extra_at  # before the image table is written
+        return (LO_SCENE_MAGIC, LO_SCENE_VERSION, LO_HEADER_BYTES, len(objs), len(sections[1]), T, uvs.shape[1],
+                attrs.shape[1], len(sections[8]), len(sections[9]), len(images), LO_BOUNCE[bounce], int(max_bounces),
+                int(max_transparent), int(roulette_from), float(grey), float(loss_scale), float(extrusion),
+                float(cast_distance), *offs, total)
+    return _lo_block(name, LO_SCENE_HEADER_FMT, fields, sections, texels)
+
+
+def lo_target_block(name, views, core, skirt, combine='AVERAGE', paths=LO_PATHS_COLOUR, seed=0, width=0, height=0):
+    """Writes an LO target block and returns (mmap, bytes). views: [dict(transform (3 x 4 or 4 x 4: where the view
+    places the pieces), copy, most_lit, samples, source (an LO scene object), instances [(object, 3 x 4 or 4 x 4)])],
+    a copy's views consecutive; core and skirt: pieces() arrays whose target is the source's own triangle."""
+    import numpy as np
+    _o, _i, view_dt, inst_dt = _lo_dtypes()
+
+    def m34(m):
+        m = np.asarray(m, dtype=np.float64)
+        return (m[:3, :4] if m.shape == (4, 4) else m.reshape(3, 4)).ravel()
+    va = np.zeros(len(views), view_dt)
+    inst = []
+    for k, v in enumerate(views):
+        copy = int(v['copy']) | (VIEW_POSES_MOST_LIT if v.get('most_lit') else 0)
+        va[k] = (m34(v['transform']), copy, int(v['samples']), int(v['source']), len(inst), len(v['instances']), 0)
+        inst.extend((int(obj), 0, m34(m)) for obj, m in v['instances'])
+    ia = np.zeros(len(inst), inst_dt)
+    for k, x in enumerate(inst):
+        ia[k] = x
+    sections = [va, ia, core, skirt]
+
+    def fields(offs, _extra, total):
+        return (LO_TARGET_MAGIC, LO_TARGET_VERSION, LO_HEADER_BYTES, int(seed) & 0xFFFFFFFF, COMBINES[combine],
+                int(paths), len(va), len(ia), len(core), len(skirt), int(width), int(height), 0, *offs, total)
+    return _lo_block(name, LO_TARGET_HEADER_FMT, fields, sections)
+
+
 class Channel:
     """One connection to an AO Baker server: Channel(name) claims fss-ao-baker.<name>; close() (or with) gives it back."""
 
@@ -422,12 +578,12 @@ class Channel:
                     seconds=f[7] / 1e6)
 
     def bake_tile(self, scene, rect, block, a_offset, b_offset, owners_offset=NO_OFFSET, tile=1, tiles=1,
-                  on_progress=None, timeout=3600.0, only_view=0):
+                  on_progress=None, timeout=3600.0, only_view=0, mtype=BAKE_TILE):
         """Bakes rect (x0, y0, w, h) into the block; returns TileDone as a dict, or None when the server answered
         Cancelled. on_progress(dict) gets each Progress and may call cancel_tile(). only_view v > 0: the mean of view
         v - 1 alone (the test of the combination), else every view combined."""
         x0, y0, w, h = rect
-        self.send(BAKE_TILE, struct.pack(BAKE_TILE_FMT, scene, tile, tiles, int(only_view), x0, y0, w, h, a_offset, b_offset,
+        self.send(mtype, struct.pack(BAKE_TILE_FMT, scene, tile, tiles, int(only_view), x0, y0, w, h, a_offset, b_offset,
                                          owners_offset, block.encode()))
         end = time.perf_counter() + timeout
         while True:
@@ -494,6 +650,24 @@ class Channel:
 
     def release_denoise(self, dn):
         self.send(DN_RELEASE, struct.pack(DN_RELEASE_FMT, dn, 0))
+
+    # LO and GI (protocol 2)
+    def load_lo(self, lo, block, nbytes, timeout=600.0):
+        self.send(LO_LOAD, struct.pack(LO_LOAD_FMT, lo, 0, nbytes, block.encode()))
+        f = struct.unpack(LO_READY_FMT, self.expect(LO_READY, timeout)[:struct.calcsize(LO_READY_FMT)])
+        return dict(lo=f[0], objects=f[1], triangles=f[2], images=f[3], passable=f[4], direct=f[5], image_bytes=f[6],
+                    gpu_bytes=f[7], seconds=f[8] / 1e6)
+
+    def load_lo_target(self, target, lo, block, nbytes, timeout=600.0):
+        self.send(LO_TARGET, struct.pack(LO_TARGET_FMT, target, lo, nbytes, block.encode()))
+        got = self.expect(LO_TARGET_READY, timeout)
+        f = struct.unpack(LO_TARGET_READY_FMT, got[:struct.calcsize(LO_TARGET_READY_FMT)])
+        return dict(target=f[0], views=f[1], core=f[2], skirt=f[3], portal_triangles=f[4], gpu_bytes=f[6],
+                    seconds=f[7] / 1e6)
+
+    def release_lo(self, lo, target=0):
+        """target: that target; 0: the LO scene and every target of it."""
+        self.send(LO_RELEASE, struct.pack(LO_RELEASE_FMT, lo, target))
 
     def close(self):
         if self.locked:
@@ -607,8 +781,8 @@ def scene_parts(pos, tris, cn, m):
 def views_scene(pos, target_tris, occluders=(), views=None, samples=1024):
     """(meshes, instances, views) of a scene block: mesh 0 the target, then each occluder (positions (v, 3) in bake
     space, triangles (t, 3)) as one instance in place. views: [dict(transform (3 x 4 or 4 x 4), copy, samples,
-    occluders: indices into occluders)], a copy's views consecutive, copies numbered from 0 in order; None: one view
-    of every occluder with samples."""
+    occluders: indices into occluders, most_lit: the copy's poses Most Lit, decision 116)], a copy's views
+    consecutive, copies numbered from 0 in order; None: one view of every occluder with samples."""
     np = _np()
     meshes = [(pos, target_tris)] + [(p, t) for p, t in occluders]
     instances = [(0, True, IDENTITY)] + [(k + 1, False, IDENTITY) for k in range(len(occluders))]
@@ -618,7 +792,8 @@ def views_scene(pos, target_tris, occluders=(), views=None, samples=1024):
     for v in views:
         tr = np.asarray(v['transform'], dtype=np.float64)
         tr = tr[:3, :4] if tr.shape == (4, 4) else tr.reshape(3, 4)
-        out.append((tr.ravel(), int(v['copy']), int(v['samples']), [0] + [k + 1 for k in v['occluders']]))
+        copy = int(v['copy']) | (VIEW_POSES_MOST_LIT if v.get('most_lit') else 0)
+        out.append((tr.ravel(), copy, int(v['samples']), [0] + [k + 1 for k in v['occluders']]))
     return meshes, instances, out
 
 
@@ -637,6 +812,8 @@ class Baker:
         self.ch = None
         self.blocks = {}
         self.scene = 0
+        self.lo = 0  # the LO scene loaded (load_lo), 0: none
+        self.lo_target = 0
         try:
             self.ch = connect(self.name, wait=CONNECT_S)
             self.ready = self.ch.hello(client)
@@ -729,6 +906,55 @@ class Baker:
     def release_master(self):
         if self.scene and self.ch is not None:
             self.ch.release_scene(self.scene)
+
+    # LO and GI (LO baker journal 20261202.optix-lo-baker.md): the job's LO scene once, a target per master
+    def load_lo(self, **scene):
+        """The job's LO scene (lo_scene_block's arguments), replacing the last one. Returns LoReady as a dict."""
+        if self.lo:
+            self.ch.release_lo(self.lo)
+        self.lo += 1
+        self.lo_target = 0
+        name = f'{self.name}.lo.{self.lo}'
+        block, nbytes = lo_scene_block(name, **scene)
+        try:
+            got = self.ch.load_lo(self.lo, name, nbytes, timeout=TILE_TIMEOUT_S)
+        finally:
+            block.close()
+        got['bytes'] = nbytes
+        return got
+
+    def load_lo_target(self, **target):
+        """A master of the LO scene (lo_target_block's arguments), replacing the last. Returns LoTargetReady."""
+        if self.lo_target:
+            self.ch.release_lo(self.lo, self.lo_target)
+        self.lo_target += 1
+        name = f'{self.name}.lot.{self.lo_target}'
+        block, nbytes = lo_target_block(name, **target)
+        try:
+            return self.ch.load_lo_target(self.lo_target, self.lo, name, nbytes, timeout=TILE_TIMEOUT_S)
+        finally:
+            block.close()
+
+    def lo_bake_tile(self, rect, tile=1, tiles=1, on_progress=None, only_view=0):
+        """The loaded LO target's tile rect (x0, y0, w, h): (A, B, TileDone), A and B float32 (h, w, 4), rows from y0
+        up: E red, green, blue and E grey of the core and the skirt with the views combined (only_view v > 0: view
+        v - 1 alone), -1 where no piece owns the pixel; None when cancelled."""
+        np = _np()
+        x0, y0, w, h = rect
+        n = int(w) * int(h)
+        name, block = self._block('lotile', 2 * n * 16)
+        done = self.ch.bake_tile(self.lo_target, rect, name, 0, n * 16, tile=tile, tiles=tiles,
+                                 on_progress=on_progress, timeout=TILE_TIMEOUT_S, only_view=only_view,
+                                 mtype=LO_BAKE_TILE)
+        if done is None:
+            return None
+        A = np.frombuffer(block, np.float32, n * 4, 0).reshape(h, w, 4).copy()
+        B = np.frombuffer(block, np.float32, n * 4, n * 16).reshape(h, w, 4).copy()
+        return A, B, done
+
+    def release_lo_target(self):
+        if self.lo_target and self.ch is not None:
+            self.ch.release_lo(self.lo, self.lo_target)
 
     def write_curvature(self, folder, stem, m, pos, tris, cn, width, threads=None, rows=CURV_BAND, max_samples=512):
         """ao_bake_core.write_curvature in the baker (the same rows, byte for byte: OptiX baker journal Session 6):

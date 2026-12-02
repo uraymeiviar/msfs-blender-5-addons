@@ -28,6 +28,10 @@ not loaded): the AO Bake panel shows it, its operators refuse, and the bake's ru
   SceneRule.near() is ao_bake_store's near (the world-box and own-box gaps, the keep test) for many objects in one
   call, SceneRule.moves() its test of motion against an occluder (decision 59) for many pairs; mesh_hash() is
   ao_bake_core.mesh_hash's SHA-1.
+- Apply's Occlusion (interface version 10, light-occlusion journal decisions 38 and 39): occlusion() combines a
+  target's AO and LO per texel by one of the Preview's two formulas (B x AO + (1 - B) x LO*M, AO x (B + (1 - B) x
+  LO*M), M = min(1, Level x (LO / Pivot) ^ Contrast)), the Preview nodes' arithmetic in float64 on the 16-bit values,
+  rows split over the threads; texels without an LO value keep the AO.
 
 Each part gives the same result at any thread count; the tests compare them with the values recorded from the Python
 code they replaced (tests/data/ao_native_reference.json), so the masters already baked stay valid.
@@ -43,14 +47,16 @@ import numpy as np
 
 LIB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'lib', 'ao_copy', 'windows-x64')
 DLL = 'fss_ao_copy.dll'
-VERSION = 8  # the interface this module expects (fss_ao_copy_version)
+VERSION = 11  # the interface this module expects (fss_ao_copy_version)
 CPUS = os.cpu_count() or 2  # the PC's logical processors
 THREADS = max(2, CPUS // 2)  # Threads 0, Auto (apply-native-copy decision 5): half the logical processors, at least 2
 MAX_LEVEL = 64  # sub-samples per pixel axis the DLL takes at most (copy_master's kmax is 16)
 ERRORS = {-1: 'bad arguments', -2: 'out of memory', -3: 'internal error', -4: 'file error', -5: 'bad file',
-          -6: 'JPEG XL library not loaded', -7: 'a PNG not read by the C++ reader', -8: 'an output buffer too small'}
+          -6: 'JPEG XL library not loaded', -7: 'a PNG not read by the C++ reader', -8: 'an output buffer too small',
+          -9: 'stopped'}
 E_UNSUPPORTED = -7
 E_SPACE = -8
+E_STOPPED = -9
 MESSAGE_BYTES = 2048
 
 
@@ -68,6 +74,38 @@ class SoftenStruct(Structure):
                 ('mY', c_void_p), ('hX', c_void_p), ('hY', c_void_p), ('convex', c_void_p), ('n_tris', c_int64),
                 ('start', c_void_p), ('cand', c_void_p), ('Wt', c_void_p), ('n_verts', c_int64), ('pos', c_void_p),
                 ('tris', c_void_p), ('surface_cos', c_double)]
+
+
+# interface version 11 (light-occlusion journal decision 46): the copy of a master in C++ (fss_ao_master.cpp)
+HINGE_FN = ctypes.CFUNCTYPE(c_int32, c_void_p, c_int64, c_int64, c_int64, POINTER(c_double))
+
+
+class CopyMesh(Structure):
+    """fss_ao_copy_mesh: a copy's mesh (copy_master's arguments and copy_context), every field 8 bytes."""
+    _fields_ = [('n_tris', c_int64), ('uvpx', c_void_p), ('n_verts', c_int64), ('pos', c_void_p), ('tris', c_void_p),
+                ('wt', c_void_p), ('nb', c_void_p), ('tri_normal', c_void_p), ('kt', c_void_p), ('kt_raw', c_void_p)]
+
+
+class CopyRule(Structure):
+    """fss_ao_copy_rule: copy_master's rule, every field 8 bytes."""
+    _fields_ = [('padding', c_int64), ('kmax', c_int64), ('blend', c_int64), ('blend_min', c_int64),
+                ('filter', c_int64), ('fold_cos', c_double), ('chunk', c_int64), ('soft_cos', c_double),
+                ('soften', c_void_p), ('hinge', HINGE_FN), ('hinge_user', c_void_p)]
+
+
+class CopyJob(Structure):
+    """fss_ao_copy_job: one master of apply_set_steps, every field 8 bytes."""
+    _fields_ = [('W', c_int64), ('H', c_int64), ('x0', c_int64), ('y0', c_int64), ('w', c_int64), ('h', c_int64),
+                ('band_rows', c_int64), ('halo', c_int64), ('flat', c_double), ('strength', c_double),
+                ('n_q', c_int64), ('stop', c_void_p), ('progress', c_void_p), ('running', c_void_p),
+                ('threads_all', c_int64), ('threads_min', c_int64), ('threads_fixed', c_int64)]
+
+
+class SoftenIn(Structure):
+    """fss_ao_soften_in: soften_context's inputs, every field 8 bytes."""
+    _fields_ = [('n_tris', c_int64), ('n_verts', c_int64), ('pos', c_void_p), ('tris', c_void_p), ('wt', c_void_p),
+                ('tri_normal', c_void_p), ('uvpx', c_void_p), ('use', c_void_p), ('cn', c_void_p),
+                ('sharp_cos', c_double), ('width', c_double), ('max_samples', c_int64), ('kd', c_int64)]
 
 
 class ComposeLayout(Structure):
@@ -173,6 +211,19 @@ def load():
             'fss_ao_scene_boxes': (c_int32, [i64, p, p, p, c_double, p, p, p, p]),
             'fss_ao_scene_gaps': (c_int32, [p, p, p, i64, p, p, p, p]),
             'fss_ao_mesh_hash': (c_int32, [p, i64, p, i64, p, i64, i64, i64, p]),
+            'fss_ao_occlusion': (c_int32, [p, p, p, i64, i64, i64, c_double, c_double, c_double, c_double, i64, p]),
+            'fss_ao_copy_window': (c_int32, [p, i64, POINTER(CopyMesh), POINTER(CopyRule), i64, i64, i64, i64, i64,
+                                             p, p, p, p, p, p]),
+            'fss_ao_copy_run': (c_int32, [p, i64, POINTER(CopyMesh), POINTER(CopyRule), POINTER(CopyJob),
+                                          POINTER(c_void_p), p]),
+            'fss_ao_copy_result_take': (c_int32, [p, p, p, p, p, p]),
+            'fss_ao_copy_result_free': (None, [p]),
+            'fss_ao_soften_build': (c_int32, [POINTER(SoftenIn), i64, POINTER(c_void_p), p]),
+            'fss_ao_soften_take': (c_int32, [p, p, p, p, p, p, p, p, p, p, p, p]),
+            'fss_ao_soften_free': (None, [p]),
+            'fss_ao_copy_neighbours': (c_int32, [p, i64, p]),
+            'fss_ao_copy_cover': (c_int32, [p, i64, i64, i64, i64, i64, i64, i64, p]),
+            'fss_ao_copy_hinge': (c_int32, [POINTER(CopyMesh), i64, i64, i64, p]),
         }
         for name, (res, args) in sig.items():
             fn = getattr(dll, name)
@@ -432,8 +483,9 @@ def prepare(master, paged_types):
 
 def inside(prep, tri_normal, surface_cos, surface, uvpx, X, Y, owner, level, gx, gy, threads, blend=False,
            edge_filter=0):
-    """fss_ao_copy_inside (blend: fss_ao_copy_inside_blend, auto-bake decision 108; with edge_filter 1, adaptive:
-    fss_ao_copy_inside_filter, decision 109): (values, clamped sub-samples) of the inside pixels."""
+    """fss_ao_copy_inside (blend: fss_ao_copy_inside_blend, auto-bake decision 108; with edge_filter 1, adaptive,
+    or 2, wide: fss_ao_copy_inside_filter, decision 109 and light-occlusion journal decision 29): (values, clamped
+    sub-samples) of the inside pixels."""
     dll = loaded()
     n = len(X)
     out = np.empty(n, np.float64)
@@ -577,6 +629,216 @@ def soften(prep, tri_normal, surface_cos, surface, sc, soft_cos, tri_ids, P3, va
     _check(rc, 'soften')
     del tn
     return out, int(ch.value)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# The copy of a master (interface version 11, light-occlusion journal decision 46): copy_master's body (window), a
+# master's bands of apply_set_steps (run), soften_context (soften_build), copy_context's neighbours, the cover of a
+# window, the hinge in C++
+# ---------------------------------------------------------------------------------------------------------------------
+
+class StopCopy(Exception):
+    """fss_ao_copy_run stopped by its flag (Cancel)."""
+
+
+def _i64(a, shape=None):
+    a = np.ascontiguousarray(a, np.int64)
+    return a.reshape(shape) if shape is not None else a
+
+
+def _f64(a, shape=None):
+    a = np.ascontiguousarray(a, np.float64)
+    return a.reshape(shape) if shape is not None else a
+
+
+def mesh_struct(pos, tris, uvpx, ctx):
+    """(fss_ao_copy_mesh, the arrays its addresses point into) of a copy: copy_master's pos, tris, uvpx and its
+    copy_context."""
+    arrs = dict(uvpx=_f64(uvpx, (-1, 3, 2)), pos=_f64(pos, (-1, 3)), tris=_i64(tris, (-1, 3)), wt=_i64(ctx['wt'], (-1, 3)),
+                nb=_i64(ctx['nb'], (-1, 3)), tri_normal=_f64(ctx['tri_normal'], (-1, 3)), kt=_i64(ctx['kt']),
+                kt_raw=_i64(ctx['kt_raw']))
+    T = len(arrs['tris'])
+    if not (len(arrs['uvpx']) == len(arrs['wt']) == len(arrs['nb']) == len(arrs['tri_normal']) == len(arrs['kt']) == T):
+        raise ValueError('mesh_struct: one entry per triangle in uvpx and the copy_context')
+    s = CopyMesh(n_tris=T, n_verts=len(arrs['pos']),
+                 **{k: (_addr(v) if v.size else None) for k, v in arrs.items()})
+    return s, arrs
+
+
+def rule_struct(padding, kmax, blend, blend_min, edge_filter, fold_cos, chunk, soften_struct_=None, hinge=None):
+    """fss_ao_copy_rule; hinge: a HINGE_FN (the Python fit) or None (the C++ fit)."""
+    return CopyRule(padding=int(padding), kmax=int(kmax), blend=int(bool(blend)), blend_min=int(blend_min),
+                    filter=int(edge_filter), fold_cos=float(fold_cos), chunk=int(chunk), soft_cos=0.0,
+                    soften=ctypes.addressof(soften_struct_) if soften_struct_ is not None else None,
+                    hinge=hinge if hinge is not None else HINGE_FN(), hinge_user=None)
+
+
+def _masters(preps, tri_normal, surface_cos, surface):
+    """A ctypes array of fss_ao_master, one per component (the arrays they point into kept with it)."""
+    structs, keep = [], []
+    for prep, surf in zip(preps, surface):
+        s, tn = prep.struct(tri_normal, surface_cos, surf)
+        structs.append(s)
+        keep.append(tn)
+    return (MasterStruct * len(structs))(*structs), keep
+
+
+class HingeError:
+    """The exception a Python hinge raised inside a call (raised again after it)."""
+
+    def __init__(self):
+        self.exc = None
+
+    def check(self):
+        if self.exc is not None:
+            exc, self.exc = self.exc, None
+            raise exc
+
+
+def python_hinge(fit, memo, errors):
+    """A HINGE_FN calling fit(t, k, u) (the (3, 2) hinged UV triangle), kept in memo by t * 3 + k; an exception is kept
+    in errors (a HingeError) and the call fails."""
+    def cb(_user, t, k, u, out):
+        try:
+            key = int(t) * 3 + int(k)
+            got = memo.get(key)
+            if got is None:
+                got = memo[key] = fit(int(t), int(k), int(u))
+            v = np.asarray(got, np.float64).ravel()
+            for i in range(6):
+                out[i] = float(v[i])
+            return 0
+        except BaseException as exc:  # noqa: BLE001 (raised again by the caller)
+            errors.exc = exc
+            return -3
+    return HINGE_FN(cb)
+
+
+def window(preps, tri_normal, surface_cos, surface, mesh, rule, crop, threads, errors=None):
+    """fss_ao_copy_window: (out (n_comp, h, w), owner, steps, count, stats (9), levels (65)) of copy_master's window
+    crop = (x0, y0, w, h) for the components preps (Prepared, one master each; surface: each one's surface-aware
+    read)."""
+    dll = loaded()
+    x0, y0, w, h = (int(v) for v in crop)
+    ms, keep = _masters(preps, tri_normal, surface_cos, surface)
+    n = len(preps)
+    out = np.empty((n, max(h, 0), max(w, 0)), np.float64)
+    owner = np.empty((max(h, 0), max(w, 0)), np.int64)
+    steps = np.empty((max(h, 0), max(w, 0)), np.int64)
+    count = np.empty((max(h, 0), max(w, 0)), np.int32)
+    stats = np.zeros(9, np.int64)
+    levels = np.zeros(MAX_LEVEL + 1, np.int64)
+    rc = dll.fss_ao_copy_window(ctypes.addressof(ms), n, ctypes.byref(mesh), ctypes.byref(rule), x0, y0, w, h,
+                                threads_of(threads), _addr(out), _addr(owner), _addr(steps), _addr(count), _addr(stats),
+                                _addr(levels))
+    if errors is not None:
+        errors.check()
+    if rc == -6:
+        raise CopyError('fss_ao_copy_window: pow of ucrtbase.dll (the C runtime numpy uses) not found')
+    _check(rc, 'window')
+    del keep
+    return out, owner, steps, count, stats, levels
+
+
+def run(preps, tri_normal, surface_cos, surface, mesh, rule, job, errors=None):
+    """fss_ao_copy_run: one master's bands (job: a CopyJob). Returns (inside (h, w) bool, vals (min(n_comp, n_q) arrays
+    of the inside texels), pend_idx, pend_step, pend_vals (n_comp arrays), counts (inside, padding, stacked_px,
+    softened_px)); StopCopy when the job's stop flag was set."""
+    dll = loaded()
+    ms, keep = _masters(preps, tri_normal, surface_cos, surface)
+    n = len(preps)
+    res = c_void_p()
+    counts = np.zeros(4, np.int64)
+    rc = dll.fss_ao_copy_run(ctypes.addressof(ms), n, ctypes.byref(mesh), ctypes.byref(rule), ctypes.byref(job),
+                             ctypes.byref(res), _addr(counts))
+    if errors is not None:
+        try:
+            errors.check()
+        except BaseException:
+            if res.value:
+                dll.fss_ao_copy_result_free(res)
+            raise
+    if rc == E_STOPPED:
+        raise StopCopy()
+    if rc == -6:
+        raise CopyError('fss_ao_copy_run: pow of ucrtbase.dll (the C runtime numpy uses) not found')
+    _check(rc, 'run')
+    del keep
+    n_in, n_pend = int(counts[0]), int(counts[1])
+    nq = min(n, int(job.n_q))
+    inside = np.empty((int(job.h), int(job.w)), np.bool_)
+    vals = np.empty((nq, n_in), np.uint16)
+    pidx = np.empty(n_pend, np.int64)
+    pstep = np.empty(n_pend, np.int32)
+    pvals = np.empty((n, n_pend), np.uint16)
+    _check(dll.fss_ao_copy_result_take(res, _addr(inside) if inside.size else None, _addr(vals) if vals.size else None,
+                                       _addr(pidx) if n_pend else None, _addr(pstep) if n_pend else None,
+                                       _addr(pvals) if n_pend else None), 'result_take')
+    return inside, list(vals), pidx, pstep, list(pvals), counts
+
+
+def soften_build(pos, tris, wt, tri_normal, uvpx, use, cn, sharp_cos, width, max_samples, kd, threads=None):
+    """fss_ao_soften_build: soften_context's (E, A, B, mX, mY, hX, hY, convex, Wt, start, cand) (start and cand
+    empty unless kd), or None without folds."""
+    dll = loaded()
+    arrs = dict(pos=_f64(pos, (-1, 3)), tris=_i64(tris, (-1, 3)), wt=_i64(wt, (-1, 3)), tri_normal=_f64(tri_normal, (-1, 3)),
+                uvpx=_f64(uvpx, (-1, 3, 2)), use=np.ascontiguousarray(use, np.uint8))
+    T = len(arrs['tris'])
+    cn_a = None if cn is None else _f64(cn, (-1, 3, 3))
+    s = SoftenIn(n_tris=T, n_verts=len(arrs['pos']), sharp_cos=float(sharp_cos), width=float(width),
+                 max_samples=int(max_samples), kd=int(bool(kd)),
+                 cn=_addr(cn_a) if cn_a is not None and cn_a.size else None,
+                 **{k: (_addr(v) if v.size else None) for k, v in arrs.items()})
+    built = c_void_p()
+    counts = np.zeros(2, np.int64)
+    _check(dll.fss_ao_soften_build(ctypes.byref(s), threads_of(threads), ctypes.byref(built), _addr(counts)),
+           'soften_build')
+    ne, nc = int(counts[0]), int(counts[1])
+    if not ne:
+        dll.fss_ao_soften_free(built)
+        return None
+    E = np.empty((ne, 6), np.int64)
+    A, B, mX, mY = (np.empty((ne, 3), np.float64) for _ in range(4))
+    hX, hY = np.empty(ne, np.float64), np.empty(ne, np.float64)
+    convex = np.empty(ne, np.uint8)
+    Wt = np.empty(T, np.float64)
+    start = np.zeros(T + 1, np.int64)
+    cand = np.empty(nc, np.int64)
+    _check(dll.fss_ao_soften_take(built, _addr(E), _addr(A), _addr(B), _addr(mX), _addr(mY), _addr(hX), _addr(hY),
+                                  _addr(convex), _addr(Wt) if T else None, _addr(start), _addr(cand) if nc else None),
+           'soften_take')
+    return E, A, B, mX, mY, hX, hY, convex.astype(bool), Wt, start, cand
+
+
+def neighbours(wt):
+    """fss_ao_copy_neighbours: ao_bake_core._neighbours(wt)."""
+    dll = loaded()
+    w = _i64(wt, (-1, 3))
+    nb = np.empty((len(w), 3), np.int64)
+    if len(w):
+        _check(dll.fss_ao_copy_neighbours(_addr(w), len(w), _addr(nb)), 'neighbours')
+    return nb
+
+
+def cover(uvpx, x0, y0, w, h, band_rows, threads=None):
+    """fss_ao_copy_cover: (h, w) bool, raster_window's owners >= 0 of the triangles uvpx over the window."""
+    dll = loaded()
+    uv = _f64(uvpx, (-1, 3, 2))
+    mask = np.empty((max(int(h), 0), max(int(w), 0)), np.bool_)
+    if mask.size:
+        _check(dll.fss_ao_copy_cover(_addr(uv) if len(uv) else None, len(uv), int(x0), int(y0), int(w), int(h),
+                                     int(band_rows), threads_of(threads), _addr(mask)), 'cover')
+    return mask
+
+
+def hinge(pos, tris, wt, uvpx, t, k, u):
+    """fss_ao_copy_hinge: _hinged_uv's (3, 2) in C++ (decision 46)."""
+    dll = loaded()
+    arrs = dict(uvpx=_f64(uvpx, (-1, 3, 2)), pos=_f64(pos, (-1, 3)), tris=_i64(tris, (-1, 3)), wt=_i64(wt, (-1, 3)))
+    s = CopyMesh(n_tris=len(arrs['tris']), n_verts=len(arrs['pos']), **{k_: _addr(v) for k_, v in arrs.items()})
+    out = np.empty((3, 2), np.float64)
+    _check(dll.fss_ao_copy_hinge(ctypes.byref(s), int(t), int(k), int(u), _addr(out)), 'hinge')
+    return out
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -895,3 +1157,29 @@ def total(a):
     a = np.ascontiguousarray(a, np.float64)
     return float(load().fss_ao_copy_sum(_addr(a), len(a)))
 
+
+# Apply's Occlusion (interface version 10, light-occlusion journal decisions 38 and 39)
+
+OCCLUSION_FORMULAS = {'AO_LO_MIX': 1, 'AO_BASE_LOM': 2}  # fss_ao_occlusion's formula numbers
+
+
+def occlusion(ao, lo, no_lo, formula, level, contrast, pivot, base, threads=None, out=None):
+    """fss_ao_occlusion: the AO and the LO (uint16, the same 2-D shape) combined per texel by `formula` ('AO_LO_MIX':
+    base x AO + (1 - base) x M, 'AO_BASE_LOM': AO x (base + (1 - base) x M), M = min(1, level x (LO / pivot) ^
+    contrast)), quantized as Apply quantizes (rint of the value clipped to 0..1 x 65535); no_lo (bool, may be None):
+    the texels without an LO value, which keep the AO. Returns out (uint16; may be ao itself)."""
+    dll = loaded()
+    a = np.ascontiguousarray(ao, np.uint16)
+    lo_ = np.ascontiguousarray(lo, np.uint16)
+    if a.ndim != 2 or lo_.shape != a.shape:
+        raise ValueError('occlusion: the AO and the LO of one 2-D shape')
+    H, W = a.shape
+    m = None if no_lo is None else np.ascontiguousarray(np.broadcast_to(no_lo, (H, W)), np.uint8)
+    if out is None:
+        out = np.empty((H, W), np.uint16)
+    elif out.dtype != np.uint16 or out.shape != (H, W) or not out.flags['C_CONTIGUOUS']:
+        raise ValueError('occlusion: out a contiguous uint16 array of the shape of the AO')
+    _check(dll.fss_ao_occlusion(_addr(a), _addr(lo_), None if m is None else _addr(m), W, H,
+                                OCCLUSION_FORMULAS[formula], float(level), float(contrast), float(pivot), float(base),
+                                threads_of(threads), _addr(out)), 'occlusion')
+    return out

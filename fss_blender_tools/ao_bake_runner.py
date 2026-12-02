@@ -34,7 +34,9 @@ relative to the current frame) and to build the meshes of the occluders posed wi
 decision 35); then the scene goes back to the current frame. Each tile is baked in every pose before the next tile:
 the target and its bake pieces are placed by the pose's matrix, the posed occluders of the other poses are hidden from
 rendering, and the pose's red channel is summed per pixel in the tile's own buffers (float64 and a count, 12 bytes
-per tile pixel); the mean is quantized once. So memory does not grow with N; time grows N times (the Cycles bakes).
+per tile pixel); the mean is quantized once. With Pose Combine Most Lit (decision 116, the default) each pixel keeps
+its lightest pose instead, and every pose gets all the samples (FSS OptiX: the views carry VIEW_POSES_MOST_LIT). So
+memory does not grow with N; time grows N times (the Cycles bakes).
 Pose p's seeds add core.POSE_SEED x p (pose 0 keeps the one-pose seeds). A mover whose evaluated mesh deforms between
 poses is baked in the current frame only, said in the log and the report.
 
@@ -46,7 +48,8 @@ views already combined; the composition, the bands, Cancel and the writer are th
 makes its window's preview from the tiles it bakes (decision 29). The curvature and the OIDN denoise then run in the
 baker too. Its samples are the job's optix_samples (decision 24). When it cannot
 start, or fails on a master, that master and the rest of the job bake with Cycles, and the log says why (decision 22).
-The index entry records the baker that made the master (decision 23).
+The index entry records the baker that made the master (decision 23). LO and GI go to the same baker (LO baker journal
+20261202.optix-lo-baker.md, decision 5; ao_bake_lo.py), with the same fallback to Cycles.
 
 The layout (decision 81): while the mesh is unchanged (the index entry's mesh hash) a bake keeps the master's layout,
 built again at its stored density whatever the texture set's UVs or size are now; a new layout (no master, the mesh
@@ -477,6 +480,7 @@ def setup_copies(item, first, dg, shift, coll, temps, poses):
                 static[oc.name] = t
             vis.append(static[oc.name].name)
         got = None
+        most_lit = c.get('pose_combine') == 'LIGHTEST'  # decision 116: this copy's poses
         if c.get('poses'):
             ref_co = core.evaluated_triangles(o, dg)['co']
             got = pose_setup(o, c['poses'], ref_co, shift, posed_occ)
@@ -487,7 +491,8 @@ def setup_copies(item, first, dg, shift, coll, temps, poses):
                 t = temp_object(coll, 'FSS_AO_OCC', occluder_mesh(oc, dg, skip, shift))
                 temps.append(t)
                 vis.append(t.name)
-            views.append(dict(mat=Matrix(X.tolist()), vis=set(vis), copy=ci, name=o.name, cpose=1, cposes=1))
+            views.append(dict(mat=Matrix(X.tolist()), vis=set(vis), copy=ci, name=o.name, cpose=1, cposes=1,
+                              most_lit=False))
         else:
             mats, meshes = got
             for p, mes in enumerate(meshes):
@@ -495,14 +500,15 @@ def setup_copies(item, first, dg, shift, coll, temps, poses):
                 temps.extend(objs)
                 M = np.array(mats[p], dtype=np.float64) @ X
                 views.append(dict(mat=Matrix(M.tolist()), vis=set(vis) | {t.name for t in objs}, copy=ci, name=o.name,
-                                  cpose=p + 1, cposes=len(meshes)))
+                                  cpose=p + 1, cposes=len(meshes), most_lit=most_lit and len(meshes) > 1))
     order = {c: k + 1 for k, c in enumerate(dict.fromkeys(v['copy'] for v in views))}
     combine = item.get('combine') or 'AVERAGE'
     for v in views:
         v['n'] = order[v['copy']]
         # decision 49: samples in proportion to the view's weight in the result: the average of copies weighs each
-        # view 1 / (copies x its copy's poses); lightest and darkest keep each copy whole, split over its poses only
-        share = v['cposes'] * (len(order) if combine in ('AVERAGE', 'ONE') else 1)
+        # view 1 / (copies x its copy's poses); lightest and darkest keep each copy whole, split over its poses only;
+        # decision 116: Most Lit poses keep every pose whole
+        share = (1 if v['most_lit'] else v['cposes']) * (len(order) if combine in ('AVERAGE', 'ONE') else 1)
         v['samples'] = core.view_samples(SET['samples'], share, SPLIT)
     poses['n_copies'] = len(order)
     poses['views'] = views
@@ -582,20 +588,23 @@ def native_scene(item, obj, dg, shift, frames, ref_co, samples):
                     static[oc.name] = add(oc, set(occ['skip_slots']))
                 vis.append(static[oc.name])
             got = None
+            most_lit = c.get('pose_combine') == 'LIGHTEST'  # decision 116
             if c.get('poses'):
                 got = poses_of(o, c['poses'], core.evaluated_triangles(o, dg)['co'], posed)
                 if got is None:
                     notes.append(f"{o.name}: its mesh deforms between poses: baked in the current frame")
             if got is None:
                 views.append(dict(transform=X, copy=ci, occluders=vis + [add(oc, skip) for oc, skip in posed],
-                                  cposes=1))
+                                  cposes=1, most_lit=False))
             else:
                 for M, idx in got:
-                    views.append(dict(transform=M @ X, copy=ci, occluders=vis + idx, cposes=len(got)))
+                    views.append(dict(transform=M @ X, copy=ci, occluders=vis + idx, cposes=len(got),
+                                      most_lit=most_lit and len(got) > 1))
         order = {c: k for k, c in enumerate(dict.fromkeys(v['copy'] for v in views))}
         for v in views:
             v['copy'] = order[v['copy']]
-            share = v['cposes'] * (len(order) if combine in ('AVERAGE', 'ONE') else 1)  # decision 49
+            share = ((1 if v['most_lit'] else v['cposes'])  # decisions 49 and 116
+                     * (len(order) if combine in ('AVERAGE', 'ONE') else 1))
             v['samples'] = core.view_samples(samples, share, SPLIT)
         pose_note = '; '.join(notes)
         lines.append(f"    {len(item['copies'])} copies ({combine.lower()}), {len(views)} views")
@@ -615,8 +624,9 @@ def native_scene(item, obj, dg, shift, frames, ref_co, samples):
             frames = None
             static += [add(o, skip) for o, skip in posed]
         if got:
-            vs = core.view_samples(samples, len(got), SPLIT)
-            views = [dict(transform=M, copy=0, samples=vs, occluders=static + idx) for M, idx in got]
+            lit = (item.get('pose_combine') or 'AVERAGE') == 'LIGHTEST' and len(got) > 1  # decision 116
+            vs = int(samples) if lit else core.view_samples(samples, len(got), SPLIT)
+            views = [dict(transform=M, copy=0, samples=vs, occluders=static + idx, most_lit=lit) for M, idx in got]
             lines.append(f"    {len(frames)} poses at frames {', '.join(f'{f:g}' for f in frames)}"
                          + (f'; {len(posed)} occluder(s) posed with it' if posed else ''))
         else:
@@ -675,6 +685,7 @@ def bake_item(item, coll):
     shift = (lo + hi) / 2
     pos, cn = core.to_world(ev, shift)
     frames = item.get('poses') or None  # decision 34: a mover's pose frames, None for the current frame
+    pose_combine = item.get('pose_combine') or 'AVERAGE'  # decision 116 (a job without it: an older add-on's)
     pose_note = item.get('pose_note') or ''
     ref_co = ev['co'] if frames else None
     tris = ev['tris'][tri_src]
@@ -770,11 +781,12 @@ def bake_item(item, coll):
                 o.hide_render = q != p
 
     def bake_tile_poses(i, rect, win, baked, pcs, img, px):
-        """Decision 34: the tile in every pose, summed per pixel in the tile's own buffers and averaged; each pose with
-        its own seed. Yields between poses (Cancel)."""
+        """Decision 34: the tile in every pose, summed per pixel in the tile's own buffers and averaged, or with Most
+        Lit (decision 116) the lightest pose kept; each pose with its own seed. Yields between poses (Cancel)."""
         x0, y0, w, h = rect
         npose = len(poses['mats'])
-        spv = core.view_samples(SET['samples'], npose, SPLIT)  # decision 49
+        lit = pose_combine == 'LIGHTEST'
+        spv = int(SET['samples']) if lit else core.view_samples(SET['samples'], npose, SPLIT)  # decisions 49, 116
         csum, ccnt = np.zeros((h, w), np.float64), np.zeros((h, w), np.int32)
         ssum, scnt = np.zeros((h, w), np.float64), np.zeros((h, w), np.int32)
         for p in range(npose):
@@ -783,14 +795,15 @@ def bake_item(item, coll):
             set_pose(p)
             A, B = bake_both(pcs, img, px, [core.tile_seed(core.pose_seed(sd + SEED_OFFSET, p), i, n)
                                             for sd in core.SEEDS[:2]], poses['mats'][p], spv)
-            if A is not None:
-                ok = A >= 0
-                csum[ok] += A[ok]
-                ccnt[ok] += 1
-            if B is not None:
-                ok = B >= 0
-                ssum[ok] += B[ok]
-                scnt[ok] += 1
+            for X, s_, c_ in ((A, csum, ccnt), (B, ssum, scnt)):
+                if X is not None:
+                    ok = X >= 0
+                    if lit:  # decision 116: the lightest pose kept (a count of 1)
+                        s_[ok] = np.where(c_[ok] > 0, np.maximum(s_[ok], X[ok]), X[ok])
+                        c_[ok] = 1
+                    else:
+                        s_[ok] += X[ok]
+                        c_[ok] += 1
             del A, B
             if p < npose - 1:
                 yield done[0]
@@ -840,14 +853,16 @@ def bake_item(item, coll):
             set_view(v)
             A, B = bake_both(pcs, img, px, [core.tile_seed(core.pose_seed(sd + SEED_OFFSET, v), i, n)
                                             for sd in core.SEEDS[:2]], views[v]['mat'], views[v]['samples'])
-            if A is not None:
-                ok = A >= 0
-                csum[ok] += A[ok]
-                ccnt[ok] += 1
-            if B is not None:
-                ok = B >= 0
-                ssum[ok] += B[ok]
-                scnt[ok] += 1
+            lit = views[v]['most_lit']
+            for X, s_, c_ in ((A, csum, ccnt), (B, ssum, scnt)):
+                if X is not None:
+                    ok = X >= 0
+                    if lit:  # decision 116: the lightest pose kept (a count of 1)
+                        s_[ok] = np.where(c_[ok] > 0, np.maximum(s_[ok], X[ok]), X[ok])
+                        c_[ok] = 1
+                    else:
+                        s_[ok] += X[ok]
+                        c_[ok] += 1
             del A, B
             if v == nv - 1 or views[v + 1]['copy'] != views[v]['copy']:  # the copy's last view
                 fold(ctot, ccn, csum, ccnt)
@@ -1028,6 +1043,9 @@ def bake_item(item, coll):
         files.finish(m, tri_src, meta)
         finished = True
         if not kept:  # decision 81: a new layout; the material channels of the old one no longer fit
+            gone = _old_layers(item['key'], skip=('ao',) + (('curv',) if item.get('cm', SET.get('curvature')) else ()))
+            if gone:  # light-occlusion journal decision 48: said
+                log(f"  {item['name']}: a new layout (the mesh changed): {', '.join(gone)} of the old one removed")
             _remove_files([p for g in core.CHANNEL_GROUPS for p in core.channel_paths(FOLDER, item['key'], g, True)])
         _remove_files([os.path.join(FOLDER, item['key'] + core.THUMB_EXT)])  # decision 31: no thumbnail any more
         t_save = time.time() - ts
@@ -1072,11 +1090,13 @@ def bake_item(item, coll):
     else:
         n_poses = len(poses['views']) if poses['views'] else (len(frames) if frames else 1)
         view_samples = sorted({v['samples'] for v in poses['views']}) if poses['views'] else (
-            [core.view_samples(SET['samples'], len(frames), SPLIT)] if frames else [int(SET['samples'])])
+            [int(SET['samples']) if pose_combine == 'LIGHTEST'  # decision 116
+             else core.view_samples(SET['samples'], len(frames), SPLIT)] if frames else [int(SET['samples'])])
         baker = dict(name='Cycles', version=bpy.app.version_string, device=SET['device'],
                      why=NATIVE['why'] or None)
     entry = dict(key=item['key'], kind=item['kind'], name=item['name'], object=obj.name, mesh=obj.data.name,
                  poses=frames, n_poses=n_poses, pose_note=pose_note,
+                 pose_combine=pose_combine if frames else None,  # decision 116 (a copy's: the job's copies)
                  combine=item.get('combine'), copies=len(item['copies']) if item.get('copies') else None,
                  falloff=nf if nf > 1 else None,
                  falloff_curve=curve if nf > 1 and curve != 'LINEAR' else None,
@@ -1136,6 +1156,15 @@ def _same_layout_curvature(key, m, tri_src, mh):
     except (OSError, ValueError, KeyError):
         return None
     return c if same else None
+
+
+def _old_layers(key, skip=()):
+    """Light-occlusion journal decision 48: the names of the layers on disk a new layout removes (not those in skip:
+    'ao', 'curv', the material channel groups), for the log."""
+    out = [n for g, n in (('ao', 'AO'), ('curv', 'Curvature')) if g not in skip
+           and any(os.path.isfile(p) for p in core.image_paths(FOLDER, key, g))]
+    return out + [core.CHANNEL_NAMES[g] for g in core.CHANNEL_GROUPS if g not in skip
+                  and any(os.path.isfile(p) for p in core.channel_paths(FOLDER, key, g))]
 
 
 def _remove_files(paths):
@@ -2150,6 +2179,9 @@ def channel_item(item, coll, ao=False):
         if m.get('object_uv'):  # decision 107
             meta['object_uv'] = m['object_uv']
         if not kept:  # decision 81: a new layout; what was baked into the old one is removed
+            gone = _old_layers(key, skip=tuple(groups))
+            if gone:  # light-occlusion journal decision 48: said
+                log(f"  {item['name']}: a new layout (the mesh changed): {', '.join(gone)} of the old one removed")
             _remove_files(list(core.image_paths(FOLDER, key)) + list(core.image_paths(FOLDER, key, 'curv'))
                           + list(core.image_paths(FOLDER, key, 'ao.raw')) + [os.path.join(FOLDER, key + core.THUMB_EXT)]
                           + list(core.image_paths(FOLDER, key, 'ao_vc'))
@@ -2451,13 +2483,11 @@ def main():
     log(f'masters as lossless JPEG XL (libjxl {lib.version()}, effort {lib.EFFORT})')
     _run['coll'] = setup_scene()
     lo_items = sum(1 for it in ITEMS if it.get('layer') == 'LO')
-    if lo_items < len(ITEMS):
-        start_baker()
-    else:
-        state.update(baker='Cycles')
-    if lo_items:  # light-occlusion journal decision 16: Cycles only
-        log(f"LO and GI of {lo_items} master(s) by Cycles"
-            + (" (FSS OptiX bakes the AO only)" if BAKER != 'CYCLES' else '')
+    start_baker()
+    if lo_items:  # LO baker journal decision 5: FSS OptiX where it runs, else Cycles
+        lo_by = native.NAME if NATIVE['baker'] is not None else 'Cycles'
+        log(f"LO and GI of {lo_items} master(s) by {lo_by}"
+            + (f" ({native.NAME} cannot run here: {NATIVE['why']})" if lo_by == 'Cycles' and BAKER != 'CYCLES' else '')
             + f": {', '.join(f'{k} {v}' for k, v in (SET.get('lo') or {}).items())}")
     write_status()
     if bpy.app.background:

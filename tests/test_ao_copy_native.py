@@ -41,11 +41,16 @@ bits:
   separating-axis gaps, the motion test of (object, occluder) pairs, near of whole scenes (queries at a gap exactly and
   just under it), mesh_hash with and without the CPU's SHA instructions, on the seeded cases of
   tests/ao_scene_rule_cases.py, bit for bit equal to the Python code's values (tests/data/ao_scene_rule_reference.json);
+- Apply's Occlusion (light-occlusion journal Session 34, interface version 10): fss_ao_occlusion against numpy's
+  version of the Preview's two formulas on random 16-bit AO and LO (every pair of values at the edges too), random
+  Level, Contrast, Pivot and B, with the mask of texels without an LO value: byte for byte, at 1, 12 and
+  os.cpu_count() threads, in place;
 - decision 6: with the DLL not loadable (its folder moved) or libjxl not loadable (FSS_AO_BAKE_NO_JXL), unavailable()
   says why on one line and every part refuses with that reason (an OSError); back in place, all runs again.
 
 To run (the DLL's threads under the CPU cap; the argument only=pixels stops after the Session 11 tests, only=compose
-runs the bake-post-native composition tests alone, only=scene_rule the scene rule's):
+runs the bake-post-native composition tests alone, only=scene_rule the scene rule's, only=occlusion Apply's
+Occlusion's):
 C:\\Users\\uray\\.claude\\tools\\cpucap\\cpucap.exe 50 G:\\e-jets-e2\\tools\\blender\\5.2\\python\\bin\\python.exe
     tests/test_ao_copy_native.py
 """
@@ -82,6 +87,10 @@ INFO_SKIP = ('copy', 'copy_why', 'copy_threads', 'raster', 'dilate', 'soften', '
 # (test_fold_padding checks the rule of decision 78)
 core.PADDING_FOLD_COS = -2.0
 core.APPLY_BLEND = False  # and before auto-bake decision 108 (test_blend checks the blend)
+# and before light-occlusion journal decision 46: numpy's lstsq for the hinge and the KD-tree path for Soften's
+# candidates (test_cpp_fit and test_cpp_soften compare the C++ ones)
+core.COPY_FIT = 'PYTHON'
+core.SOFTEN_KD = 'PYTHON'
 
 
 def copy_values(res):
@@ -537,6 +546,132 @@ def test_edge_filter():
           f"inside pixels the same)")
 
 
+def test_wide():
+    """Light-occlusion journal decision 29: Edge Filter Wide. Decision 109's dark wall and light top at 90 degrees,
+    the fold 0.3 px into texel row 25: each row near the fold the tent-weighted share of its sub-samples on the wall,
+    over its rows extended by half a pixel on each side (ceil(L / 2) sub-samples, weights 1 - |y - the pixel's
+    centre|), exactly as computed here; rows away from the fold their face's value, as Box gives."""
+    e = 0.01
+    top = np.array([0.0, 1.0, 0.0]) * e
+    pos = np.array([(0, 0, 0), (e, 0, 0), (e, 0, e), (0, 0, e), (e, 0, e) + top, (0, 0, e) + top], np.float64)
+    tris = np.array([(0, 1, 2), (0, 2, 3), (3, 2, 4), (3, 4, 5)], np.int64)
+    P = pos[tris]
+    fn = np.cross(P[:, 1] - P[:, 0], P[:, 2] - P[:, 0])
+    fn /= np.linalg.norm(fn, axis=1, keepdims=True)
+    m = core.build_master(pos, tris, np.repeat(fn[:, None], 3, axis=1), 6000.0, gutter=core.GUTTER,
+                          order=core.ORDER, mirror_open=core.MIRROR_OPEN, fold_split=core.FOLD_SPLIT)
+    owner, _cnt = core.rasterize_ids(m['muv'], m['W'], m['H'])
+    grown, _st = core.dilate_ids(owner, 2)
+    master = dict(m, image=np.where(np.isin(grown, (0, 1)), 20000, 60000).astype(np.uint16), filled=grown >= 0,
+                  face_map=grown)
+    dark, light = 20000 / 65535, 60000 / 65535
+    W = H = 64
+    uvpx = np.zeros((len(tris), 3, 2))
+    for t, (va, vb, vc) in enumerate(tris):
+        for k, v in enumerate((va, vb, vc)):
+            d_top = np.linalg.norm(pos[v] - pos[3] - (pos[v][0] - pos[3][0]) * np.array([1.0, 0, 0])) if t >= 2 else 0
+            uvpx[t, k] = (10 + pos[v][0] * 1500, 10.3 + (pos[v][2] * 1500 if t < 2 else 15 + d_top * 1500))
+    kw = dict(padding=4, outside_mode='tri', kmax=9, surface_cos=0.99999, threads=1, blend=True)  # 9 x 9
+    tisl = np.zeros(len(tris), np.int64)
+    box = core.copy_master(pos, tris, uvpx, tisl, master, (0, 0, W, H), 9, edge_filter='BOX', **kw)
+    wide = core.copy_master(pos, tris, uvpx, tisl, master, (0, 0, W, H), 9, edge_filter='WIDE', **kw)
+    assert wide[1]['edge_filter'] == 'WIDE' and len(wide[1]['k_levels']) == 1, wide[1]
+    L = int(sorted(wide[1]['k_levels'])[0])
+    E = (L + 1) // 2
+    cols = slice(12, 23)
+    got = []
+    for row in (24, 25, 26):
+        y = row + (np.arange(L + 2 * E) - E + 0.5) / L
+        w = 1.0 - np.abs(y - (row + 0.5))
+        want = w[y < 25.3].sum() / w.sum()  # the wall below the fold at 25.3
+        f = (light - wide[0][row, cols]) / (light - dark)
+        assert np.abs(f - want).max() < 1e-6, (row, f, want, L)
+        got.append(f'row {row} {want:.3f}')
+    rows = np.r_[13:23, 28:38]
+    d_in = float(np.abs(box[0][rows][:, cols] - wide[0][rows][:, cols]).max())
+    assert d_in < 1e-12, d_in
+    f_box = float(((light - box[0][25, cols]) / (light - dark)).mean())
+    print(f"PASS: test_wide (the wall's share near the fold at 0.3 of row 25, {L} sub-samples per axis and {E} more "
+          f"on each side: {', '.join(got)} against Box's {f_box:.3f} in row 25 alone; rows away from the fold as Box)")
+
+
+def occlusion_numpy(ao, lo, no_lo, formula, level, contrast, pivot, base):
+    """Light-occlusion journal Session 34: the Preview's formulas (ao_bake_preview.build's nodes) in numpy on the
+    16-bit values, quantized as Apply quantizes (ao_bake_apply._quantize); texels without an LO value keep the AO."""
+    a = ao.astype(np.float64) / 65535.0
+    lo_ = lo.astype(np.float64) / 65535.0
+    m = np.minimum(np.maximum(level * np.power(lo_ / pivot, contrast), 0.0), 1.0)  # decision 32
+    v = base * a + (1.0 - base) * m if formula == 'AO_LO_MIX' else a * (base + (1.0 - base) * m)  # decision 38
+    out = np.rint(np.clip(v, 0.0, 1.0) * 65535.0).astype(np.uint16)
+    if no_lo is not None:
+        out[no_lo] = ao[no_lo]
+    return out
+
+
+def test_occlusion(rng):
+    """Light-occlusion journal Session 34, finish line 1: fss_ao_occlusion equals occlusion_numpy byte for byte on
+    random inputs of both formulas, the mask included; the same at any thread count and in place."""
+    cases, px, differ = 0, 0, 0
+    sizes = [(1, 1), (1, 300), (300, 1), (257, 129), (64, 4096 // 16), (1000, 700)]
+    params = [(0.18, 1.0, 0.18, 0.21), (0.6, 0.5, 0.25, 0.3), (1.0, 2.0, 1.0, 0.0), (1.0, 1.0, 1.0, 1.0),
+              (3.0, 0.0, 0.05, 0.5)]  # the defaults, test_preview's, the LO alone, the AO alone, Contrast 0
+    params += [(float(rng.uniform(0, 4)), float(rng.uniform(0, 4)), float(rng.uniform(0.01, 1)),
+                float(rng.uniform(0, 1))) for _k in range(12)]
+    edge = np.array([0, 1, 2, 32767, 32768, 65533, 65534, 65535], np.uint16)
+    for formula in nat.OCCLUSION_FORMULAS:
+        for i, (H, W) in enumerate(sizes):
+            for level, contrast, pivot, base in params[i::len(sizes)] + params[:1]:
+                ao = rng.integers(0, 65536, (H, W), dtype=np.uint16)
+                lo = rng.integers(0, 65536, (H, W), dtype=np.uint16)
+                if H * W >= 64:  # every pair of the edge values
+                    n = min(len(edge) ** 2, H * W)
+                    ao.ravel()[:n] = np.repeat(edge, len(edge))[:n]
+                    lo.ravel()[:n] = np.tile(edge, len(edge))[:n]
+                no_lo = rng.random((H, W)) < 0.2
+                want = occlusion_numpy(ao, lo, no_lo, formula, level, contrast, pivot, base)
+                for threads in (1, 12, os.cpu_count() or 2):
+                    got = nat.occlusion(ao, lo, no_lo, formula, level, contrast, pivot, base, threads=threads)
+                    assert np.array_equal(got, want), (formula, H, W, level, contrast, pivot, base, threads,
+                                                       int(np.count_nonzero(got != want)))
+                inplace = ao.copy()
+                assert nat.occlusion(inplace, lo, no_lo, formula, level, contrast, pivot, base,
+                                     out=inplace) is inplace
+                assert np.array_equal(inplace, want), 'in place'
+                assert np.array_equal(nat.occlusion(ao, lo, None, formula, level, contrast, pivot, base),
+                                      occlusion_numpy(ao, lo, None, formula, level, contrast, pivot, base))
+                assert np.array_equal(want[no_lo], ao[no_lo])
+                differ += int(np.count_nonzero(want[~no_lo] != ao[~no_lo]))
+                cases += 1
+                px += H * W
+    for bad in (dict(pivot=0.0), dict(formula='AO')):  # refused
+        kw = dict(formula='AO_LO_MIX', level=1.0, contrast=1.0, pivot=0.5, base=0.5)
+        kw.update(bad)
+        try:
+            nat.occlusion(np.zeros((2, 2), np.uint16), np.zeros((2, 2), np.uint16), None, **kw)
+        except (KeyError, OSError):
+            continue
+        raise AssertionError(f'occlusion accepted {bad}')
+    # Session 34 finish line 6: the combine on a 4096 x 4096 target (a measurement), the best of 3
+    ao = rng.integers(0, 65536, (4096, 4096), dtype=np.uint16)
+    lo = rng.integers(0, 65536, (4096, 4096), dtype=np.uint16)
+    no_lo = rng.random((4096, 4096)) < 0.2
+    times = {}
+    for threads in (1, 12, 0):
+        best = None
+        for _k in range(3):
+            t_ = time.perf_counter()
+            nat.occlusion(ao, lo, no_lo, 'AO_BASE_LOM', 0.6, 0.5, 0.25, 0.3, threads=threads)
+            best = min(best or 1e9, time.perf_counter() - t_)
+        times['Auto' if threads == 0 else threads] = best
+    t_ = time.perf_counter()
+    occlusion_numpy(ao, lo, no_lo, 'AO_BASE_LOM', 0.6, 0.5, 0.25, 0.3)
+    t_np = time.perf_counter() - t_
+    print(f'PASS: test_occlusion ({cases} cases of both formulas, {px} texels, the 20 % without an LO value the AO, '
+          f'{differ} texels changed by the formula: byte for byte as numpy at 1, 12 and {os.cpu_count()} threads, '
+          f'in place too; 4096 x 4096: ' + ', '.join(f'{t:.3f} s at {k} thread(s)' for k, t in times.items())
+          + f', numpy {t_np:.3f} s)')
+
+
 def test_open(rng, folder):
     lib = core.jxl()
     assert lib.available(), lib.error()
@@ -914,10 +1049,11 @@ def _mathutils():
     try:
         import mathutils  # noqa: F401
         import mathutils.kdtree  # noqa: F401
-        return 'mathutils'
+        return 'a brute-force KD-tree' if getattr(mathutils, 'FAKE', False) else 'mathutils'
     except ImportError:
         import types
         mu = types.ModuleType('mathutils')
+        mu.FAKE = True
         mu.Vector = lambda v: np.asarray(v, float)
         kd = types.ModuleType('mathutils.kdtree')
         kd.KDTree = _FakeKDTree
@@ -1802,6 +1938,414 @@ def test_scene_rule():
           f"{closest['motion']:.3g})")
 
 
+# ---------------------------------------------------------------------------------------------------------------------
+# Light-occlusion journal decision 46 (Sessions 45 on, interface version 11): the copy of a master in C++
+# ---------------------------------------------------------------------------------------------------------------------
+
+def soften_folds_numpy(pos, tris, ctx, uvpx, width, use=None, sharp_deg=None, cn=None):
+    """soften_context's folds as its numpy code gave them before decision 46 (0.156.0): (E, A, B, mX, mY, hX, hY,
+    convex, Wt), or None without folds. The reference the C++ folds are compared with, bit for bit."""
+    sharp_cos = math.cos(math.radians(core.SURFACE_DEG if sharp_deg is None else sharp_deg))
+    wt, tn = ctx['wt'], ctx['tri_normal']
+    T = len(tris)
+    use = np.ones(T, bool) if use is None else np.asarray(use, bool)
+    if cn is not None:
+        cn = np.asarray(cn, np.float64)
+        cn = cn / np.maximum(np.linalg.norm(cn, axis=2, keepdims=True), 1e-30)
+    rows, convex = [], []
+    g_tri, g_ci, g_cj, g_start, g_count = core.edge_groups(wt)
+    two = g_start[g_count == 2]
+    if len(two):
+        dots = np.einsum('nd,nd->n', tn[g_tri[two]], tn[g_tri[two + 1]])
+        maybe = (use[g_tri[two]] | use[g_tri[two + 1]]) & ~(dots >= sharp_cos + 1e-9)
+        two = two[maybe]
+    for e0 in two.tolist():
+        t1, i1, j1 = int(g_tri[e0]), int(g_ci[e0]), int(g_cj[e0])
+        t2, i2, j2 = int(g_tri[e0 + 1]), int(g_ci[e0 + 1]), int(g_cj[e0 + 1])
+        if not (use[t1] or use[t2]) or float(tn[t1] @ tn[t2]) >= sharp_cos:
+            continue
+        iy, jy = (i2, j2) if wt[t2, i2] == wt[t1, i1] else (j2, i2)
+        if cn is not None and not (float(cn[t1, i1] @ cn[t2, iy]) >= core.SOFT_SMOOTH_COS
+                                   and float(cn[t1, j1] @ cn[t2, jy]) >= core.SOFT_SMOOTH_COS):
+            continue
+        a = pos[tris[t1, i1]]
+        f1, f2 = pos[tris[t1, 3 - i1 - j1]], pos[tris[t2, 3 - i2 - j2]]
+        ab = pos[tris[t1, j1]] - a
+        ab = ab / max(float(np.linalg.norm(ab)), 1e-30)
+        if min(float(np.linalg.norm((f - a) - ((f - a) @ ab) * ab)) for f in (f1, f2)) < core.SOFT_FLAT:
+            continue
+        convex.append(bool((f2 - a) @ tn[t1] < 0 and (f1 - a) @ tn[t2] < 0))
+        rows.append((t1, i1, j1, t2, iy, jy))
+    if not rows:
+        return None
+    E = np.array(rows, dtype=np.int64)
+    A, B = pos[tris[E[:, 0], E[:, 1]]], pos[tris[E[:, 0], E[:, 2]]]
+    d = B - A
+    L = np.linalg.norm(d, axis=1)
+    dn = d / np.maximum(L, 1e-30)[:, None]
+
+    def inward(t, far):
+        v = pos[tris[t, far]] - A
+        v = v - (v * dn).sum(axis=1, keepdims=True) * dn
+        return v / np.maximum(np.linalg.norm(v, axis=1, keepdims=True), 1e-30)
+    mX = inward(E[:, 0], 3 - E[:, 1] - E[:, 2])
+    mY = inward(E[:, 3], 3 - E[:, 4] - E[:, 5])
+    hX = ((pos[tris[E[:, 0], 3 - E[:, 1] - E[:, 2]]] - A) * mX).sum(axis=1)
+    hY = ((pos[tris[E[:, 3], 3 - E[:, 4] - E[:, 5]]] - A) * mY).sum(axis=1)
+    a3 = core.tri_areas_3d(pos, tris)
+    with np.errstate(all='ignore'):
+        texel = np.sqrt(a3 / np.abs(core.tri_areas_2d(uvpx)))
+    texel = np.where(use & np.isfinite(texel), texel, 0.0)
+    Wt = np.maximum(float(width), texel)
+    return E, A, B, mX, mY, hX, hY, np.array(convex, bool), Wt
+
+
+def welded_mesh(rng, case):
+    """Meshes for the edge tests: a height field, the fold mesh, a fan of an n-gon (flat triangles), a fin (three faces on
+    one edge), a triangle twice (the same corners), a degenerate one (two corners welded), a corner off by under the
+    weld tolerance."""
+    if case < 3:
+        pos, tris, cn = height_mesh(rng, n=int(rng.integers(3, 9)), crease=case != 1)
+    elif case < 6:
+        pos, tris, cn = fold_mesh(rng, int(rng.integers(3, 8)), (1, -1, 0)[case - 3], 0.0008 * (case - 3))
+    else:
+        pos, tris, cn = height_mesh(rng, n=4, crease=True)
+    tris = tris.copy()
+    if case >= 6:
+        n = len(pos)
+        extra = rng.uniform(0, 0.02, (4, 3))
+        pos = np.concatenate([pos, extra, pos[:1] + 1e-9])  # the last: vertex 0 within the weld tolerance
+        fin = (tris[0, 0], tris[0, 1], n)  # a third face on the first triangle's first edge
+        add = [fin, tuple(tris[1]), (n + 1, n + 1, n + 2), (n + 4, tris[2, 1], tris[2, 2]), (n + 2, n + 3, n + 1)]
+        tris = np.concatenate([tris, np.array(add, np.int64)])
+        cn = np.concatenate([cn, np.repeat(cn[:1], len(add), axis=0)])
+    return pos, tris, cn
+
+
+def test_neighbours(rng):
+    """copy_context's neighbours in C++ (fss_ao_copy_neighbours) as _neighbours (edge_groups) gives them."""
+    n_tris = n_edges = 0
+    for case in range(9):
+        pos, tris, _cn = welded_mesh(rng, case)
+        wt = core.weld_ids(pos)[tris]
+        ref = core._neighbours(wt)
+        got = nat.neighbours(wt)
+        assert np.array_equal(ref, got), (case, int((ref != got).sum()))
+        n_tris += len(tris)
+        n_edges += int((ref >= 0).sum())
+    assert np.array_equal(nat.neighbours(np.zeros((0, 3), np.int64)), np.zeros((0, 3), np.int64))
+    print(f'PASS: neighbours ({n_tris} triangles of 9 meshes, fins, a triangle twice, degenerate and welded corners, '
+          f'{n_edges} neighbours: as _neighbours)')
+
+
+def test_soften_folds(rng):
+    """soften_context's folds in C++ (fss_ao_soften_build) as its numpy code gave them, bit for bit: the edges, ends,
+    directions, heights, convexity and widths; with and without the corner normals, a part of the triangles in use,
+    another angle."""
+    n_folds = n_cases = 0
+    for case in range(9):
+        pos, tris, cn = welded_mesh(rng, case)
+        master = make_master(rng, pos, tris, cn[:len(tris)] if len(cn) >= len(tris) else None)
+        uvpx = target_uv(rng, pos, tris, 64, 64, stack=case % 2 == 0)
+        if case % 3 == 1:
+            uvpx[: len(tris) // 4] = -1e6
+        ctx = core.copy_context(pos, tris, uvpx, master, core.K_MIN, core.K_MAX)
+        cn_s = cn.copy()
+        cn_s[::5, 1] = cn_s[::5, 1] * -1.0 + 0.3  # some corners split: hard edges
+        for width in (0.0003, 0.002):
+            for use in (None, rng.uniform(0, 1, len(tris)) > 0.4):
+                for corner in (None, cn_s):
+                    for deg in (None, 12.0):
+                        use_b = np.ones(len(tris), bool) if use is None else use
+                        ref = soften_folds_numpy(pos, tris, ctx, uvpx, width, use=use, sharp_deg=deg, cn=corner)
+                        sharp_cos = math.cos(math.radians(core.SURFACE_DEG if deg is None else deg))
+                        for threads in THREADS_ALL:
+                            got = nat.soften_build(pos, tris, ctx['wt'], ctx['tri_normal'], uvpx, use_b, corner,
+                                                   sharp_cos, width, 512, False, threads)
+                            if ref is None:
+                                assert got is None, (case, width, deg)
+                                continue
+                            for name, a, b in zip(('E', 'A', 'B', 'mX', 'mY', 'hX', 'hY', 'convex', 'Wt'), ref, got):
+                                if a.dtype.kind == 'f':
+                                    assert same_bits(a, b), (case, name, int((bits(a) != bits(b)).sum()))
+                                else:
+                                    assert np.array_equal(a, b), (case, name)
+                        n_cases += 1
+                        n_folds += 0 if ref is None else len(ref[0])
+    print(f'PASS: soften folds ({n_cases} cases of 9 meshes, {n_folds} folds: the C++ folds, ends, directions, heights, '
+          f'convexity and widths bit for bit as the numpy code, at {THREADS_ALL} threads)')
+
+
+def test_cover(rng):
+    """The cover of a window in C++ (fss_ao_copy_cover) as raster_window's owners >= 0, in bands of any height."""
+    n_px = 0
+    for case in range(20):
+        W, H = int(rng.integers(8, 90)), int(rng.integers(8, 90))
+        uv = raster_tris(rng, int(rng.integers(1, 60)), W, H)
+        x0, y0 = int(rng.integers(-5, 10)), int(rng.integers(-5, 10))
+        w, h = int(rng.integers(1, W)), int(rng.integers(1, H))
+        own, _cnt = core.raster_window(uv, w, h, 1, x0, y0, threads=1)
+        for rows in (1, 7, 256):
+            for threads in (1, 12):
+                got = nat.cover(uv, x0, y0, w, h, rows, threads)
+                assert np.array_equal(got, own >= 0), (case, rows, threads)
+        n_px += w * h
+    print(f'PASS: cover (20 windows, {n_px} px, bands of 1, 7 and 256 rows: as raster_window)')
+
+
+def copy_by_bands(pos, tris, uvpx, ctx, masters, crop, pad, band_rows, W, flat, strength, n_q, sctx, threads):
+    """apply_set_steps' worker band by band as before decision 46 (0.156.0's loop, copy_master per band and component):
+    (inside (h, w), the inside values per component, the padding's index, values per component, steps, stacked_px,
+    softened_px)."""
+    x0, y0, w, h = crop
+    halo = pad + 2
+    inside_all = np.zeros((h, w), bool)
+    vals_all = [[] for _ in range(min(n_q, len(masters)))]
+    pend_idx, pend_vals, pend_steps = [], [[] for _ in masters], []
+    stacked = softened = 0
+    tisl = np.zeros(len(tris), np.int64)
+    for yb in range(y0, y0 + h, band_rows):
+        yb1, hy0, hy1 = min(y0 + h, yb + band_rows), max(y0, yb - halo), min(y0 + h, min(y0 + h, yb + band_rows) + halo)
+        outs = []
+        for m in masters:
+            out, info, owner_c, steps, count_c = core.copy_master(
+                pos, tris, uvpx, tisl, m, (x0, hy0, w, hy1 - hy0), core.K_MIN, pad, outside_mode='tri',
+                kmax=core.K_MAX, surface_cos=core.SURFACE_COS, same_face=False, ctx=ctx, soften=sctx, threads=threads)
+            outs.append(out)
+        if flat is not None:
+            outs = [np.where(o_ >= 0, flat, o_) for o_ in outs]
+        if strength != 1.0:
+            outs = [np.where(o_ >= 0, 1.0 - strength * (1.0 - o_), o_) for o_ in outs]
+        r = slice(yb - hy0, yb1 - hy0)
+        outs, owner_c, steps = [o_[r] for o_ in outs], owner_c[r], steps[r]
+        stacked += int((count_c[r] > 1).sum())
+        softened += int(info.get('softened_px', 0))
+        inside = (owner_c >= 0) & (outs[0] >= 0)
+        inside_all[yb - y0:yb1 - y0] = inside
+        for i, o_ in enumerate(outs[:n_q]):
+            vals_all[i].append(np.rint(np.clip(o_[inside], 0, 1) * 65535.0).astype(np.uint16))
+        padm = (owner_c < 0) & (steps > 0) & (steps <= pad) & (outs[0] >= 0)
+        jj, ii = np.nonzero(padm)
+        pend_idx.append((jj + yb) * W + ii + x0)
+        for i, o_ in enumerate(outs):
+            pend_vals[i].append(np.rint(np.clip(o_[jj, ii], 0, 1) * 65535.0).astype(np.uint16))
+        pend_steps.append(steps[jj, ii].astype(np.int32))
+    cat = np.concatenate
+    return (inside_all, [cat(v) for v in vals_all], cat(pend_idx), [cat(v) for v in pend_vals], cat(pend_steps),
+            stacked, softened)
+
+
+def run_native(pos, tris, uvpx, ctx, masters, crop, pad, band_rows, W, H, flat, strength, n_q, sctx, threads,
+               stop=None, progress=None):
+    """ao_bake_copy.run as apply_set_steps calls it (one master's bands in one call)."""
+    preps = [nat.prepare(m, (core.PagedArray, core._PagedView)) for m in masters]
+    mesh, keep = nat.mesh_struct(pos, tris, uvpx, ctx)
+    errors = nat.HingeError()
+    rule = core.copy_rule(pos, tris, uvpx, ctx, pad, core.K_MAX, core.APPLY_BLEND, 'BOX', None, core.COPY_CHUNK, sctx,
+                          core.SURFACE_COS, errors)
+    x0, y0, w, h = crop
+    stop = np.zeros(1, np.int64) if stop is None else stop
+    progress = np.zeros(1, np.float64) if progress is None else progress
+    job = nat.CopyJob(W=W, H=H, x0=x0, y0=y0, w=w, h=h, band_rows=band_rows, halo=pad + 2,
+                      flat=float('nan') if flat is None else float(flat), strength=float(strength), n_q=n_q,
+                      stop=stop.ctypes.data, progress=progress.ctypes.data, running=None, threads_all=threads,
+                      threads_min=4, threads_fixed=threads)
+    got = nat.run(preps, ctx['tri_normal'], core.SURFACE_COS, [m.get('face_map') is not None for m in masters], mesh,
+                  rule, job, errors)
+    del keep
+    return got
+
+
+def test_run(rng, folder):
+    """A master's bands in one C++ call (fss_ao_copy_run) as apply_set_steps' worker gave them band by band: the inside
+    texels and values, the padding texels, values and steps, the stacked and softened counts; one component and three
+    (a channel's), n_q under the components (the albedo without its alpha), LO's mean, AO Strength, Soften on and off,
+    bands of 5 to 256 rows, whole and paged masters; at 1, 12 and all threads; the stop flag."""
+    _mathutils()
+    n_in = n_pad = 0
+    for case in range(8):
+        pos, tris, cn = fold_mesh(rng, int(rng.integers(5, 11)), (1, -1, 1, -1, 0, 1, -1, 0)[case],
+                                  (0.0, 0.0008, 0.0015, 0.0003, 0.002, 0.0, 0.0008, 0.0)[case])
+        master = make_master(rng, pos, tris, cn, holes=0.02 if case % 2 else 0.0,
+                             density=(3000.0, 12000.0, 30000.0)[case % 3])
+        masters = [master]
+        if case % 4 == 1:  # a channel's three components (the same layout, other images)
+            for _ in range(2):
+                masters.append(dict(master, image=rng.integers(0, 65536, master['image'].shape).astype(np.uint16)))
+        W = H = int(rng.choice([64, 96]))
+        uvpx = target_uv(rng, pos, tris, W, H, stack=case % 3 == 2)
+        if case == 5:
+            uvpx[: len(tris) // 3] = -1e6
+        ctx = core.copy_context(pos, tris, uvpx, master, core.K_MIN, core.K_MAX)
+        sctx = core.soften_context(pos, tris, uvpx, ctx, (0.0005, 0.0015)[case % 2]) if case % 4 != 1 else None
+        crop = (2, 3, W - 5, H - 4) if case % 2 else (0, 0, W, H)
+        flat = 0.4 if case == 3 else None
+        strength = 0.7 if case in (2, 6) else 1.0
+        n_q = 2 if case == 5 and len(masters) > 2 else len(masters)
+        pad = (4, 8)[case % 2]
+        paged, arrays = paged_copy(master, folder, 4 * core.PAGE_TILE * core.PAGE_TILE * 6)
+        try:
+            for mst in ((masters, 'whole'), ([paged] + masters[1:], 'paged')):
+                for rows in (5, 17, 256):
+                    ref = copy_by_bands(pos, tris, uvpx, ctx, mst[0], crop, pad, rows, W, flat, strength, n_q, sctx, 12)
+                    for threads in THREADS_ALL:
+                        inside, vals, pidx, pstep, pvals, counts = run_native(
+                            pos, tris, uvpx, ctx, mst[0], crop, pad, rows, W, H, flat, strength, n_q, sctx, threads)
+                        assert np.array_equal(inside, ref[0]), (case, mst[1], rows, threads)
+                        assert len(vals) == len(ref[1]) and all(np.array_equal(a, b) for a, b in zip(vals, ref[1]))
+                        assert np.array_equal(pidx, ref[2]) and np.array_equal(pstep, ref[4]), (case, rows, threads)
+                        assert len(pvals) == len(ref[3]) and all(np.array_equal(a, b) for a, b in zip(pvals, ref[3]))
+                        assert (int(counts[2]), int(counts[3])) == (ref[5], ref[6]), (counts, ref[5:])
+                    n_in += int(ref[0].sum())
+                    n_pad += len(ref[2])
+        finally:
+            for a in arrays:
+                a.close()
+    # the stop flag: set before the call, nothing is kept and StopCopy is raised; the progress is the last band's
+    pos, tris, cn = fold_mesh(rng, 6, 1, 0.0008)
+    master = make_master(rng, pos, tris, cn)
+    uvpx = target_uv(rng, pos, tris, 64, 64)
+    ctx = core.copy_context(pos, tris, uvpx, master, core.K_MIN, core.K_MAX)
+    stop = np.ones(1, np.int64)
+    try:
+        run_native(pos, tris, uvpx, ctx, [master], (0, 0, 64, 64), 4, 8, 64, 64, None, 1.0, 1, None, 12, stop=stop)
+        raise AssertionError('the run did not stop')
+    except nat.StopCopy:
+        pass
+    prog = np.zeros(1)
+    run_native(pos, tris, uvpx, ctx, [master], (0, 0, 64, 64), 4, 8, 64, 64, None, 1.0, 1, None, 12, progress=prog)
+    assert prog[0] == 56 / 64, prog
+    print(f'PASS: run (8 meshes, 1 and 3 components, LO\'s mean, AO Strength, Soften, bands of 5, 17 and 256 rows, '
+          f'whole and paged: {n_in} inside and {n_pad} padding texels as the band-by-band copy, at {THREADS_ALL} '
+          f'threads; stopped by its flag, its progress the last band\'s)')
+
+
+def code16(v):
+    return np.rint(np.clip(v, 0, 1) * 65535.0).astype(np.int64)
+
+
+def test_cpp_fit(rng, folder):
+    """Decision 46, finish line P5: the hinge in C++ (COPY_FIT 'C++') against numpy's lstsq (_hinged_uv): the hinged UV
+    corners, then copy_master's values with each, at 1, 12 and all threads (C++ the same at each); the differences
+    reported. Tolerance proposed: the hinged corners within 1e-9 px, the values within 2 16-bit codes."""
+    worst_uv = 0.0
+    n_hinges = n_uv_diff = 0
+    n_px = n_px_diff = 0
+    worst_code = 0
+    keep_fit = core.COPY_FIT
+    try:
+        for case in range(8):
+            pos, tris, cn = (height_mesh(rng, n=int(rng.integers(4, 12)), crease=case % 2 == 0) if case < 5
+                             else fold_mesh(rng, int(rng.integers(5, 11)), (1, -1, 1)[case - 5], 0.001))
+            master = make_master(rng, pos, tris, cn, holes=0.03 if case % 3 else 0.0,
+                                 density=(3000.0, 12000.0, 30000.0)[case % 3])
+            W = H = int(rng.choice([48, 96]))
+            uvpx = target_uv(rng, pos, tris, W, H, stack=case % 4 != 3)
+            ctx = core.copy_context(pos, tris, uvpx, master, core.K_MIN, core.K_MAX)
+            for t in range(len(tris)):
+                for k in range(3):
+                    u = int(ctx['nb'][t, k])
+                    if u < 0:
+                        continue
+                    ref = core._hinged_uv(pos, tris, ctx['wt'], uvpx, t, k, u)
+                    got = nat.hinge(pos, tris, ctx['wt'], uvpx, t, k, u)
+                    d = float(np.abs(ref - got).max())
+                    worst_uv = max(worst_uv, d)
+                    n_uv_diff += int(not same_bits(ref, got))
+                    n_hinges += 1
+            kw = dict(padding=6, outside_mode='tri', kmax=core.K_MAX, surface_cos=core.SURFACE_COS, ctx=ctx,
+                      fold_cos=-2.0)  # every edge hinged: the most hinges
+            tisl = np.zeros(len(tris), np.int64)
+            core.COPY_FIT = 'PYTHON'
+            ctx.pop('hinged', None)
+            py = core.copy_master(pos, tris, uvpx, tisl, master, (0, 0, W, H), core.K_MIN, threads=12, **kw)
+            core.COPY_FIT = 'C++'
+            cpp = [core.copy_master(pos, tris, uvpx, tisl, master, (0, 0, W, H), core.K_MIN, threads=t, **kw)
+                   for t in THREADS_ALL]
+            for got in cpp[1:]:
+                assert same_bits(cpp[0][0], got[0]) and copy_values(cpp[0])[4] == copy_values(got)[4]
+            for a, b in zip(py[2:], cpp[0][2:]):
+                assert np.array_equal(a, b)  # the owners, steps and counts: the fit moves values only
+            diff = ~same_bits_mask(py[0], cpp[0][0])
+            n_px += int((py[0] >= 0).sum())
+            n_px_diff += int(diff.sum())
+            if diff.any():
+                worst_code = max(worst_code, int(np.abs(code16(py[0][diff]) - code16(cpp[0][0][diff])).max()))
+    finally:
+        core.COPY_FIT = keep_fit
+    assert worst_uv < 1e-9, worst_uv
+    assert worst_code <= 2, worst_code
+    FOUND['fit'] = (f'{n_hinges} hinges, {n_uv_diff} not bit-identical, largest {worst_uv:.2e} px; copy_master '
+                    f'{n_px_diff} of {n_px} px not bit-identical, largest {worst_code} 16-bit codes')
+    print(f"PASS: C++ fit ({FOUND['fit']}; the C++ fit the same at {THREADS_ALL} threads)")
+
+
+def same_bits_mask(a, b):
+    return bits(a) == bits(b)
+
+
+def test_cpp_soften(rng, folder):
+    """Decision 46, finish line P5: Soften's candidates in C++ (SOFTEN_KD 'C++', a range search in float64) against the
+    KD-tree path (here outside Blender the brute-force KD-tree in float64; mathutils' float32 tree is compared on the
+    cockpit, Session 45): the candidate lists, and copy_master's values with each, at 1, 12 and all threads (C++ the
+    same at each); the differences reported. Tolerance proposed: every candidate list a superset or subset differing
+    only by edges no point of the triangle reaches, the values bit for bit."""
+    kdt = _mathutils()
+    keep_kd = core.SOFTEN_KD
+    n_lists = n_diff = n_px = n_px_diff = 0
+    try:
+        for case in range(8):
+            fold = (1, -1, 1, -1, 0, 1, -1, 0)[case]
+            pos, tris, cn = fold_mesh(rng, int(rng.integers(5, 13)), fold, (0.0, 0.0008, 0.0015, 0.0003, 0.002)[case % 5])
+            master = make_master(rng, pos, tris, cn, holes=0.02 if case % 2 else 0.0)
+            W = H = int(rng.choice([64, 96]))
+            uvpx = target_uv(rng, pos, tris, W, H, stack=case % 3 == 2)
+            ctx = core.copy_context(pos, tris, uvpx, master, core.K_MIN, core.K_MAX)
+            width = (0.0005, 0.0015, 0.004)[case % 3]
+            use = None if case % 2 else rng.uniform(0, 1, len(tris)) > 0.3
+            core.SOFTEN_KD = 'PYTHON'
+            sp = core.soften_context(pos, tris, uvpx, ctx, width, use=use)
+            core.SOFTEN_KD = 'C++'
+            sc = [core.soften_context(pos, tris, uvpx, ctx, width, use=use, threads=t) for t in THREADS_ALL]
+            for s_ in sc[1:]:
+                assert np.array_equal(s_['start'], sc[0]['start']) and np.array_equal(s_['cand'], sc[0]['cand'])
+            for t in range(len(tris)):
+                a = set(sp['cand'][sp['start'][t]:sp['start'][t + 1]].tolist())
+                b = set(sc[0]['cand'][sc[0]['start'][t]:sc[0]['start'][t + 1]].tolist())
+                n_lists += 1
+                n_diff += int(a != b)
+            kw = dict(padding=4, outside_mode='tri', kmax=core.K_MAX, surface_cos=core.SURFACE_COS, ctx=ctx)
+            tisl = np.zeros(len(tris), np.int64)
+            ref = core.copy_master(pos, tris, uvpx, tisl, master, (0, 0, W, H), core.K_MIN, threads=12, soften=sp, **kw)
+            got = [core.copy_master(pos, tris, uvpx, tisl, master, (0, 0, W, H), core.K_MIN, threads=t, soften=sc[0],
+                                    **kw) for t in THREADS_ALL]
+            for g_ in got[1:]:
+                assert same_bits(got[0][0], g_[0])
+            diff = ~same_bits_mask(ref[0], got[0][0])
+            n_px += int((ref[0] >= 0).sum())
+            n_px_diff += int(diff.sum())
+    finally:
+        core.SOFTEN_KD = keep_kd
+    assert n_px_diff == 0, n_px_diff
+    FOUND['soften'] = (f'{n_lists} candidate lists, {n_diff} differing from the KD-tree path ({kdt}); copy_master '
+                       f'{n_px_diff} of {n_px} px not bit-identical')
+    print(f"PASS: C++ Soften candidates ({FOUND['soften']}; the same at {THREADS_ALL} threads)")
+
+
+FOUND = {}
+
+
+def test_master_cpp(folder):
+    """Light-occlusion journal decision 46: the neighbours, Soften's folds, the cover and a master's bands in C++
+    (bit for bit), then the C++ fit and Soften candidates against the Python ones (the differences reported)."""
+    test_neighbours(rng_of('neighbours'))
+    test_soften_folds(rng_of('soften_folds'))
+    test_cover(rng_of('cover'))
+    test_run(rng_of('run'), folder)
+    test_cpp_fit(rng_of('cpp_fit'), folder)
+    test_cpp_soften(rng_of('cpp_soften'), folder)
+
+
 if __name__ == '__main__':
     t0 = time.time()
     folder = os.path.join(REPO, 'tests', '_work', 'ao_copy_native')
@@ -1815,6 +2359,14 @@ if __name__ == '__main__':
             test_compose(rng_of('compose'))
             test_map_writer(rng_of('map_writer'), compose_dir)
             print(f'COMPOSE TESTS PASSED ({time.time() - t0:.1f} s)')
+            sys.exit(0)
+        if only == ['occlusion']:  # light-occlusion journal Session 34 alone: -- only=occlusion
+            test_occlusion(rng_of('occlusion'))
+            print(f'OCCLUSION TESTS PASSED ({time.time() - t0:.1f} s)')
+            sys.exit(0)
+        if only == ['master']:  # light-occlusion journal decision 46 alone: -- only=master
+            test_master_cpp(folder)
+            print(f'MASTER TESTS PASSED ({time.time() - t0:.1f} s)')
             sys.exit(0)
         if only == ['scene_rule']:  # the bake-post-native Session 5 tests alone: -- only=scene_rule
             test_scene_rule()
@@ -1831,6 +2383,9 @@ if __name__ == '__main__':
         test_fold_padding()  # auto-bake decision 78
         test_blend()  # auto-bake decision 108
         test_edge_filter()  # auto-bake decision 109
+        test_wide()  # light-occlusion journal decision 29
+        test_occlusion(rng_of('occlusion'))  # light-occlusion journal Session 34: Apply's Occlusion
+        test_master_cpp(folder)  # light-occlusion journal decision 46: the copy of a master in C++
         if only == ['pixels']:  # a quicker run of the tests above: -- only=pixels
             print(f'PIXELS TESTS PASSED ({time.time() - t0:.1f} s)')
             sys.exit(0)

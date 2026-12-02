@@ -1002,17 +1002,17 @@ def test_ao_one_instance_box():
         # no motion from a Refresh (before one, or a copy not baked): the Poses row only when it or a parent moves
         store._state.update(items={}, by_object={})
         props, labels = box([a], a)
-        assert 'pose_mode' not in props, props
+        assert 'pose_mode' not in props and 'pose_combine' not in props, props
         parent = bpy.data.objects.new('ONE_PARENT', None)
         bpy.context.scene.collection.objects.link(parent)
         try:
             a.parent = parent
             parent.keyframe_insert('location', frame=0)
             props, labels = box([a], a)
-            assert 'pose_mode' in props and 'poses' not in props, props
+            assert 'pose_mode' in props and 'poses' not in props and 'pose_combine' in props, props  # decision 116
             a.fss_ao_bake.pose_mode = 'MANUAL'
             props, labels = box([a], a)
-            assert 'pose_mode' in props and 'poses' in props, props
+            assert 'pose_mode' in props and 'poses' in props and 'pose_combine' in props, props
             seen['poses before a Refresh'] = props
         finally:
             a.parent = None
@@ -1399,7 +1399,7 @@ def test_ao_preview_rows():
         store._state.update(refreshed=None, items={})
         assert preview.available_layers() == [] and [i[0] for i in preview.layer_items(s, bpy.context)] == ['NONE']
         ops, props, labels = draw()
-        assert ops == ['fss.ao_preview', 'fss.ao_preview_off', 'fss.ao_preview_update'], ops
+        assert ops == ['fss.ao_preview', 'fss.ao_preview_off'], ops  # Session 16: no Update button
         assert props[:2] == ['preview_layer', 'preview_resolution'], props
         assert not any(t and t.startswith('AO, ') for t in labels), labels
         seen['off'] = ops + props[:2]
@@ -1414,20 +1414,29 @@ def test_ao_preview_rows():
         before = {k: (dict(v) if isinstance(v, dict) else list(v) if isinstance(v, list) else v)
                   for k, v in preview._state.items()}
         ops, props, labels = draw()
-        assert ops == ['fss.ao_preview', 'fss.ao_preview_off', 'fss.ao_preview_update'], ops
+        assert ops == ['fss.ao_preview', 'fss.ao_preview_off'], ops  # Session 16: no Update button
         assert 'AO, 1024 px: SET_X, SET_Y' in labels, labels
         assert 'SET_X: 12 px of faces without a AO master (magenta)' in labels, labels
         assert {k: (dict(v) if isinstance(v, dict) else list(v) if isinstance(v, list) else v)
                 for k, v in preview._state.items()} == before, 'drawing changed the preview state'
         seen['on'] = 'AO, 1024 px: SET_X, SET_Y'
+        # Sessions 37 and 40: a copy running (in steps): its progress and Cancel in place of the two buttons
+        preview._job.update(gen=object(), done=0.4, what='SET_X: master 3 of 9')
+        ops, props, labels = draw()
+        assert ops == ['fss.ao_preview_cancel'] and 'Preview is updating ...' in labels, (ops, labels)
+        assert 'SET_X: master 3 of 9' in labels, labels
+        assert props[:2] == ['preview_layer', 'preview_resolution'], props
+        seen['updating'] = 'Preview is updating ...'
     finally:
         store._state.clear()
         store._state.update(saved)
         preview._state.clear()
         preview._state.update(saved_pv)
+        preview._job.update(gen=None, done=0.0, what='')
     assert {a: len(getattr(bpy.data, a)) for a in counts} == counts and bpy.data.is_dirty == dirty
     print(f"PASS: test_ao_preview_rows (after Run: {seen['off']}; layers offered from the masters {seen['offered']}; "
-          f"while on: '{seen['on']}' and the notes; drawing wrote nothing)")
+          f"while on: '{seen['on']}' and the notes; while a copy runs: '{seen['updating']}', its progress and Cancel in "
+          f"place of the two buttons; drawing wrote nothing)")
 
 
 def test_ao_lo_gi_rows():
@@ -1439,8 +1448,17 @@ def test_ao_lo_gi_rows():
     s = bpy.context.scene.fss_ao_bake
     assert (s.bake_lo, s.bake_gi, s.lo_bounce, round(s.lo_grey, 4), s.lo_bounces, s.lo_samples, s.lo_density) == (
         False, False, 'SURFACE', 0.21, 8, 1024, '4')
-    assert s.bl_rna.properties['lo_bounces'].soft_min == 1 and s.bl_rna.properties['lo_bounces'].hard_max == 32
-    assert abs(s.bl_rna.properties['lo_grey'].hard_max - 0.9) < 1e-6
+    # light-occlusion journal decision 26: Bounces up to Cycles' limit, Grey up to 0.999
+    assert s.bl_rna.properties['lo_bounces'].soft_min == 1 and s.bl_rna.properties['lo_bounces'].hard_max == 1024
+    assert abs(s.bl_rna.properties['lo_grey'].hard_max - 0.999) < 1e-6
+    items = s.bl_rna.properties['lo_density'].enum_items  # decision 27: 1/1 first, the saved values kept
+    assert [(i.identifier, i.value) for i in items] == [('1', 3), ('2', 0), ('4', 1), ('8', 2)], list(items)
+    cp = s.bl_rna.properties['preview_lo_contrast']  # decisions 31 and 32: dragged 0.1 to 10, no cap above
+    assert cp.hard_min == 0.0 and abs(cp.soft_min - 0.1) < 1e-6 and abs(cp.soft_max - 10.0) < 1e-6, cp
+    assert cp.hard_max > 1e6, cp.hard_max
+    s.preview_lo_contrast = 25.0
+    assert abs(s.preview_lo_contrast - 25.0) < 1e-6
+    s.preview_lo_contrast = 1.0
     lo_props = ['lo_bounce', 'lo_grey', 'lo_bounces', 'lo_samples', 'lo_density']
 
     def draw():
@@ -1462,10 +1480,12 @@ def test_ao_lo_gi_rows():
         assert names[i + 1:i + 4] == ['apply_emis', 'bake_lo', 'bake_gi'], names[i:i + 4]
         assert dict(props)['bake_lo']['text'] == f'LO Bake Selected ({n})', dict(props)['bake_lo']
         assert dict(props)['bake_gi']['text'] == f'GI Bake Selected ({n})'
-        assert 'Apply LO: not yet (Preview only)' in labels and 'Apply GI: not yet (Preview only)' in labels, labels
+        # light-occlusion journal decision 39: the LO applied through Apply AO's Occlusion; GI not applied
+        assert "LO: with Apply AO's Occlusion" in labels and 'Apply GI: not yet (Preview only)' in labels, labels
         assert not any(p_.startswith('apply_lo') or p_.startswith('apply_gi') for p_ in names)
         assert not set(lo_props) & set(names), names
-        seen['rows'] = [dict(props)['bake_lo']['text'], 'Apply LO: not yet (Preview only)']
+        assert 'apply_occlusion' not in names, names  # no selected object with an LO master
+        seen['rows'] = [dict(props)['bake_lo']['text'], "LO: with Apply AO's Occlusion"]
         for tick in ('bake_lo', 'bake_gi'):
             setattr(s, tick, True)
             _calls, props, labels = draw()
@@ -1474,7 +1494,22 @@ def test_ao_lo_gi_rows():
             kw = dict(props)
             assert kw['lo_bounce'].get('expand') and kw['lo_density'].get('expand'), kw
             assert 'LO and GI bake with Cycles' not in labels
+            # decision 36: Loss Scale in Surface Colour, before the Fallback Grey
+            assert names.index('lo_loss_scale') == names.index('lo_grey') - 1, names
             setattr(s, tick, False)
+        s.bake_lo, s.lo_bounce = True, 'GREY'  # decisions 28 and 30: Lost per Bounce for the grey, its meaning below
+        _calls, props, labels = draw()
+        names = [p_ for p_, _kw in props]
+        assert 'lo_loss' in names and 'lo_grey' not in names and 'lo_loss_scale' not in names, names
+        lp = s.bl_rna.properties['lo_loss']
+        assert abs(lp.hard_min - 0.1) < 1e-6 and abs(lp.hard_max - 100.0) < 1e-6, (lp.hard_min, lp.hard_max)
+        for loss, grey in ((10.0, 0.9), (1.0, 0.99), (0.1, 0.999), (100.0, 0.0), (50.0, 0.5)):
+            s.lo_loss = loss
+            assert abs(s.lo_grey - grey) < 1e-6 and abs(s.lo_loss - loss) < 1e-4, (loss, s.lo_grey, s.lo_loss)
+        s.lo_loss, s.lo_bounces = 1.0, 32
+        _calls, _props, labels = draw()
+        assert 'Grey 0.990: halves every 69 bounces; 72% cut off at 32' in labels, labels
+        s.lo_bounce, s.lo_grey, s.lo_bounces = 'SURFACE', 0.21, 8
         s.bake_lo, s.baker = True, 'AUTO'
         _calls, _props, labels = draw()
         assert 'LO and GI bake with Cycles' in labels, labels
@@ -1482,6 +1517,13 @@ def test_ao_lo_gi_rows():
         seen['settings'] = lo_props
         assert store.settings_dict(bpy.context.scene)['lo'] == dict(bounce='SURFACE', grey=0.21, bounces=8,
                                                                     samples=1024, density=4)
+        ls = s.bl_rna.properties['lo_loss_scale']  # decision 36: 100 % adds nothing, so older masters stay current
+        assert abs(s.lo_loss_scale - 100.0) < 1e-6 and ls.hard_min == 0.0 and abs(ls.soft_max - 200.0) < 1e-6, ls
+        s.lo_loss_scale = 50.0
+        assert store.settings_dict(bpy.context.scene)['lo'].get('loss_scale') == 0.5
+        s.lo_bounce = 'GREY'
+        assert 'loss_scale' not in store.settings_dict(bpy.context.scene)['lo']
+        s.lo_bounce, s.lo_loss_scale = 'SURFACE', 100.0
         # the Object box: the grades of the LO and GI once baked
         me = bpy.data.meshes.new('PANEL_LO_MESH')
         me.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
@@ -1502,6 +1544,32 @@ def test_ao_lo_gi_rows():
             got = box_lines()
             assert got == ['LO: up to date', 'GI: settings changed'], got
             seen['box'] = got
+            # light-occlusion journal decision 39: Apply AO's Occlusion under Apply AO, offered with an LO master
+            # selected, the Preview's M and B under a combination; its items numbered (saved files keep the choice)
+            items = s.bl_rna.properties['apply_occlusion'].enum_items
+            assert [(i.identifier, i.value) for i in items] == [('AO', 0), ('AO_LO_MIX', 1), ('AO_BASE_LOM', 2)]
+            assert s.apply_occlusion == 'AO'
+            m_b = ['preview_lo_level', 'preview_lo_contrast', 'preview_lo_pivot', 'preview_lo_base']
+            keep_occ = (s.apply_ao, s.apply_occlusion)
+            try:
+                s.apply_ao = True
+                names = [p_ for p_, _kw in draw()[1]]
+                i = names.index('apply_ao')
+                assert names[i + 1:i + 3] == ['apply_occlusion', 'curvature'], names  # M and B not drawn there
+                for formula in ('AO_LO_MIX', 'AO_BASE_LOM'):
+                    s.apply_occlusion = formula
+                    names = [p_ for p_, _kw in draw()[1]]
+                    assert names[i + 1:i + 7] == ['apply_occlusion'] + m_b + ['curvature'], names
+                s.apply_ao = False
+                names = [p_ for p_, _kw in draw()[1]]
+                assert 'apply_occlusion' not in names and names[names.index('apply_ao') + 1] == 'curvature', names
+                s.apply_ao = True
+                store._state['items']['k']['lo_grades'] = {'lo': 'MISSING', 'gi': 'MISSING'}
+                names = [p_ for p_, _kw in draw()[1]]
+                assert 'apply_occlusion' not in names, names
+            finally:
+                s.apply_ao, s.apply_occlusion = keep_occ
+            seen['occlusion'] = 'offered under Apply AO with an LO master selected, M and B under a combination'
         finally:
             bpy.data.objects.remove(obj)
             bpy.data.meshes.remove(me)
@@ -1512,7 +1580,8 @@ def test_ao_lo_gi_rows():
         store._state.update(saved)
     assert {a: len(getattr(bpy.data, a)) for a in counts} == counts
     print(f"PASS: test_ao_lo_gi_rows (rows {seen['rows']}; settings {seen['settings']} while LO or GI is ticked, the "
-          f"Cycles note with Baker Auto; the Object box {seen['box']}; no datablock added)")
+          f"Cycles note with Baker Auto; the Object box {seen['box']}; Occlusion {seen['occlusion']}; no datablock "
+          f"added)")
 
 
 def test_ao_texture_target_sections():
@@ -1607,6 +1676,344 @@ def test_ao_texture_target_sections():
           f"'{seen['problem']}' with Apply Emissive ticked, none unticked)")
 
 
+def test_create_clickspot():
+    import bmesh
+    from mathutils import Matrix, Vector
+
+    bpy.ops.wm.read_homefile(use_empty=True)
+    scene = bpy.context.scene
+    parts = bpy.data.collections.new("PARTS")
+    spots = bpy.data.collections.new("CLICKSPOTS")
+    scene.collection.children.link(parts)
+    scene.collection.children.link(spots)
+    material = bpy.data.materials.new("CLICKSPOT_MAT")
+
+    def box_mesh(name, size):
+        mesh = bpy.data.meshes.new(name)
+        bm = bmesh.new()
+        bmesh.ops.create_cube(bm, size=1.0, matrix=Matrix.Diagonal((*size, 1.0)))
+        bm.to_mesh(mesh)
+        bm.free()
+        return mesh
+
+    def new(name, data=None, parent=None, location=(0.0, 0.0, 0.0), rotation=(0.0, 0.0, 0.0), scale=(1.0, 1.0, 1.0)):
+        obj = bpy.data.objects.new(name, data)
+        parts.objects.link(obj)
+        obj.parent = parent
+        obj.location, obj.rotation_euler, obj.scale = location, rotation, scale
+        return obj
+
+    def select(*objects, active=None):
+        bpy.context.view_layer.update()
+        for obj in bpy.context.view_layer.objects:
+            obj.select_set(obj in objects)
+        bpy.context.view_layer.objects.active = active
+
+    def world_verts(obj):
+        return [obj.matrix_world @ v.co for v in obj.data.vertices]
+
+    def check_box(spot, sources, exact=None):
+        """Every source vertex inside the box; the faces wound outward; optionally the box equal to a given one."""
+        bpy.context.view_layer.update()
+        corners = world_verts(spot)
+        center = sum(corners, Vector()) / 8
+        # The origin at the box centre; a parent with non-uniform scale and rotation may leave the object a scale
+        assert (spot.matrix_world.translation - center).length < 1e-5
+        # Corner i has x, y, z at bit 0, 1, 2: the edges from corner 0 are the box axes, at right angles in world space
+        edges = [corners[1] - corners[0], corners[2] - corners[0], corners[4] - corners[0]]
+        for i, j in ((0, 1), (1, 2), (0, 2)):
+            assert abs(edges[i].normalized().dot(edges[j].normalized())) < 1e-4, "a box, not a parallelepiped"
+        assert edges[0].cross(edges[1]).dot(edges[2]) > 0, "right-handed"
+        to_box = Matrix([e.normalized() for e in edges])
+        half = Vector([e.length / 2 for e in edges])
+        for c in corners:
+            p = to_box @ (c - center)
+            assert all(abs(abs(p[k]) - half[k]) < 1e-5 for k in range(3)), (p, half)
+        for obj in sources:
+            for v in world_verts(obj):
+                p = to_box @ (v - center)
+                assert all(abs(p[k]) <= half[k] + 1e-5 for k in range(3)), (obj.name, p, half)
+        for poly in spot.data.polygons:
+            face = spot.matrix_world @ poly.center
+            normal = spot.matrix_world.to_3x3() @ poly.normal
+            assert normal.dot(face - center) > 0, "faces wound outward"
+        if exact is not None:
+            assert sorted(round(2 * h, 4) for h in half) == sorted(round(e, 4) for e in exact), (half, exact)
+
+    root = new("ROOT", location=(1.0, 0.0, 0.0), rotation=(0.0, 0.0, 0.5), scale=(2.0, 1.0, 0.5))
+    panel = new("@MERGE_PANEL", box_mesh("PANEL", (0.2, 0.1, 0.05)), root, (0.3, 0.2, 0.1), (0.4, 0.2, 0.9))
+    knob = new("KNOB", box_mesh("KNOB", (0.05, 0.05, 0.05)), root, (0.6, 0.1, 0.1), (0.0, 0.3, 0.0))
+    other = new("OTHER", box_mesh("OTHER", (0.1, 0.1, 0.1)))
+    bpy.context.view_layer.update()
+
+    # Off until a material and a collection are chosen
+    select(panel, active=panel)
+    assert not bpy.ops.fss.create_clickspot.poll()
+    scene.fss_clickspot_material = material
+    assert not bpy.ops.fss.create_clickspot.poll()
+    scene.fss_clickspot_collection = spots
+    assert bpy.ops.fss.create_clickspot.poll()
+
+    # One object under a rotated, non-uniformly scaled parent: a child box on its own OBB, the world size of the mesh
+    world_size = [(panel.matrix_world.to_3x3() @ Vector(axis)).length * s
+                  for axis, s in (((1, 0, 0), 0.2), ((0, 1, 0), 0.1), ((0, 0, 1), 0.05))]
+    assert bpy.ops.fss.create_clickspot() == {'FINISHED'}
+    spot = bpy.data.objects["PANEL_CLICKSPOT"]
+    assert spot.parent is panel and spot.parent_type == 'OBJECT'
+    assert [c.name for c in spot.users_collection] == ["CLICKSPOTS"]
+    assert [m.name for m in spot.data.materials] == ["CLICKSPOT_MAT"]
+    assert bpy.context.view_layer.objects.active is spot and list(bpy.context.selected_objects) == [spot]
+    assert len(spot.data.vertices) == 8 and len(spot.data.polygons) == 6
+    # The parent's non-uniform scale shears the panel; the box still holds it and its faces point outward
+    check_box(spot, [panel])
+
+    # Siblings: one box around both, under their parent; the active object names it
+    select(panel, knob, active=knob)
+    assert bpy.ops.fss.create_clickspot.poll()
+    assert bpy.ops.fss.create_clickspot() == {'FINISHED'}
+    common = bpy.data.objects["KNOB_CLICKSPOT"]
+    assert common.parent is root
+    check_box(common, [panel, knob])
+
+    # The box follows the object's origin axes, not the tightest box: a mesh turned 30 degrees inside a rotated object
+    turned = bpy.data.meshes.new("TURNED")
+    bm = bmesh.new()
+    bmesh.ops.create_cube(bm, size=1.0, matrix=Matrix.Rotation(math.radians(30), 4, 'Z') @ Matrix.Diagonal((0.4, 0.1, 0.1, 1.0)))
+    bm.to_mesh(turned)
+    bm.free()
+    tilted = new("TILTED", turned, location=(2.0, 0.0, 0.0), rotation=(0.2, 0.0, 0.7))
+    select(tilted, active=tilted)
+    assert bpy.ops.fss.create_clickspot() == {'FINISHED'}
+    spot = bpy.data.objects["TILTED_CLICKSPOT"]
+    assert spot.parent is tilted
+    bpy.context.view_layer.update()
+    rel = tilted.matrix_world.inverted() @ spot.matrix_world
+    assert all(abs(rel[i][j] - (1.0 if i == j else 0.0)) < 1e-5 for i in range(3) for j in range(3)), rel
+    size_x = 0.4 * math.cos(math.radians(30)) + 0.1 * math.sin(math.radians(30))
+    size_y = 0.4 * math.sin(math.radians(30)) + 0.1 * math.cos(math.radians(30))
+    check_box(spot, [tilted], exact=(size_x, size_y, 0.1))
+    select(other, active=other)
+    assert bpy.ops.fss.create_clickspot() == {'FINISHED'}
+    check_box(bpy.data.objects["OTHER_CLICKSPOT"], [other], exact=(0.1, 0.1, 0.1))
+
+    # Not siblings: off, with the note
+    select(panel, other, active=panel)
+    assert not bpy.ops.fss.create_clickspot.poll()
+    calls = []
+    bpy.types.FSS_PT_tools.draw(SimpleNamespace(layout=_Layout(calls)), bpy.context)
+    assert any('different parents' in kwargs.get('text', '') for name, _a, kwargs in calls if name == 'label')
+
+    # The choices are kept in the file
+    path = Path(REPO_ROOT) / "tests" / "_work" / "clickspot_choices.blend"
+    path.parent.mkdir(exist_ok=True)
+    bpy.ops.wm.save_as_mainfile(filepath=str(path))
+    bpy.ops.wm.read_homefile(use_empty=True)
+    assert bpy.context.scene.fss_clickspot_material is None
+    bpy.ops.wm.open_mainfile(filepath=str(path))
+    assert bpy.context.scene.fss_clickspot_material.name == "CLICKSPOT_MAT"
+    assert bpy.context.scene.fss_clickspot_collection.name == "CLICKSPOTS"
+    path.unlink()
+    print(f"PASS: test_create_clickspot (child box under a sheared parent, siblings' common box under their parent, "
+          f"the box on the origin axes, not the tightest one, off without choices or for non-siblings, choices kept in the file; panel world size "
+          f"{[round(s, 3) for s in world_size]})")
+
+
+def test_create_clickspot_edit_mode():
+    import bmesh
+    from mathutils import Matrix, Vector
+
+    bpy.ops.wm.read_homefile(use_empty=True)
+    scene = bpy.context.scene
+    spots = bpy.data.collections.new("CLICKSPOTS")
+    scene.collection.children.link(spots)
+    scene.fss_clickspot_material = bpy.data.materials.new("CLICKSPOT_MAT")
+    scene.fss_clickspot_collection = spots
+    # A merged mesh of two parts: a cube at the origin and a cube moved along X
+    mesh = bpy.data.meshes.new("MERGED")
+    bm = bmesh.new()
+    bmesh.ops.create_cube(bm, size=1.0, matrix=Matrix.Diagonal((0.2, 0.2, 0.2, 1.0)))
+    bmesh.ops.create_cube(bm, size=1.0, matrix=Matrix.Translation((1.0, 0.0, 0.0)) @ Matrix.Diagonal((0.1, 0.3, 0.05, 1.0)))
+    bm.to_mesh(mesh)
+    bm.free()
+    obj = bpy.data.objects.new("@MERGE_WINDOW_L", mesh)
+    scene.collection.objects.link(obj)
+    obj.location, obj.rotation_euler = (0.5, -1.0, 2.0), (0.3, 0.1, 1.2)
+    bpy.context.view_layer.update()
+    bpy.context.view_layer.objects.active = obj
+    obj.select_set(True)
+    bpy.ops.object.mode_set(mode='EDIT')
+
+    def select(pick):
+        bme = bmesh.from_edit_mesh(obj.data)
+        for elem in (*bme.verts, *bme.edges, *bme.faces):
+            elem.select = False
+        for v in bme.verts:
+            v.select = pick(v.co)
+        bme.select_flush(True)
+        bmesh.update_edit_mesh(obj.data)
+
+    # One face of the second part: flat, off
+    select(lambda co: co.x > 0.5 and co.z > 0)
+    assert not bpy.ops.fss.create_clickspot.poll()
+    # The whole second part: on; a box on the object's axes around it, a child of the edited object, still editing
+    select(lambda co: co.x > 0.5)
+    assert bpy.ops.fss.create_clickspot.poll()
+    assert bpy.ops.fss.create_clickspot() == {'FINISHED'}
+    assert bpy.context.mode == 'EDIT_MESH' and bpy.context.view_layer.objects.active is obj
+    spot = bpy.data.objects["WINDOW_L_CLICKSPOT"]
+    assert spot.parent is obj and [c.name for c in spot.users_collection] == ["CLICKSPOTS"]
+    assert [m.name for m in spot.data.materials] == ["CLICKSPOT_MAT"]
+    bpy.context.view_layer.update()
+    in_obj = [obj.matrix_world.inverted() @ (spot.matrix_world @ v.co) for v in spot.data.vertices]
+    lo = Vector([min(p[k] for p in in_obj) for k in range(3)])
+    hi = Vector([max(p[k] for p in in_obj) for k in range(3)])
+    assert (lo - Vector((0.95, -0.15, -0.025))).length < 1e-5 and (hi - Vector((1.05, 0.15, 0.025))).length < 1e-5, (lo, hi)
+    # Nothing selected: off
+    select(lambda co: False)
+    assert not bpy.ops.fss.create_clickspot.poll()
+    bpy.ops.object.mode_set(mode='OBJECT')
+    print("PASS: test_create_clickspot_edit_mode (a flat selection off; a part of a merged mesh: its box on the object's "
+          "axes, a child of the edited object, still in Edit Mode; nothing selected off)")
+
+
+def test_origin_to_bounds_edit_mode():
+    import bmesh
+    from mathutils import Euler, Matrix, Vector
+
+    bpy.ops.wm.read_homefile(use_empty=True)
+    scene = bpy.context.scene
+    tilt = Euler((0.3, -0.5, 0.8)).to_matrix().to_4x4()
+    mesh = bpy.data.meshes.new("SLAB")
+    bm = bmesh.new()
+    bmesh.ops.create_cube(bm, size=1.0, matrix=Matrix.Translation((0.2, 0.1, 0.4)) @ tilt @ Matrix.Diagonal((0.4, 0.2, 0.1, 1.0)))
+    bm.to_mesh(mesh)
+    bm.free()
+    obj = bpy.data.objects.new("SLAB", mesh)
+    scene.collection.objects.link(obj)
+    obj.location, obj.rotation_euler = (1.0, 2.0, 0.5), (0.0, 0.0, 0.4)
+    bpy.context.view_layer.update()
+    bpy.context.view_layer.objects.active = obj
+    obj.select_set(True)
+    world_before = [obj.matrix_world @ v.co for v in mesh.vertices]
+    face_normal_local = tilt.to_3x3() @ Vector((0.0, 0.0, 1.0))
+
+    def select_in_edit(pick):
+        """pick(bm) selects the elements; returns their world vertices."""
+        bpy.ops.object.mode_set(mode='EDIT')
+        bme = bmesh.from_edit_mesh(obj.data)
+        bme.verts.ensure_lookup_table()
+        bme.edges.ensure_lookup_table()
+        for elem in (*bme.verts, *bme.edges, *bme.faces):
+            elem.select = False
+        pick(bme)
+        bme.select_flush_mode()
+        bmesh.update_edit_mesh(obj.data)
+        return [obj.matrix_world @ v.co for v in bme.verts if v.select]
+
+    def run(target):
+        assert bpy.ops.fss.origin_to_bounds.poll()
+        assert bpy.ops.fss.origin_to_bounds(target=target) == {'FINISHED'}
+        assert bpy.context.mode == 'EDIT_MESH', "back in Edit Mode"
+        bpy.ops.object.mode_set(mode='OBJECT')
+        world_after = [obj.matrix_world @ v.co for v in obj.data.vertices]
+        assert all((a - b).length < 1e-5 for a, b in zip(world_before, world_after)), "the geometry stays"
+        return obj.matrix_world.to_3x3().normalized(), obj.matrix_world.translation
+
+    # A face: Z along its world normal, origin at its centre for Bottom (-Z) and Top (+Z) alike
+    loop_order = []
+
+    def pick_top(bme):
+        face = max(bme.faces, key=lambda f: f.normal.dot(face_normal_local))
+        face.select = True
+        loop_order.extend(v.index for v in face.verts)
+    select_in_edit(pick_top)
+    face_pts = [world_before[i] for i in loop_order]
+    rot, origin = run('FACE_NZ')
+    world_normal = (Matrix.Rotation(0.4, 3, 'Z') @ face_normal_local).normalized()
+    assert (rot.col[2] - world_normal).length < 1e-4, (rot.col[2], world_normal)
+    assert (origin - sum(face_pts, Vector()) / 4).length < 1e-5
+    # The rectangle's sides along the face's edges
+    for axis in (rot.col[0], rot.col[1]):
+        sides = [(face_pts[i] - face_pts[(i + 1) % 4]).normalized() for i in range(4)]
+        assert max(abs(axis.dot(s)) for s in sides) > 1 - 1e-4
+
+    # One vertex: the origin on it, the rotation kept
+    rot_before = obj.matrix_world.to_3x3().normalized()
+    vert_pts = select_in_edit(lambda bme: setattr(bme.verts[3], 'select', True))
+    rot, origin = run('CORNER_PPP')
+    assert (origin - vert_pts[0]).length < 1e-5
+    assert all((rot.col[k] - rot_before.col[k]).length < 1e-5 for k in range(3))
+
+    # One edge: an axis along it, the origin on the edge
+    edge_pts = select_in_edit(lambda bme: setattr(bme.edges[0], 'select', True))
+    rot, origin = run('FACE_NZ')
+    direction = (edge_pts[1] - edge_pts[0]).normalized()
+    assert max(abs(rot.col[k].dot(direction)) for k in range(3)) > 1 - 1e-5
+    t = (origin - edge_pts[0]).dot(direction)
+    assert ((edge_pts[0] + t * direction) - origin).length < 1e-5 and -1e-5 <= t <= (edge_pts[1] - edge_pts[0]).length + 1e-5
+
+    # Nothing selected: cancelled, still in Edit Mode
+    select_in_edit(lambda bme: None)
+    try:
+        result = bpy.ops.fss.origin_to_bounds(target='FACE_NZ')
+    except RuntimeError:
+        result = {'CANCELLED'}
+    assert result == {'CANCELLED'} and bpy.context.mode == 'EDIT_MESH'
+    bpy.ops.object.mode_set(mode='OBJECT')
+    print("PASS: test_origin_to_bounds_edit_mode (a face: Z on its normal, origin at its centre, sides along its edges; "
+          "a vertex: origin on it, rotation kept; an edge: an axis along it; nothing selected: cancelled; geometry "
+          "unchanged, back in Edit Mode)")
+
+
+def test_light_occluders_list():
+    """Light-occlusion journal decision 35: the object box's AO Occluders (renamed) and its Light Occluders section
+    (its title Scene + n listed, the list, the eyedropper, Add Selected / Remove / Clear); the operator and the
+    eyedropper edit the Light Occluders alone, the AO's Custom list untouched."""
+    objs = []
+    for name in ('LOC_A', 'LOC_B', 'LOC_C'):
+        me = bpy.data.meshes.new(name + '_MESH')
+        me.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
+        o = bpy.data.objects.new(name, me)
+        bpy.context.scene.collection.objects.link(o)
+        objs.append(o)
+    a, b, c = objs
+    try:
+        assert type(a.fss_ao_bake).bl_rna.properties['occluders'].name == 'AO Occluders'
+        for o in list(bpy.context.selected_objects):
+            o.select_set(False)
+        a.select_set(True)
+        b.select_set(True)
+        bpy.context.view_layer.objects.active = a
+        assert bpy.ops.fss.ao_bake_custom_occluders(action='ADD', which='LO') == {'FINISHED'}
+        s = a.fss_ao_bake
+        assert [r.object.name for r in s.lo_custom] == ['LOC_B'] and len(s.custom) == 0, list(s.lo_custom)
+        assert bpy.ops.fss.ao_bake_custom_occluders(action='TOGGLE', which='LO', index=0) == {'FINISHED'}
+        s.lo_pick = c  # the eyedropper adds as Add and empties itself
+        assert s.lo_pick is None
+        assert [(r.object.name, r.ignore) for r in s.lo_custom] == [('LOC_B', True), ('LOC_C', False)]
+        calls = []
+        bpy.types.FSS_PT_ao_bake.draw(SimpleNamespace(layout=_Layout(calls)), bpy.context)
+        labels = [kw.get('text') for n, _a, kw in calls if n == 'label']
+        assert 'Light Occluders: Scene + 2 listed' in labels, labels
+        assert 'FSS_UL_LightOccluders' in [a_[0] for n, a_, _kw in calls if n == 'template_list']
+        lo_ops = [kw.get('text') for n, _a, kw in calls if n == 'operator' and kw.get('text')
+                  and getattr(kw.get('_op'), 'which', None) == 'LO']
+        assert lo_ops == ['Add Selected', 'Remove', 'Clear'], lo_ops
+        assert ('lo_pick' in [a_[1] for n, a_, _kw in calls if n == 'prop' and len(a_) > 1])
+        assert bpy.ops.fss.ao_bake_custom_occluders(action='CLEAR', which='LO') == {'FINISHED'}
+        assert len(s.lo_custom) == 0 and len(s.custom) == 0
+        calls = []
+        bpy.types.FSS_PT_ao_bake.draw(SimpleNamespace(layout=_Layout(calls)), bpy.context)
+        assert 'Light Occluders: Scene' in [kw.get('text') for n, _a, kw in calls if n == 'label']
+    finally:
+        for o in objs:
+            me = o.data
+            bpy.data.objects.remove(o)
+            bpy.data.meshes.remove(me)
+    print("PASS: test_light_occluders_list (AO Occluders; Light Occluders: Add Selected, Ignore, the eyedropper, "
+          "the title Scene + 2 listed, Clear; the AO's list untouched)")
+
+
 def main():
     test_layout()
     test_draw_all()
@@ -1617,6 +2024,9 @@ def main():
     test_lod_settings_bars()
     test_add_parent()
     test_rename_meshes()
+    test_origin_to_bounds_edit_mode()
+    test_create_clickspot_edit_mode()
+    test_create_clickspot()
     test_ao_bake_unavailable()  # apply-native-copy decision 6
     test_ao_one_instance_box()  # AO bake decision 77
     test_ao_channel_toggles()  # AO bake decisions 79, 82, 84, 85 and 87
@@ -1626,6 +2036,7 @@ def main():
     test_ao_texture_target_sections()  # AO bake decisions 96 and 97
     test_ao_preview_rows()  # light-occlusion journal decision 15
     test_ao_lo_gi_rows()  # light-occlusion journal decision 16
+    test_light_occluders_list()  # light-occlusion journal decision 35
     print("ALL TESTS PASSED")
 
 

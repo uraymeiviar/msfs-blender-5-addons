@@ -21,16 +21,46 @@ repository's enabled). The light comes in through objects tagged Light Portal (t
    Most Lit, against each view's own bake (FSS_LO_BAKE_DUMP, denoise off); Most Lit never darker than any pose;
 7. staleness: the mesh, Bounces, the grey, Bounce Surfaces, LO Samples and LO Density make LO and GI stale (Mesh
    Changed, Settings Changed), a bake makes them up to date;
-8. the Preview: LO, GI Tint, LO x AO and Albedo + GI offered once their masters exist; on a plane whose UVs map one
-   preview texel to one master pixel the LO preview equals the master filtered as Apply's copy reads it (2 x 2
+8. the Preview: LO, GI Tint, the two LO and AO combinations (decision 38) and Albedo + GI offered once their masters
+   exist; on a plane whose UVs map one preview texel to one master pixel the LO preview equals the master filtered as Apply's copy reads it (2 x 2
    bilinear sub-samples) within one 16-bit step, and its difference from the master pixel itself is reported (the
-   finish line's comparison, NOT MET while the copy filters); the composites equal
+   finish line's comparison, NOT MET while the copy filters); Session 15: the live layers' images hold LO and AO as
+   their previews, and what the nodes show (baked) equals the formulas (Albedo + GI, the two LO and AO combinations,
+   x Albedo, Full Material on a stand-in .Apply AO Group, whose AO link comes back) with the sliders set after the
+   preview is shown and the layers switched without Update; the composites equal
    their formulas on the layers' previews; on, Update and off leave the node trees, the files and the datablock counts
-   as they were, no preview data left.
+   as they were, no preview data left;
+10. decisions 24 and 49 (test_flatten): Flatten LO Auto takes a moving plate's LO as White (no LO master baked;
+   LO 1 in the Preview; the AO alone in Apply's Occlusion), a static floor's as baked; Mean flattens to the master's
+   mean, Off as baked, per object, each copied again at once.
+9. decision 18 (test_own_blockers): LO's blockers are its own, not the AO's: a plane under a rig moved by a driver
+   alone (left out by the AO's rule), over a floor whose AO is Self Only, darkens the floor's LO as an ordinary plane.
+15. decision 42 (test_bake_keeps_copies): an LO and GI bake drops only the baked sets' LO and GI copies and makes
+   the Preview's copies as its last step, before it reports done and before Run's Apply.
+16. decision 47 (test_lo_poses): the LO's own pose count (LO Poses), apart from the AO's, and its grade.
+17. decision 48 (test_new_layout): what a new layout removes, predicted; Bake Them Too keeps it, Remove Them removes
+   it and the log names it.
+12. decision 37 (test_preview_kept): Preview Off keeps the copies in memory, so showing again copies nothing; a
+   setting the copy uses, a mesh edit, a Refresh, a bake and Update copy again.
+11. decision 36 (test_loss_scale): Loss Scale 50 % brightens the LO and bakes as the colours whose loss is halved with
+   their hue kept, set by hand at 100 %, within the noise; 100 % adds no setting, another value is Settings Changed.
+14. Session 34 (test_apply_occlusion, finish lines 2 to 6): Apply AO with each Occlusion combination writes, on the
+   texels with an AO and an LO value, the formula on the Preview's own LO and AO images at the same size within one
+   16-bit step; every other texel (a face with an AO master and no LO master, the background) as Occlusion AO writes
+   it, byte for byte, its object reported; other M and B values change the red as the formula says; Occlusion AO
+   again gives the AO's file back byte for byte; an LO master whose mesh changed is applied and reported; the
+   combine's time on a 4096 px target reported.
+13. LO baker journal (20261202.optix-lo-baker.md) decision 5 (test_fallback): with Baker Auto and the baker missing
+   (FSS_AO_BAKER_EXE), or the baker ending during the master (FSS_LO_BAKE_TEST_KILL_BAKER), the master bakes with
+   Cycles, LO 1 within 2 % as test_calibration's, and the log says why.
+
+The baker (LO baker journal, Session 7's step 6): baker=cycles (the default) or baker=optix, or FSS_AO_BAKE_TEST_BAKER
+(CYCLES, OPTIX): every test bakes with it, and every LO master's result must name it (FSS OptiX: no silent fallback).
+test_calibration bakes with Baker Auto under baker=optix and checks the log line of either.
 
 To run (the second Blender inherits the CPU cap):
 C:\\Users\\uray\\.claude\\tools\\cpucap\\cpucap.exe 50 G:\\e-jets-e2\\tools\\blender\\blender.exe -b --factory-startup
-    --python tests/test_lo_gi_bake.py [-- only=test_calibration,test_box]
+    --python tests/test_lo_gi_bake.py [-- only=test_calibration,test_box] [baker=optix]
 """
 
 import os
@@ -44,8 +74,14 @@ sys.path.insert(0, str(REPO_ROOT / 'tests'))
 import test_ao_bake as tb  # noqa: E402  (the deployed add-ons purged, this repository's enabled)
 from test_ao_bake import bpy, np, core, store, tags  # noqa: E402
 from fss_blender_tools import ao_bake_preview as preview  # noqa: E402
+from fss_blender_tools import ao_bake_apply as apply_mod  # noqa: E402
 
 WORK = REPO_ROOT / 'tests' / '_work' / 'lo_gi_suite'
+_baker_arg = next((a[6:] for a in sys.argv[sys.argv.index('--') + 1:] if a.startswith('baker=')), '') \
+    if '--' in sys.argv else ''
+BAKER = (_baker_arg or os.environ.get('FSS_AO_BAKE_TEST_BAKER') or 'CYCLES').upper()
+assert BAKER in ('CYCLES', 'OPTIX'), BAKER
+LO_BY = 'FSS OptiX' if BAKER == 'OPTIX' else 'Cycles'  # the baker every LO master of the suite must name
 REC709 = np.array([0.2126, 0.7152, 0.0722])
 FOUND = {}
 
@@ -65,13 +101,14 @@ def new_scene(name):
     scene = bpy.context.scene
     scene.frame_set(1)
     s = scene.fss_ao_bake
-    s.distance, s.samples, s.threads, s.baker, s.device = 0.1, 16, 12, 'CYCLES', 'CPU'
+    s.distance, s.samples, s.threads, s.baker, s.device = 0.1, 16, 12, BAKER, 'CPU'
     s.bake_ao = s.curvature = s.denoise = False
     for g in core.CHANNEL_GROUPS:
         setattr(s, f'bake_{g}', False)
     s.bake_lo = s.bake_gi = True
     s.lo_bounce, s.lo_grey, s.lo_bounces, s.lo_samples, s.lo_density = 'SURFACE', 0.21, 8, 1024, '4'
     s.shared_combine, s.occluders, s.poses, s.pose_combine = 'AVERAGE', 'SCENE', 5, 'LIGHTEST'
+    s.lo_poses = 1  # decision 47
     tags.set_mark_tags(scene, tags.LIGHT_PORTAL_PROP, ['portal'])
     tags.set_mark_tags(scene, tags.DECAL_PROP, ['decal'])
     tags.set_mark_tags(scene, tags.AO_NO_OCCLUDER_PROP, ['noocc'])
@@ -202,9 +239,9 @@ def portal_quad(name, size, location, axis='-z'):
 # Bake and read
 # ---------------------------------------------------------------------------------------------------------------------
 
-def bake(names, scope='SELECTED', env=None):
-    """The operators' bake of these objects in a hidden second Blender (env: variables for it); every result baked.
-    Returns the status."""
+def bake(names, scope='SELECTED', env=None, lo_by=None):
+    """The operators' bake of these objects in a hidden second Blender (env: variables for it); every result baked,
+    each LO master by lo_by (default the suite's baker). Returns the status."""
     tb.select(names)
     old = {}
     for k, v in (env or {}).items():
@@ -223,6 +260,9 @@ def bake(names, scope='SELECTED', env=None):
     st = store.read_status(folder)
     bad = [r for r in st['results'] if r['status'] != 'baked']
     assert not bad and st['state'] == 'done', (bad, st['state'], log_tail())
+    by = lo_by or LO_BY
+    wrong = [(r['name'], r.get('baker')) for r in st['results'] if r.get('layers') and r.get('baker') != by]
+    assert not wrong, (by, wrong, log_tail())
     tb.refresh()
     return st
 
@@ -302,7 +342,7 @@ def test_calibration():
     mat = material('BLACK', (0.0, 0.0, 0.0), image=img)
     plane('PLANE', mat, size=1.0)
     hemisphere()
-    bpy.context.scene.fss_ao_bake.baker = 'AUTO'
+    bpy.context.scene.fss_ao_bake.baker = 'AUTO' if BAKER == 'OPTIX' else 'CYCLES'
     save(blend)
     tb.refresh()
     assert store._state['excluded'].get('SKY') == store.LIGHT_PORTAL, store._state['excluded']
@@ -313,7 +353,7 @@ def test_calibration():
     assert tb.file_hash(blend) == before_blend and tb.file_hash(img_path) == before_png
     assert tb.snapshot() == snap and bpy.data.is_dirty == dirty
     log = Path(store.bake_folder(), 'bake.log').read_text(encoding='utf-8')
-    assert 'LO and GI of 1 master(s) by Cycles (FSS OptiX bakes the AO only)' in log, log_tail()
+    assert f'LO and GI of 1 master(s) by {LO_BY}:' in log, log_tail()
     r = lo_read('PLANE')
     ins = r['inside']
     lo = r['lo'][ins]
@@ -326,7 +366,8 @@ def test_calibration():
                   f"{worst * 100:.2f} %), tint channels within {tdev:.2e} of 1; {e['times']['total_s']} s")
     FOUND['9'] = ('.blend and texture file SHA-256 unchanged, datablocks, matrices, materials, images, slots and '
                   'is_dirty as before')
-    bpy.context.scene.fss_ao_bake.baker = 'CYCLES'
+    assert r['entry']['lo']['layers']['lo']['baker'] == LO_BY, r['entry']['lo']['layers']['lo']
+    bpy.context.scene.fss_ao_bake.baker = BAKER
     print(f"PASS: test_calibration ({time.time() - t0:.1f} s; {FOUND['1']}; {FOUND['9']})")
 
 
@@ -431,6 +472,68 @@ def test_colour():
                   f"R - B min {rb_g:.4f}")
     s.lo_grey, s.lo_samples = 0.21, 1024
     print(f"PASS: test_colour ({time.time() - t0:.1f} s; {FOUND['4']})")
+
+
+def test_loss_scale():
+    """Decision 36: Loss Scale 50 % brightens the LO beyond the noise and bakes as the colours whose loss is halved with
+    the hue kept (a grey 0.3 by an RGB node, a red (0.3, 0.15, 0.15) constant), set by hand at 100 %, within the noise;
+    100 % adds no setting (masters up to date), another value makes LO and GI Settings Changed."""
+    from fss_blender_tools.ao_bake_lo import loss_scaled_value
+    t0 = time.time()
+    blend = new_scene('loss_scale')
+    floor_m = material('FLOOR_M')
+    rgb = floor_m.node_tree.nodes.new('ShaderNodeRGB')
+    rgb.outputs[0].default_value = (0.3, 0.3, 0.3, 1.0)
+    p = next(n for n in floor_m.node_tree.nodes if n.type == 'BSDF_PRINCIPLED')
+    floor_m.node_tree.links.new(rgb.outputs[0], p.inputs['Base Color'])
+    wall_m = material('WALL_M', (0.3, 0.15, 0.15))
+    plane('FLOOR', floor_m, size=2.0, n=8)
+    plane('WALL', wall_m, size=2.0, location=(1.0, 0, 1.0), axis='-x', n=4)
+    hemisphere()
+    save(blend)
+    s = bpy.context.scene.fss_ao_bake
+    s.lo_samples = 256
+
+    def grades():
+        tb.refresh()
+        return store._state['items'][store._state['by_object']['FLOOR']]['lo_grades']
+    bake(['FLOOR'])
+    base = lo_read('FLOOR')
+    assert 'loss_scale' not in store.settings_dict(bpy.context.scene)['lo']
+    assert grades() == {'lo': 'UP_TO_DATE', 'gi': 'UP_TO_DATE'}, grades()
+    s.lo_loss_scale = 50.0
+    assert grades() == {'lo': 'SETTINGS', 'gi': 'SETTINGS'}, grades()
+    bake(['FLOOR'])
+    a = lo_read('FLOOR')
+    assert grades() == {'lo': 'UP_TO_DATE', 'gi': 'UP_TO_DATE'}, grades()
+    bake(['FLOOR'], env={'FSS_AO_BAKE_SEED_OFFSET': 1})
+    a2 = lo_read('FLOOR')
+    ins = a['inside'] & (a['lo'] > 0)
+    noise = np.abs(a2['lo'] - a['lo'])[ins]
+    gain = float((a['lo'] - base['lo'])[ins].mean())
+    assert gain > 10 * float(noise.mean()), (gain, float(noise.mean()))
+    want_f = loss_scaled_value((0.3, 0.3, 0.3, 1.0), 0.5)
+    want_w = loss_scaled_value((0.3, 0.15, 0.15, 1.0), 0.5)
+    assert abs(want_f[0] - 0.65) < 1e-9 and abs(sum(w * c for w, c in zip(REC709, want_w[:3])) - (1 - 0.5 * (
+        1 - (0.2126 * 0.3 + 0.7152 * 0.15 + 0.0722 * 0.15)))) < 1e-9, (want_f, want_w)
+    assert abs(want_w[1] / want_w[0] - 0.5) < 1e-9, want_w  # the hue kept
+    s.lo_loss_scale = 100.0
+    rgb.outputs[0].default_value = want_f
+    set_colour(wall_m, want_w[:3])
+    bake(['FLOOR'])
+    e = lo_read('FLOOR')
+    d = np.abs(e['lo'] - a['lo'])[ins]
+    dg = np.abs(tint(e['gi']) - tint(a['gi']))[ins]
+    ng = np.abs(tint(a2['gi']) - tint(a['gi']))[ins]
+    assert float(d.mean()) <= 1.5 * float(noise.mean()) and float(d.max()) <= 1.5 * float(noise.max()), (
+        float(d.mean()), float(noise.mean()), float(d.max()), float(noise.max()))
+    assert float(dg.mean()) <= 1.5 * float(ng.mean()), (float(dg.mean()), float(ng.mean()))
+    FOUND['loss_scale'] = (f"{int(ins.sum())} floor texels: 50 % raises the mean LO {base['lo'][ins].mean():.4f} -> "
+                           f"{a['lo'][ins].mean():.4f} (two seeds: mean |d| {noise.mean():.2e}); against the colours "
+                           f"set by hand at 100 %: |dLO| mean {d.mean():.2e} max {d.max():.2e} (seeds: max "
+                           f"{noise.max():.2e}), |d tint| mean {dg.mean():.2e} (seeds {ng.mean():.2e})")
+    s.lo_samples = 1024
+    print(f"PASS: test_loss_scale ({time.time() - t0:.1f} s; {FOUND['loss_scale']})")
 
 
 def test_left_out():
@@ -544,6 +647,7 @@ def test_copies_poses():
     mv = plane('MV', grey, size=0.2, location=(4.0, 0, 0))
     plane('PLATE', grey, size=1.2, sv=0.5, location=(4.3, 0, -0.05))  # within the AO distance: MV moves against it
     plane('CEIL3', grey, size=0.4, location=(3.95, 0, 0.12))  # over MV at the start of its path
+    mv.fss_ao_bake.lo_flatten = 'OFF'  # decision 49: Auto would take a mover's LO as White (no LO bake)
     mv.keyframe_insert('location', frame=1)
     mv.location.x = 4.6
     mv.keyframe_insert('location', frame=50)
@@ -574,13 +678,15 @@ def test_copies_poses():
         spread = float(np.abs(Y[0] - Y[1])[ok].max())
         assert d <= 5e-4 and spread > 0.05, (combine, d, spread)
         seen[combine] = f'within {d:.1e} of the views\' {combine.lower()} (views differ up to {spread:.3f})'
-    # the mover: 5 poses, Most Lit
+    # the mover: 5 LO poses (decision 47: its own LO Poses), Most Lit
     dump = WORK / 'copies_dump_mover'
     if dump.exists():
         shutil.rmtree(dump)
     env['FSS_LO_BAKE_DUMP'] = str(dump)
+    s.lo_poses = 5
+    tb.refresh()
     item = store._state['items'][store._state['by_object']['MV']]
-    assert item.get('poses') and len(item['poses']) == 5, item.get('poses')
+    assert item.get('lo_poses') and len(item['lo_poses']) == 5, item.get('lo_poses')
     bake(['MV'], env=env)
     r = lo_read('MV')
     lay = r['entry']['lo']['layers']['lo']
@@ -593,10 +699,18 @@ def test_copies_poses():
     below_any = float((lum(np.clip(E, 0.0, 1.0)) - r['lo'][None])[:, ok].max())
     spread = float((Y.max(0) - Y.min(0))[ok].max())
     assert under <= 5e-4 and below_any <= 5e-4 and spread > 0.05, (under, below_any, spread)
+    # decision 34: the plate does not move, MV moves against it (its AO's poses): its LO in one view, MV no blocker
+    item_p = store._state['items'][store._state['by_object']['PLATE']]
+    assert item_p.get('poses') and not item_p.get('mover'), (item_p.get('poses'), item_p.get('mover'))
+    del env['FSS_LO_BAKE_DUMP']
+    bake(['PLATE'], env=env)
+    lay_p = lo_read('PLATE')['entry']['lo']['layers']['lo']
+    assert lay_p['views'] == 1, lay_p
     FOUND['6'] = (f"copies (2 views): {'; '.join(f'{k}: {v}' for k, v in seen.items())}; mover {len(views)} poses: "
                   f"the master within {under:.1e} of the per-texel lightest pose, never darker than a pose by more "
-                  f"than {max(below_any, 0):.1e} (poses differ up to {spread:.3f}); views stored clipped to 0..1")
-    s.lo_samples, s.bake_gi, s.shared_combine = 1024, True, 'AVERAGE'
+                  f"than {max(below_any, 0):.1e} (poses differ up to {spread:.3f}); views stored clipped to 0..1; "
+                  f"the static plate with the AO's {len(item_p['poses'])} poses: LO in 1 view")
+    s.lo_samples, s.bake_gi, s.shared_combine, s.lo_poses = 1024, True, 'AVERAGE', 1
     print(f"PASS: test_copies_poses ({time.time() - t0:.1f} s; {FOUND['6']})")
 
 
@@ -617,8 +731,10 @@ def test_staleness():
         return store._state['items'][store._state['by_object']['P']]['lo_grades']
     assert grades() == {'lo': 'UP_TO_DATE', 'gi': 'UP_TO_DATE'}, grades()
     seen = []
-    for prop, value in (('lo_bounces', 3), ('lo_grey', 0.4), ('lo_bounce', 'GREY'), ('lo_samples', 32),
-                        ('lo_density', '2')):
+    s.lo_grey = 0.4  # decision 25: Surface Colour and every surface a colour, so the grey does not count
+    assert grades() == {'lo': 'UP_TO_DATE', 'gi': 'UP_TO_DATE'}, ('Fallback Grey', grades())
+    s.lo_grey = 0.21
+    for prop, value in (('lo_bounces', 3), ('lo_bounce', 'GREY'), ('lo_samples', 32), ('lo_density', '2')):
         keep = getattr(s, prop)
         setattr(s, prop, value)
         g = grades()
@@ -632,10 +748,89 @@ def test_staleness():
     s.lo_bounces = 3
     bake(['P'], scope='AUTO')
     assert grades() == {'lo': 'UP_TO_DATE', 'gi': 'UP_TO_DATE'}, grades()
+    plane('Q', None, size=0.3, location=(0.0, 0.0, 0.2))  # decision 25: a surface without a material bounces the grey
+    bake(['P'])
+    assert grades() == {'lo': 'UP_TO_DATE', 'gi': 'UP_TO_DATE'}, grades()
+    s.lo_grey = 0.4
+    assert grades() == {'lo': 'SETTINGS', 'gi': 'SETTINGS'}, ('Fallback Grey used', grades())
+    s.lo_grey = 0.21
+    seen.append('lo_grey (only once a surface without a colour is in the scene)')
+    s.lo_density = '1'  # decision 27: LO Density 1/1, the LO master at the AO's density
+    bake(['P'])
+    lo = store.read_index(store.bake_folder())['masters'][store._state['by_object']['P']]['lo']
+    assert lo['fraction'] == 1 and abs(lo['density'] - lo['ao_density']) < 1e-9, lo
+    assert grades() == {'lo': 'UP_TO_DATE', 'gi': 'UP_TO_DATE'}, grades()
+    s.lo_density = '4'
+    seen.append('lo_density 1/1 baked at the AO density')
     s.lo_bounces, s.lo_samples = 8, 1024
     FOUND['7'] = (f"Settings Changed by each of {', '.join(seen)} and back up to date; Mesh Changed by a moved vertex; "
                   f"Bake Selected: up to date")
     print(f"PASS: test_staleness ({time.time() - t0:.1f} s; {FOUND['7']})")
+
+
+def bake_shown(obj_name, mat_name, res, kind='EMIT'):
+    """Session 15: what the material shows, by a Cycles bake into a float Non-Color image of res px (EMIT: the flat
+    preview's emission; DIFFUSE colour: the base colour Full Material gives), 1 sample, pixel filter 0.01 px, margin
+    0; (res, res, 3) linear, the bottom row first. The scratch node, image and settings removed or restored after."""
+    mat = bpy.data.materials[mat_name]
+    nt = mat.node_tree
+    active = nt.nodes.active
+    img = bpy.data.images.new('PV_SHOWN_BAKE', res, res, alpha=False, float_buffer=True)
+    img.colorspace_settings.name = 'Non-Color'
+    node = nt.nodes.new('ShaderNodeTexImage')
+    node.image = img
+    nt.nodes.active = node
+    sc = bpy.context.scene
+    keep = (sc.render.engine, sc.cycles.samples, sc.cycles.device, sc.cycles.filter_width, sc.render.bake.margin,
+            sc.render.bake.use_clear)
+    try:
+        sc.render.engine, sc.cycles.samples, sc.cycles.device, sc.cycles.filter_width = 'CYCLES', 1, 'CPU', 0.01
+        sc.render.bake.margin, sc.render.bake.use_clear = 0, True
+        tb.select([obj_name])
+        kw = dict(type=kind, margin=0, use_clear=True)
+        if kind == 'DIFFUSE':
+            kw['pass_filter'] = {'COLOR'}
+        assert bpy.ops.object.bake(**kw) == {'FINISHED'}
+        px = np.empty(res * res * 4, np.float32)
+        img.pixels.foreach_get(px)
+    finally:
+        (sc.render.engine, sc.cycles.samples, sc.cycles.device, sc.cycles.filter_width, sc.render.bake.margin,
+         sc.render.bake.use_clear) = keep
+        nt.nodes.remove(node)
+        bpy.data.images.remove(img)
+        nt.nodes.active = active
+    return px.reshape(res, res, 4)[..., :3].astype(np.float64)
+
+
+def fake_apply_ao(mat, colour, ao=0.5):
+    """Session 15: a stand-in for the MSFS material's .Apply AO Group (inputs Color, AO, AO UV2; output Color x AO)
+    between a constant colour and the Principled BSDF's Base Color, its AO input fed by a Value node (the ORM's
+    stand-in)."""
+    g = bpy.data.node_groups.new('.Apply AO Group', 'ShaderNodeTree')
+    g.interface.new_socket('Color', in_out='INPUT', socket_type='NodeSocketColor')
+    g.interface.new_socket('AO', in_out='INPUT', socket_type='NodeSocketFloat')
+    g.interface.new_socket('AO UV2', in_out='INPUT', socket_type='NodeSocketColor')
+    g.interface.new_socket('Color', in_out='OUTPUT', socket_type='NodeSocketColor')
+    gin, gout = g.nodes.new('NodeGroupInput'), g.nodes.new('NodeGroupOutput')
+    mix = g.nodes.new('ShaderNodeMix')
+    mix.data_type, mix.blend_type = 'RGBA', 'MULTIPLY'
+    next(x for x in mix.inputs if x.identifier == 'Factor_Float').default_value = 1.0
+    g.links.new(gin.outputs[0], next(x for x in mix.inputs if x.identifier == 'A_Color'))
+    g.links.new(gin.outputs[1], next(x for x in mix.inputs if x.identifier == 'B_Color'))
+    g.links.new(next(x for x in mix.outputs if x.identifier == 'Result_Color'), gout.inputs[0])
+    nt = mat.node_tree
+    node = nt.nodes.new('ShaderNodeGroup')
+    node.node_tree = g
+    rgb = nt.nodes.new('ShaderNodeRGB')
+    rgb.outputs[0].default_value = tuple(colour) + (1.0,)
+    val = nt.nodes.new('ShaderNodeValue')
+    val.outputs[0].default_value = ao
+    p = next(n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED')
+    p.inputs['Specular IOR Level'].default_value = 0.0  # the diffuse colour bake reads the base colour itself
+    nt.links.new(rgb.outputs[0], node.inputs[0])
+    nt.links.new(val.outputs[0], node.inputs[1])
+    nt.links.new(node.outputs[0], p.inputs['Base Color'])
+    return node, val
 
 
 def test_preview():
@@ -653,24 +848,119 @@ def test_preview():
     s = bpy.context.scene.fss_ao_bake
     s.bake_ao, s.bake_albedo, s.lo_samples = True, True, 512
     tb.refresh()
-    assert not {'LO', 'GI', 'LO_AO', 'ALBEDO_GI'} & set(preview.available_layers())
+    assert not {'LO', 'GI', 'AO_LO_MIX', 'ALBEDO_GI'} & set(preview.available_layers())
     bake(['PV'])
     layers = preview.available_layers()
-    assert layers == ['AO', 'ALBEDO', 'LO', 'GI', 'LO_AO', 'ALBEDO_GI'], layers
+    lo_ao_layers = ['AO_LO_MIX', 'AO_BASE_LOM']  # Session 14; decision 38: these two
+    assert layers == ['AO', 'ALBEDO', 'LO'] + lo_ao_layers + ['GI', 'ALBEDO_GI'], layers
     assert [i[0] for i in preview.layer_items(s, bpy.context)] == layers
     # the LO preview against the master: each texel centre's point in the master
     r = lo_read('PV')
     assert (r['W'], r['H']) == (68, 68) or abs(r['entry']['lo']['density'] - 256.0) < 1e-6, (r['W'], r['H'])
     s.preview_resolution = str(RES)
+    colour = (0.6, 0.4, 0.3)
+    group, ao_value = fake_apply_ao(bpy.data.materials['PV_M'], colour)  # Session 15: for Full Material
     work_files = {str(p.relative_to(WORK)): tb.file_hash(p) for p in sorted(WORK.glob('preview*/**/*')) if p.is_file()}
     sig0 = {m.name: tb.pv_signature(m) for m in bpy.data.materials if m.node_tree}
     counts0 = tb.datablocks()
     imgs = {}
-    for layer in ('LO', 'GI', 'AO', 'ALBEDO', 'LO_AO', 'ALBEDO_GI'):
+    for layer in ['LO', 'GI', 'AO', 'ALBEDO']:
         s.preview_layer = layer
         tb.select(['PV'])
         assert bpy.ops.fss.ao_preview() == {'FINISHED'}, layer
         imgs[layer] = np.rint(tb.pv_image('PV_M', RES)[..., :3].astype(np.float64) * 65535.0)
+    # Session 16: no Update button: a layer and a resolution changed while shown are copied at once (background)
+    assert preview._state['layer'] == 'ALBEDO'
+    s.preview_layer = 'LO'
+    auto_lo = np.rint(tb.pv_image('PV_M', RES)[..., :3].astype(np.float64) * 65535.0)
+    assert preview._state['layer'] == 'LO' and np.array_equal(auto_lo, imgs['LO']), preview._state['layer']
+    s.preview_resolution = '1024'
+    assert preview._state['size'] == 1024 and tuple(bpy.data.images[preview.PREFIX + 'PV_M'].size) == (1024, 1024)
+    s.preview_resolution = str(RES)
+    assert preview._state['size'] == RES
+    ev0 = core.evaluated_triangles(bpy.data.objects['PV'], bpy.context.evaluated_depsgraph_get(), ['UVMap'])
+    own0 = core.rasterize_ids(ev0['uv']['UVMap'] * RES, RES, RES, eps=-1e-6)[0]  # texel centres inside a face
+    yy, xx = np.nonzero(own0 >= 0)
+    # Session 16: AO and LO with the checkboxes (shown as their images: the comparison for the combinations below)
+    d_aolo = {}
+    for layer, ref in (('AO', imgs['AO'][..., 0] / 65535.0), ('LO', imgs['LO'][..., 0] / 65535.0)):
+        s.preview_layer = layer  # copied at once (no Update)
+        s.preview_lo_albedo = True
+        got_alb = bake_shown('PV', 'PV_M', RES)
+        s.preview_lo_full = True
+        got_full = bake_shown('PV', 'PV_M', RES, 'DIFFUSE')
+        s.preview_lo_full = s.preview_lo_albedo = False
+        assert group.inputs[1].links[0].from_node == ao_value, ('the AO link not back', layer)
+        sm = np.zeros(ref.shape, bool)  # smooth texels of this layer, as for the combinations below
+        for ax in (0, 1):
+            d = np.abs(np.diff(ref, axis=ax))
+            sm |= np.pad(d, [(1, 0) if a == ax else (0, 0) for a in (0, 1)]) > 0.002
+            sm |= np.pad(d, [(0, 1) if a == ax else (0, 0) for a in (0, 1)]) > 0.002
+        ok = ~sm[yy, xx]
+        d_aolo[layer] = max(float(max(np.abs(g_[..., c_] - ref * colour[c_])[yy[ok], xx[ok]].max() for c_ in range(3))
+                                  * 65535.0) for g_ in (got_alb, got_full))
+    assert max(d_aolo.values()) <= 3.0, d_aolo
+    # Session 15: the live layers, their images the inputs, computed by the nodes
+    s.preview_layer = 'AO_LO_MIX'
+    tb.select(['PV'])
+    assert bpy.ops.fss.ao_preview() == {'FINISHED'}
+    inp = tb.pv_image('PV_M', RES)[..., :3].astype(np.float64)
+    d_in = max(float(np.abs(inp[..., 0] * 65535.0 - imgs['LO'][..., 0])[yy, xx].max()),
+               float(np.abs(inp[..., 1] * 65535.0 - imgs['AO'][..., 0])[yy, xx].max()))
+    assert d_in <= 0.5, d_in  # LO in red and AO in green, as the LO and AO previews
+    # the texels where the inputs are smooth: the bake's pixel filter (0.01 px) moves a sample by 0.005 px at most
+    lo_in, ao_in = inp[..., 0], inp[..., 1]
+    rough = np.zeros(lo_in.shape, bool)
+    # decision 32: M = min(1, Level x (LO / Pivot) ^ Contrast), as the sliders are set below
+    lom = np.clip(0.6 * (lo_in / 0.25) ** 0.5, 0, 1)
+    for arr in (lom, ao_in):  # what the nodes combine: the curve is steep near LO 0
+        for ax in (0, 1):
+            d = np.abs(np.diff(arr, axis=ax))
+            pad = [(0, 0), (0, 0)]
+            pad[ax] = (1, 0)
+            rough |= np.pad(d, pad) > 0.002
+            pad[ax] = (0, 1)
+            rough |= np.pad(d, pad) > 0.002
+    smooth = ~rough[yy, xx]
+    sy, sx = yy[smooth], xx[smooth]
+    # the sliders after the preview is shown: live, no Update
+    s.preview_lo_level, s.preview_lo_contrast, s.preview_lo_pivot, s.preview_lo_base = 0.6, 0.5, 0.25, 0.3
+    nodes = bpy.data.materials['PV_M'].node_tree.nodes
+    assert abs(nodes[preview.NODE_PREFIX + 'Level'].outputs[0].default_value - 0.6) < 1e-6
+    assert abs(nodes[preview.NODE_PREFIX + 'Pivot'].outputs[0].default_value - 0.25) < 1e-6
+    forms = {'AO_LO_MIX': 0.3 * ao_in + 0.7 * lom, 'AO_BASE_LOM': ao_in * (0.3 + 0.7 * lom)}  # decision 38
+    d_forms, spread = {}, {}
+    for layer in lo_ao_layers:  # each shown by switching the layer: live, no Update
+        s.preview_layer = layer
+        assert preview._state['layer'] == layer and nodes.get(preview.NODE_PREFIX + 'Result') is not None, layer
+        shown = core.srgb_encode(np.clip(bake_shown('PV', 'PV_M', RES), 0, 1))[..., 0]
+        want = np.clip(forms[layer], 0, 1)
+        d_forms[layer] = float(np.abs(shown - want)[sy, sx].max() * 65535.0)
+        spread[layer] = float(np.ptp(shown[yy, xx]) * 65535.0)  # not constant: the formulas are told apart
+    d_loao = max(d_forms.values())
+    assert d_loao <= 3.0 and all(v > 1000 for v in spread.values()), (d_forms, spread)
+    # x Albedo: the result times the colour before the AO group, flat
+    v_bao = np.clip(forms[lo_ao_layers[-1]], 0, 1)  # the layer shown last
+    s.preview_lo_albedo = True
+    shown = bake_shown('PV', 'PV_M', RES)
+    d_alb = float(max(np.abs(shown[..., c_] - v_bao * colour[c_])[sy, sx].max() for c_ in range(3)) * 65535.0)
+    # Full Material: the material's own base colour, the result as its occlusion; the group's AO link replaced
+    s.preview_lo_full = True
+    assert not group.inputs[1].links[0].from_node == ao_value, 'the AO input still fed by the material'
+    shown = bake_shown('PV', 'PV_M', RES, 'DIFFUSE')
+    d_full = float(max(np.abs(shown[..., c_] - v_bao * colour[c_])[sy, sx].max() for c_ in range(3)) * 65535.0)
+    assert d_alb <= 3.0 and d_full <= 3.0, (d_alb, d_full)
+    s.preview_lo_full = False
+    assert group.inputs[1].links[0].from_node == ao_value, 'the AO link not back'
+    s.preview_lo_albedo = False
+    s.preview_lo_level, s.preview_lo_contrast, s.preview_lo_pivot, s.preview_lo_base = 0.18, 1.0, 0.18, 0.21
+    # Albedo + GI: GI Strength live
+    s.preview_layer = 'ALBEDO_GI'
+    tb.select(['PV'])
+    assert bpy.ops.fss.ao_preview() == {'FINISHED'}
+    s.preview_gi_strength = 0.6
+    shown_agi = core.srgb_encode(np.clip(bake_shown('PV', 'PV_M', RES), 0, 1))
+    s.preview_gi_strength = 0.25
     assert bpy.ops.fss.ao_preview_update() == {'FINISHED'}
     assert bpy.ops.fss.ao_preview_off() == {'FINISHED'}
     ev = core.evaluated_triangles(bpy.data.objects['PV'], bpy.context.evaluated_depsgraph_get(), ['UVMap'])
@@ -700,15 +990,11 @@ def test_preview():
     FOUND['8 1:1'] = (f"LO preview against the master pixel: max {d_lo:.0f} steps, mean {err.mean():.1f}, "
                       f"{int((err <= 1).sum())} of {len(err)} texels within one step (NOT MET: Apply's copy filters); "
                       f"against the master filtered as the copy reads it: max {d_filt:.0f} step")
-    # the composites on the layers' previews
-    lo_, ao_ = imgs['LO'] / 65535.0, imgs['AO'] / 65535.0
-    d_loao = float(np.abs(imgs['LO_AO'] - np.rint(np.clip(lo_ * ao_, 0, 1) * 65535.0))[yy, xx].max())
     alb = core.srgb_decode(imgs['ALBEDO'] / 65535.0)
     c = tint(imgs['GI'] / 65535.0)
-    k = float(s.preview_gi_strength)
-    want = np.rint(np.clip(core.srgb_encode(alb * (1.0 + k * (c - 1.0))), 0, 1) * 65535.0)
-    d_agi = float(np.abs(imgs['ALBEDO_GI'] - want)[yy, xx].max())
-    assert d_loao <= 1.0 and d_agi <= 1.0, (d_loao, d_agi)
+    want = np.clip(core.srgb_encode(np.clip(alb * (1.0 + 0.6 * (c - 1.0)), 0, 1)), 0, 1)
+    d_agi = float(np.abs(shown_agi - want)[sy, sx].max() * 65535.0)
+    assert d_agi <= 3.0, d_agi
     # non-destructive
     assert not any(tb.pv_leftovers().values()), tb.pv_leftovers()
     assert {m_.name: tb.pv_signature(m_) for m_ in bpy.data.materials if m_.node_tree} == sig0
@@ -718,15 +1004,728 @@ def test_preview():
     assert files == work_files
     s.bake_ao, s.bake_albedo, s.lo_samples = False, False, 1024
     FOUND['8'] = (f"layers offered {layers}; {len(yy)} texel centres on master pixel centres within {frac:.1e} px; "
-                  f"LO x AO within {d_loao:.0f}, Albedo + GI "
-                  f"within {d_agi:.0f} step of their formulas; on (6 layers), Update and off: {len(sig0)} node trees, "
+                  f"a layer and a resolution changed while shown copied without Update; AO and LO x Albedo and Full Material "
+                  f"within {max(d_aolo.values()):.1f} step; inputs within {d_in:.1f} step of the LO and AO previews; the nodes, baked, on {len(sy)} smooth texels: "
+                  f"the two LO and AO combinations (M Level 0.6, Contrast 0.5, Pivot 0.25, B 0.3 set live) within "
+                  f"{d_loao:.1f}, "
+                  f"x Albedo {d_alb:.1f}, Full Material {d_full:.1f} (the AO link back after), Albedo + GI "
+                  f"(GI Strength 0.6 live) {d_agi:.1f} step of their formulas; on (6 layers), Update and off: {len(sig0)} node trees, "
                   f"{len(files)} files of the bake folder and {len(counts0)} datablock counts as before, no preview "
                   f"data left")
     print(f"PASS: test_preview ({time.time() - t0:.1f} s; {FOUND['8 1:1']}; {FOUND['8']})")
 
 
-TESTS = ('test_calibration', 'test_box', 'test_colour', 'test_left_out', 'test_copies_poses', 'test_staleness',
-         'test_preview')
+def test_own_blockers():
+    """Decisions 18 and 34: LO and GI take their own blockers, not the AO's, and a moving object blocks no light in
+    them. A plane over the floor: an ordinary blocker (the floor darker than without it, beyond the noise of two
+    seeds); under a rig moved by a driver alone (a mover; the AO's rule leaves it out too: auto-bake decision 59),
+    with the floor's AO set to Self Only: left out of the LO scene, among its movers, and the floor's LO the same as
+    without the plane; under a rig whose action sits on a muted NLA track (no animation, decision 17): a blocker
+    again, the floor's LO as with the ordinary blocker. The AO's lists are unchanged (the plane is not among the
+    floor's AO occluders)."""
+    t0 = time.time()
+    blend = new_scene('ownblockers')
+    grey = material('GREY_M', (0.2, 0.2, 0.2))
+    white = material('WHITE_M', (0.8, 0.8, 0.8))
+    floor = plane('FLOOR', grey, size=1.0, n=8)
+    hemisphere()
+    over = plane('OVER', white, size=0.4, location=(0, 0, 0.3))
+    s = bpy.context.scene.fss_ao_bake
+    s.lo_samples = 512
+
+    def floor_mean(env=None):
+        bake(['FLOOR'], env=env)
+        r = lo_read('FLOOR')
+        return float(r['lo'][r['inside']].mean())
+    save(blend)
+    over.hide_set(True)
+    m_none = floor_mean()
+    over.hide_set(False)
+    m_plain = floor_mean()
+    m_plain1 = floor_mean({'FSS_AO_BAKE_SEED_OFFSET': 1})
+    noise = abs(m_plain1 - m_plain)
+    rig = bpy.data.objects.new('RIG', None)
+    bpy.context.scene.collection.objects.link(rig)
+    over.parent = rig  # the rig at the origin: the plane stays where it is
+    fc = rig.driver_add('location', 2)
+    fc.driver.expression = '0'
+    floor.fss_ao_bake.occluders = 'SELF'
+    tb.refresh()
+    by = store._state['by_object']
+    ao_occ = store._state['items'][by['FLOOR']]['occluders']
+    assert store.is_mover(over, bpy.context.scene) and 'OVER' not in ao_occ, ao_occ  # the AO's rule as before
+    mode, lo_occ = store.lo_occluders(floor, bpy.context.scene, bpy.context.view_layer)
+    assert mode == 'SCENE' and 'OVER' not in lo_occ, (mode, lo_occ)  # decision 34: a mover blocks no light
+    assert 'OVER' in store._state['lo_scene']['movers'], store._state['lo_scene']
+    m_drv = floor_mean()
+    assert m_none - m_plain > 10 * max(noise, 1e-6), (m_none, m_plain, noise)
+    assert abs(m_drv - m_none) <= 3 * max(noise, 1e-6), (m_drv, m_none, noise)
+    # decision 35: the floor's Light Occluders add the moving plane, blocking where it stands
+    ref = floor.fss_ao_bake.lo_custom.add()
+    ref.object = over
+    tb.refresh()
+    _mode, lo_occ = store.lo_occluders(floor, bpy.context.scene, bpy.context.view_layer)
+    assert 'OVER' in lo_occ and not len(floor.fss_ao_bake.custom), lo_occ
+    assert 'OVER' not in store._state['lo_scene']['occluders']  # the scene's blockers: still left out
+    m_add = floor_mean()
+    assert abs(m_add - m_plain) <= 3 * max(noise, 1e-6), (m_add, m_plain, noise)
+    # the rig's animation on a muted NLA track: no animation (decision 17), the plane a blocker again
+    rig.driver_remove('location', 2)
+    rig.keyframe_insert('location', frame=1)
+    ad = rig.animation_data
+    track = ad.nla_tracks.new()
+    track.strips.new('RIG_ACTION', 1, ad.action)
+    ad.action = None
+    track.mute = True
+    tb.refresh()
+    assert not store.is_mover(over, bpy.context.scene), 'muted: no mover'
+    _mode, lo_occ = store.lo_occluders(floor, bpy.context.scene, bpy.context.view_layer)
+    assert 'OVER' in lo_occ and 'OVER' not in store._state['lo_scene']['movers'], lo_occ
+    m_muted = floor_mean()
+    assert abs(m_muted - m_plain) <= 3 * max(noise, 1e-6), (m_muted, m_plain, noise)
+    # decision 35: the static plane ignored by the floor's Light Occluders blocks none of its light
+    ref.ignore = True
+    tb.refresh()
+    assert 'OVER' not in store.lo_occluders(floor, bpy.context.scene, bpy.context.view_layer)[1]
+    m_ign = floor_mean()
+    assert abs(m_ign - m_none) <= 3 * max(noise, 1e-6), (m_ign, m_none, noise)
+    floor.fss_ao_bake.lo_custom.clear()
+    FOUND['own blockers'] = (f"floor mean LO without the plane {m_none:.5f}, the plane an ordinary blocker {m_plain:.5f} "
+                             f"(another seed {m_plain1:.5f}, noise {noise:.2e}); the plane under a driver-moved rig, "
+                             f"the floor's AO Self Only: left out as a mover, {m_drv:.5f} (|d| from without "
+                             f"{abs(m_drv - m_none):.2e}), not among the floor's AO occluders; under a muted track: a "
+                             f"blocker, {m_muted:.5f} (|d| from the ordinary blocker {abs(m_muted - m_plain):.2e}); Light Occluders "
+                             f"(decision 35): the moving plane added {m_add:.5f} (|d| from the ordinary blocker "
+                             f"{abs(m_add - m_plain):.2e}), the static plane ignored {m_ign:.5f} (|d| from without "
+                             f"{abs(m_ign - m_none):.2e})")
+    print(f"PASS: test_own_blockers ({time.time() - t0:.1f} s; {FOUND['own blockers']})")
+
+
+def test_preview_kept():
+    """Decision 37: Preview Off keeps each layer's copy in memory (none in the file), so Preview Selected again copies
+    nothing and shows the same pixels; a combination reuses a kept layer; Session 37: modifiers added, changed or
+    evaluated again copy nothing; a setting the copy uses, a mesh edit, a Refresh, a bake and Update copy again; only
+    the last preview's copies are kept."""
+    t0 = time.time()
+    RES = 512
+    blend = new_scene('kept')
+    mat = material('KP_M', (0.5, 0.5, 0.5), size=RES)
+    pl = plane('KP', mat, size=0.3, n=4)
+    tb.cube('KP_OCC', (0.05, 0.05, 0.05), material('KP_OCC_M', (0.5, 0.5, 0.5)), 0, size=0.05)
+    hemisphere()
+    save(blend)
+    s = bpy.context.scene.fss_ao_bake
+    s.bake_ao, s.lo_samples = True, 64
+    bake(['KP'])
+    s.preview_resolution = str(RES)
+    calls = []
+    real = apply_mod.apply_set_steps
+
+    def counted(*a, **kw):
+        calls.append(kw.get('kind'))
+        return real(*a, **kw)
+    apply_mod.apply_set_steps = counted
+    seen = []
+
+    def on(layer=None):
+        calls.clear()
+        if layer is not None:
+            s.preview_layer = layer
+        tb.select(['KP'])
+        assert bpy.ops.fss.ao_preview() == {'FINISHED'}
+        return list(calls), tb.pv_image('KP_M', RES).copy()
+
+    def off():
+        assert bpy.ops.fss.ao_preview_off() == {'FINISHED'}
+        assert not preview.present(), 'preview data left in the file'
+
+    try:
+        got, first = on('AO_LO_MIX')
+        assert sorted(got) == ['ao', 'lo'], got
+        off()
+        assert {k[1] for k in preview._copies} == {'ao', 'lo'}, preview._copies.keys()
+        got, again = on()
+        assert got == [] and np.array_equal(first, again), (got, float(np.abs(first - again).max()))
+        seen.append('off and on: no copy, the same pixels')
+        off()
+        gn = bpy.data.node_groups.new('KP_GN', 'GeometryNodeTree')  # Session 37: a modifier evaluated again
+        gn.interface.new_socket('Geometry', in_out='INPUT', socket_type='NodeSocketGeometry')
+        gn.interface.new_socket('Geometry', in_out='OUTPUT', socket_type='NodeSocketGeometry')
+        gn.links.new(gn.nodes.new('NodeGroupInput').outputs[0], gn.nodes.new('NodeGroupOutput').inputs[0])
+        mod = pl.modifiers.new('KP_GN', 'NODES')
+        mod.node_group = gn
+        sub = pl.modifiers.new('KP_SUB', 'SUBSURF')
+        bpy.context.view_layer.update()
+        sub.levels = 2  # a modifier's setting changed
+        bpy.context.view_layer.update()
+        pl.modifiers.remove(sub)
+        bpy.context.view_layer.update()
+        got, _img = on()
+        updated = []
+        bpy.app.handlers.depsgraph_update_post.append(
+            lambda _s, dg: updated.extend(u.id.name for u in dg.updates if u.is_updated_geometry))
+        try:
+            mat.node_tree.nodes.new('ShaderNodeValue')  # the material changed: the modifier runs again
+            bpy.context.view_layer.update()
+        finally:
+            bpy.app.handlers.depsgraph_update_post.pop()
+        off()
+        got2, _img = on()
+        assert got == [] and got2 == [], ('a modifier evaluated again', got, got2)
+        pl.modifiers.remove(mod)
+        bpy.data.node_groups.remove(gn)
+        bpy.context.view_layer.update()
+        off()
+        seen.append(f'modifiers added, changed, removed and a geometry-nodes one evaluated again (geometry updates '
+                    f'{sorted(set(updated))}): no copy')
+        got, again = on()
+        assert got == [], ('the modifier removed', got)
+        calls.clear()
+        s.preview_layer = 'AO'  # shown: copied at once in a background Blender, from the kept AO
+        assert calls == [] and {k[1] for k in preview._copies} == {'ao'}, (calls, preview._copies.keys())
+        seen.append('the mix to AO: no copy, the LO dropped')
+        off()
+        keep = s.soften_edges
+        s.soften_edges = not keep  # a setting the copy uses
+        got, _img = on()
+        assert got == ['ao'], got
+        off()
+        s.soften_edges = keep
+        got, _img = on()
+        assert got == ['ao'], ('the setting back', got)
+        off()
+        seen.append('a copy setting changed: copied')
+        pl.data.vertices[0].co.z += 0.001  # a mesh edit
+        pl.data.update()
+        bpy.context.view_layer.update()
+        got, _img = on()
+        assert got == ['ao'], ('mesh edit', got)
+        off()
+        seen.append('a mesh edit: copied')
+        tb.refresh()
+        got, _img = on()
+        assert got == ['ao'], ('Refresh', got)
+        seen.append('a Refresh: copied')
+        calls.clear()
+        assert bpy.ops.fss.ao_preview_update() == {'FINISHED'}
+        assert calls == ['ao'], ('Update', calls)
+        seen.append('Update: copied')
+        off()
+        bake(['KP'])
+        got, _img = on()
+        assert got == ['ao'], ('a bake', got)
+        off()
+        seen.append('a bake: copied')
+    finally:
+        apply_mod.apply_set_steps = real
+    preview.invalidate()
+    FOUND['kept'] = '; '.join(seen)
+    print(f"PASS: test_preview_kept ({time.time() - t0:.1f} s; {FOUND['kept']})")
+
+
+def test_bake_keeps_copies():
+    """Light-occlusion journal decision 42 (Session 41, finish line C1): an LO and GI bake drops only the kept copies of
+    LO and GI of the texture sets it baked; their AO copies and every copy of the other sets stay (the bake's own
+    Refresh keeps a set whose items it does not change); as its last step it makes the baked sets' copies of the
+    kinds the Preview Layer needs (a kept one not again), then reports done, then Run's Apply follows; Preview Selected
+    afterwards copies nothing. A Preview Layer without LO or GI: the step makes LO."""
+    t0 = time.time()
+    RES = 512
+    blend = new_scene('bake_kept')
+    ma, mb = material('KB_A', (0.5, 0.5, 0.5), size=RES), material('KB_B', (0.6, 0.6, 0.6), size=RES)
+    plane('KB1', ma, size=0.3, n=4)
+    plane('KB2', mb, size=0.3, n=4, location=(0.5, 0, 0))
+    tb.cube('KB_OCC', (0.05, 0.05, 0.05), material('KB_OCC_M', (0.5, 0.5, 0.5)), 0, size=0.05)
+    hemisphere()
+    save(blend)
+    s = bpy.context.scene.fss_ao_bake
+    s.bake_ao, s.lo_samples = True, 64
+    bake(['KB1', 'KB2'])
+    s.preview_resolution = str(RES)
+    calls, events = [], []
+    real_steps, real_bake_steps = apply_mod.apply_set_steps, preview.bake_steps
+    real_apply = tb.ao_bake._start_queued_apply
+
+    def counted(*a, **kw):
+        calls.append((a[1].name, kw.get('kind')))
+        return real_steps(*a, **kw)
+
+    def bake_steps(*a, **kw):
+        events.append(('copy', tb.ao_bake._state().running))
+        lines = yield from real_bake_steps(*a, **kw)
+        events.append(('copied', tb.ao_bake._state().running))
+        return lines
+
+    def queued_apply():
+        events.append(('apply', tb.ao_bake._state().running, list(tb.ao_bake._run_next['objects'] or ())))
+        tb.ao_bake._run_next['objects'] = None
+    apply_mod.apply_set_steps, preview.bake_steps = counted, bake_steps
+    tb.ao_bake._start_queued_apply = queued_apply
+    seen = []
+    try:
+        s.preview_layer = 'AO_BASE_LOM'
+        tb.select(['KB1', 'KB2'])
+        assert bpy.ops.fss.ao_preview() == {'FINISHED'}
+        assert sorted(calls) == [('KB_A', 'ao'), ('KB_A', 'lo'), ('KB_B', 'ao'), ('KB_B', 'lo')], calls
+        assert bpy.ops.fss.ao_preview_off() == {'FINISHED'}
+        before = dict(preview._copies)
+        s.bake_ao = False  # LO and GI of KB1 alone, as Run's bake with its Apply queued
+        tb.select(['KB1'])
+        calls.clear()
+        tb.ao_bake._run_next['objects'] = ['KB1']
+        assert bpy.ops.fss.ao_bake_start(scope='SELECTED', hidden=True, wait=True) == {'FINISHED'}
+        st = store.read_status(store.bake_folder())
+        assert st['state'] == 'done' and all(r['status'] == 'baked' for r in st['results']), st['results']
+        assert [r['name'] for r in st['results']] == ['KB1'], st['results']
+        assert calls == [('KB_A', 'lo')], ('the step: the LO of the baked set, its AO kept', calls)
+        keys = set(preview._copies)
+        assert keys == set(before), (sorted(keys), sorted(before))
+        for key in keys:
+            same = preview._copies[key] is before[key]
+            assert same == (key != ('KB_A', 'lo', RES)), (key, same)
+        assert [e[0] for e in events] == ['copy', 'copied', 'apply'], events
+        assert events[0][1] and events[1][1] and not events[2][1] and events[2][2] == ['KB1'], events
+        seen.append("an LO bake of KB1: its LO copy made by the bake (one copy), its AO and KB2's copies kept; the "
+                    "bake reported done after the step, then Run's Apply")
+        calls.clear()
+        tb.select(['KB1'])
+        assert bpy.ops.fss.ao_preview() == {'FINISHED'}
+        assert calls == [] and preview.present(), ('Preview Selected after the bake', calls)
+        seen.append('Preview Selected with AO x (B + (1-B) x LO*M) afterwards: no copy')
+        # the preview on during the bake: shown again from the step's copies; a layer without LO or GI: LO made
+        s.preview_layer = 'AO'
+        tb.select(['KB1'])
+        assert bpy.ops.fss.ao_preview() == {'FINISHED'}
+        calls.clear()
+        events.clear()
+        assert bpy.ops.fss.ao_bake_start(scope='SELECTED', hidden=True, wait=True) == {'FINISHED'}
+        assert calls == [('KB_A', 'lo')], ('layer AO: the step makes LO; the AO shown again from its kept copy',
+                                           calls)
+        assert preview._state['on'] and preview.present() and preview._state['layer'] == 'AO', preview._state
+        seen.append('with the AO shown during an LO bake: the step made LO, the AO shown again without a copy')
+        s.preview_layer = 'GI'  # shown: copied at once (a background Blender), only its copy kept (decision 37)
+        assert set(preview._copies) == {('KB_A', 'gi', RES)}, preview._copies.keys()
+        old_gi = preview._copies[('KB_A', 'gi', RES)]
+        calls.clear()
+        assert bpy.ops.fss.ao_bake_start(scope='SELECTED', hidden=True, wait=True) == {'FINISHED'}
+        assert calls == [('KB_A', 'gi')], ('layer GI Tint: the step makes GI, shown again without a copy', calls)
+        assert set(preview._copies) == {('KB_A', 'gi', RES)} and preview._copies[('KB_A', 'gi', RES)] is not old_gi
+        assert preview._state['on'] and preview._state['layer'] == 'GI', preview._state
+        seen.append('with GI Tint shown: the step made GI, shown again without another copy')
+    finally:
+        apply_mod.apply_set_steps, preview.bake_steps = real_steps, real_bake_steps
+        tb.ao_bake._start_queued_apply = real_apply
+        tb.ao_bake._run_next['objects'] = None
+        s.bake_ao = True
+        bpy.ops.fss.ao_preview_off()
+    preview.invalidate()
+    FOUND['42'] = '; '.join(seen)
+    print(f"PASS: test_bake_keeps_copies ({time.time() - t0:.1f} s; {FOUND['42']})")
+
+
+def test_flatten():
+    """Decisions 24 and 49: how a moving object's LO is used. Flatten LO Auto: the moving plate White (no LO or GI
+    bake for it; LO 1 in the Preview, red 2 marking it; the AO alone in Apply's Occlusion), the static floor as baked;
+    Mean: the plate's master's mean on every texel; Off: as baked; Mean on the floor flattens it, each copied again at
+    once (no Update). A floor and a plate moving over it, a cube shading part of both, one texture set."""
+    t0 = time.time()
+    RES = 512
+    blend = new_scene('flatten')
+    mat = material('FL_M', (0.5, 0.5, 0.5), size=RES)
+    floor = plane('FL_FLOOR', mat, size=0.6, n=8, uv_rect=(0.05, 0.05, 0.45, 0.45))
+    plate = plane('FL_PLATE', mat, size=0.3, n=8, location=(0.0, 0.0, 0.08), uv_rect=(0.55, 0.55, 0.95, 0.95))
+    tb.cube('FL_OCC', (0.1, 0.1, 0.16), material('FL_OCC_M', (0.5, 0.5, 0.5)), 0, size=0.1)
+    hemisphere()
+    plate.keyframe_insert('location', index=0, frame=0)
+    plate.location.x = 0.02
+    plate.keyframe_insert('location', index=0, frame=100)
+    plate.location.x = 0.0
+    bpy.context.scene.frame_set(1)
+    s = bpy.context.scene.fss_ao_bake
+    keep = dict(output_folder=s.output_folder, apply_occlusion=s.apply_occlusion, lo_samples=s.lo_samples,
+                poses=s.poses, bake_ao=s.bake_ao)
+    out = WORK / 'flatten_out'
+    if out.exists():
+        shutil.rmtree(out)
+    s.output_folder, s.lo_samples, s.poses, s.bake_ao = str(out), 256, 1, True
+    save(blend)
+    found = {}
+    try:
+        bake(['FL_FLOOR', 'FL_PLATE'])
+        scene = bpy.context.scene
+        assert store.lo_flatten(plate, scene) == 'WHITE' and store.lo_flatten(floor, scene) is None
+        items = store._state['items']
+        grades = {n: items[store._state['by_object'][n]].get('lo_grades') for n in ('FL_FLOOR', 'FL_PLATE')}
+        assert grades['FL_PLATE'] == {'lo': 'WHITE', 'gi': 'WHITE'} and grades['FL_FLOOR']['lo'] == 'UP_TO_DATE', \
+            grades
+        entry, stem = entry_of('FL_PLATE')
+        assert not os.path.isfile(core.lo_paths(store.bake_folder(), stem, 'lo')[0]), 'an LO master for White'
+        assert not (entry or {}).get('layers', {}).get('lo'), entry
+        found['bake'] = 'Auto: the moving plate White, no LO master baked for it, the floor baked'
+        dg = bpy.context.evaluated_depsgraph_get()
+
+        def texels(obj):
+            ev = core.evaluated_triangles(obj, dg, ['UVMap'])
+            own = core.rasterize_ids(ev['uv']['UVMap'] * RES, RES, RES, eps=-1e-6)[0]
+            return np.nonzero(own >= 0)
+
+        t_floor, t_plate = texels(floor), texels(plate)
+
+        def shown():
+            img = tb.pv_image('FL_M', RES)[..., 0].astype(np.float64) * 65535.0
+            return img[t_floor], img[t_plate]
+        s.preview_layer, s.preview_resolution = 'LO', str(RES)
+        tb.select(['FL_FLOOR', 'FL_PLATE'])
+        assert bpy.ops.fss.ao_preview() == {'FINISHED'}
+        f_auto, p_auto = shown()
+        assert np.all(p_auto == 2.0 * 65535.0), (p_auto.min(), p_auto.max())  # decision 49: White's marker
+        assert np.ptp(f_auto) > 1000 and f_auto.max() <= 65535.0, np.ptp(f_auto)  # the floor as baked
+        lit = bake_shown('FL_PLATE', 'FL_M', RES)[..., 0]  # what the material shows: LO 1 on the plate
+        assert np.abs(lit[t_plate] - 1.0).max() <= 1e-3, (lit[t_plate].min(), lit[t_plate].max())
+        found['preview'] = (f"the Preview's LO: the plate {lit[t_plate].min():.4f} to {lit[t_plate].max():.4f} "
+                            f"shown, the floor as baked (spread {np.ptp(f_auto):.0f})")
+        s.preview_layer = 'AO_LO_MIX'  # the combination: the AO alone on the plate
+        inp = tb.pv_image('FL_M', RES)[..., :2].astype(np.float64)
+        assert np.all(inp[..., 0][t_plate] == 2.0), 'the marker in the composite'
+        mix = core.srgb_encode(np.clip(bake_shown('FL_PLATE', 'FL_M', RES), 0, 1))[..., 0]  # as test_preview
+        d_mix = float(np.abs(mix[t_plate] - inp[..., 1][t_plate]).max())
+        assert d_mix <= 2e-3 and inp[..., 1][t_plate].min() < 0.95, (d_mix, inp[..., 1][t_plate].min())
+        found['preview'] += f"; B x AO + (1 - B) x LO*M: the plate's AO alone (within {d_mix:.1e})"
+        assert bpy.ops.fss.ao_preview_off() == {'FINISHED'}
+
+        def applied(formula, name):
+            s.apply_occlusion = formula
+            rep_ = tb.apply_set('FL_M', file_name=name)
+            return tb.read(str(out / name))[0][..., 0].astype(np.int64), rep_
+        ao0, _r = applied('AO', 'fl_ao.png')
+        red, rep_ = applied('AO_LO_MIX', 'fl_mix.png')
+        on_plate, on_floor = tb.faces_mask('FL_PLATE', RES, RES), tb.faces_mask('FL_FLOOR', RES, RES)
+        assert np.array_equal(red[on_plate], ao0[on_plate]), 'the White plate is not the AO alone'
+        assert ao0[on_plate].min() < 60000, ao0[on_plate].min()  # the plate has an AO (the cube's shade)
+        moved = int(np.count_nonzero(red[on_floor] != ao0[on_floor]))
+        assert moved > 1000, (moved, rep_['occlusion'])  # the floor's LO used
+        occ = rep_['occlusion']
+        assert occ['lo_white'] == ['FL_PLATE'] and not occ['lo_missing'], occ
+        assert '  the AO alone (Flatten LO White): FL_PLATE' in apply_mod.report_lines(rep_)
+        found['apply'] = (f"Apply AO with AO x B + (1 - B) x LO*M: the plate's {int(on_plate.sum())} texels the AO "
+                          f"alone, {moved} of the floor's changed by its LO")
+        # Mean: the plate's LO baked, then its mean on every texel
+        plate.fss_ao_bake.lo_flatten = 'ON'
+        tb.refresh()
+        lo_now = store._state['items'][store._state['by_object']['FL_PLATE']]['lo_grades']
+        assert lo_now['lo'] == 'MISSING', lo_now
+        bake(['FL_PLATE'])
+        assert bpy.ops.fss.ao_preview() == {'FINISHED'}
+        _f, p_mean = shown()
+        mean = apply_mod.lo_mean(store.bake_folder(), store._state['by_object']['FL_PLATE']) * 65535.0
+        assert np.ptp(p_mean) <= 1.0 and abs(float(p_mean.mean()) - mean) <= 1.0, (np.ptp(p_mean), p_mean.mean(),
+                                                                                   mean)
+        plate.fss_ao_bake.lo_flatten = 'OFF'  # copied again at once
+        _f, p_off = shown()
+        assert np.ptp(p_off) > 1000, np.ptp(p_off)
+        floor.fss_ao_bake.lo_flatten = 'ON'
+        f_on, _p = shown()
+        assert np.ptp(f_on) <= 1.0, np.ptp(f_on)
+        assert bpy.ops.fss.ao_preview_off() == {'FINISHED'}
+        found['mean'] = (f"Mean: the plate flat at its mean LO {mean / 65535.0:.4f}; Off: its spread "
+                         f"{np.ptp(p_off):.0f}; Mean on the floor: its spread {np.ptp(f_on):.0f}; each copied at once")
+    finally:
+        plate.fss_ao_bake.lo_flatten = floor.fss_ao_bake.lo_flatten = 'AUTO'
+        for k, v in keep.items():
+            setattr(s, k, v)
+    FOUND['flatten'] = '; '.join(found.values())
+    print(f"PASS: test_flatten ({time.time() - t0:.1f} s; {FOUND['flatten']})")
+
+
+def test_fallback():
+    """LO baker journal decision 5 with the OptiX baker journal's decision 22: Baker Auto, the baker missing or ending
+    during the master: Cycles bakes it, LO 1 within 2 % under the hemisphere, the log says why."""
+    t0 = time.time()
+    blend = new_scene('fallback')
+    plane('PLANE', material('BLACK', (0.0, 0.0, 0.0)), size=1.0)
+    hemisphere()
+    s = bpy.context.scene.fss_ao_bake
+    s.baker = 'AUTO'
+    s.lo_samples = 256
+    save(blend)
+    tb.refresh()
+    seen = []
+    missing = str(WORK / 'no_such_baker' / 'aobaker.exe')
+    for case, env, why in (('missing', {'FSS_AO_BAKER_EXE': missing},
+                            'LO and GI of 1 master(s) by Cycles (FSS OptiX cannot run here: FSS OptiX is not installed'),
+                           ('killed', {'FSS_LO_BAKE_TEST_KILL_BAKER': '1'}, 'FSS OptiX failed (PLANE, tile 1 of 1')):
+        bake(['PLANE'], env=env, lo_by='Cycles')
+        log = Path(store.bake_folder(), 'bake.log').read_text(encoding='utf-8')
+        assert why in log, (case, log_tail())
+        if case == 'killed':
+            assert 'LO and GI of 1 master(s) by FSS OptiX' in log and 'Cycles from here on' in log, log_tail()
+        r = lo_read('PLANE')
+        lo = r['lo'][r['inside']]
+        worst = float(np.abs(lo - 1.0).max())
+        assert worst <= 0.02, (case, worst)
+        lay = r['entry']['lo']['layers']['lo']
+        assert lay['baker'] == 'Cycles' and lay['baker_why'], lay
+        seen.append(f"{case}: by Cycles, LO within {worst * 100:.2f} % of 1, why: {lay['baker_why'][:80]}")
+    s.baker, s.lo_samples = BAKER, 1024
+    FOUND['13'] = '; '.join(seen)
+    print(f"PASS: test_fallback ({time.time() - t0:.1f} s; {FOUND['13']})")
+
+
+def occlusion_numpy(ao, lo, formula, level, contrast, pivot, base):
+    """Session 34: the Preview's formula (ao_bake_preview.build's nodes) on 16-bit values, quantized as Apply."""
+    a, lo_ = ao.astype(np.float64) / 65535.0, lo.astype(np.float64) / 65535.0
+    m = np.minimum(np.maximum(level * np.power(lo_ / pivot, contrast), 0.0), 1.0)  # decision 32
+    v = base * a + (1.0 - base) * m if formula == 'AO_LO_MIX' else a * (base + (1.0 - base) * m)  # decision 38
+    return np.rint(np.clip(v, 0.0, 1.0) * 65535.0)
+
+
+def test_apply_occlusion():
+    """Session 34, finish lines 2 to 6: Apply AO's Occlusion (decision 39). A plane with AO and LO masters and a plane
+    with an AO master only, one texture set; Apply into a separate greyscale file at the Preview's size."""
+    t0 = time.time()
+    RES = 512
+    blend = new_scene('occlusion')
+    mat = material('OC_M', (0.5, 0.5, 0.5), size=RES)
+    rect = (100.5 / RES, 100.5 / RES, 164.5 / RES, 164.5 / RES)  # test_preview's plane
+    pl = plane('OC', mat, size=0.25, n=4, uv_rect=rect)
+    plane('OC_AO', mat, size=0.25, n=4, location=(2.0, 0.0, 0.0),
+          uv_rect=(300.5 / RES, 300.5 / RES, 364.5 / RES, 364.5 / RES))
+    tb.cube('OC_OCC', (0.09, 0.09, 0.0), material('OC_OCC_M', (0.5, 0.5, 0.5)), 0, size=0.06)
+    tb.cube('OC_OCC2', (2.09, 0.09, 0.0), bpy.data.materials['OC_OCC_M'], 0, size=0.06)
+    hemisphere()
+    save(blend)
+    s = bpy.context.scene.fss_ao_bake
+    keep = dict(output_folder=s.output_folder, lo_samples=s.lo_samples, apply_occlusion=s.apply_occlusion,
+                **{k: getattr(s, k) for k in ('preview_lo_level', 'preview_lo_contrast', 'preview_lo_pivot',
+                                              'preview_lo_base')})
+    out = WORK / 'occlusion_out'
+    if out.exists():
+        shutil.rmtree(out)
+    s.output_folder, s.lo_samples, s.bake_ao = str(out), 256, True
+    s.bake_lo = s.bake_gi = False
+    bake(['OC_AO'])  # the AO alone: no LO master
+    s.bake_lo = True
+    bake(['OC'])
+    items = store._state['items']
+    lo_of = {n: (items[store._state['by_object'][n]].get('lo_grades') or {}).get('lo', 'MISSING')
+             for n in ('OC', 'OC_AO')}
+    assert lo_of == {'OC': 'UP_TO_DATE', 'OC_AO': 'MISSING'}, lo_of
+    found = {}
+    try:
+        def applied(formula, name, **kw):
+            s.apply_occlusion = formula
+            rep_ = tb.apply_set('OC_M', file_name=name, **kw)
+            path = out / name
+            return tb.read(str(path))[0][..., 0].astype(np.int64), rep_, tb.file_hash(path)
+
+        ao0, rep0, hash0 = applied('AO', 'occ_ao.png')
+        assert 'occlusion' not in rep0, rep0
+        # the Preview's own inputs at the same size (test_preview's way): LO in red, AO in green
+        s.preview_resolution, s.preview_layer = str(RES), 'AO_LO_MIX'
+        tb.select(['OC', 'OC_AO'])
+        assert bpy.ops.fss.ao_preview() == {'FINISHED'}
+        inp = np.rint(tb.pv_image('OC_M', RES)[..., :3].astype(np.float64) * 65535.0)
+        assert bpy.ops.fss.ao_preview_off() == {'FINISHED'}
+        pv_lo, pv_ao = inp[..., 0], inp[..., 1]
+        # the texels with an AO value and an LO value: the copies' written masks at that size
+        masks = {}
+        for kind in ('ao', 'lo'):
+            t_ = apply_mod.PreviewTarget(mat, kind, RES)
+            r_ = apply_mod._finish(apply_mod.apply_set_steps(bpy.context, mat, kind=kind, target=t_))
+            assert not r_.get('error'), r_
+            masks[kind] = t_.written
+        both = masks['ao'] & masks['lo']
+        on_ao = tb.faces_mask('OC_AO', RES, RES)
+        assert both.sum() > 3000 and on_ao.sum() > 3000 and not (both & on_ao).any(), (both.sum(), on_ao.sum())
+        assert np.array_equal(pv_ao[masks['ao']], ao0[masks['ao']]), 'the Preview AO is not the AO file'
+        # M under 1 on most texels (the plane is mostly in full light: M 1 there gives the AO back), and the defaults
+        sets = (('AO_LO_MIX', (0.5, 0.5, 1.0, 0.3)), ('AO_BASE_LOM', (0.4, 1.0, 1.0, 0.3)),
+                ('AO_LO_MIX', (0.18, 1.0, 0.18, 0.21)), ('AO_BASE_LOM', (0.3, 2.0, 1.0, 0.6)))
+        reds = []
+        for k, (formula, (lv, ct, pv, b)) in enumerate(sets):
+            s.preview_lo_level, s.preview_lo_contrast, s.preview_lo_pivot, s.preview_lo_base = lv, ct, pv, b
+            f32 = [float(np.float32(x)) for x in (lv, ct, pv, b)]  # the properties are float32
+            red, rep_, _h = applied(formula, f'occ_{k}.png')
+            occ = rep_['occlusion']
+            assert occ['formula'] == formula and [occ[n] for n in ('level', 'contrast', 'pivot', 'base')] == [
+                round(x, 4) for x in f32], occ
+            assert occ['px'] == int(both.sum()) and occ['lo_missing'] == [('OC_AO', 'missing')], occ
+            lines = apply_mod.report_lines(rep_)
+            assert any(apply_mod.OCCLUSION_NAMES[formula] in ln for ln in lines), lines
+            assert '  no LO, the AO alone: OC_AO (missing)' in lines, lines
+            want = occlusion_numpy(pv_ao, pv_lo, formula, *f32)
+            d3 = float(np.abs(red - want)[both].max())  # finish line 3
+            assert d3 <= 1.0, (formula, d3)
+            assert np.array_equal(red[~both], ao0[~both]), 'texels without an LO value changed'  # finish line 4
+            moved = int(np.count_nonzero(red[both] != ao0[both]))
+            expect = int(np.count_nonzero(want[both] != ao0[both]))  # where the formula gives other than the AO
+            assert moved > 100 and abs(moved - expect) <= 0.01 * both.sum(), (formula, moved, expect)
+            reds.append(red)
+            found[f'{k}'] = (f"{formula} Level {lv:g} Contrast {ct:g} Pivot {pv:g} B {b:g}: at most {d3:.0f} step "
+                             f"from the formula on {int(both.sum())} texels, {moved} differ from the AO (the formula: "
+                             f"{expect})")
+        # finish line 5: other values and the formula change the red as the formula says (each checked above)
+        changed = [int(np.count_nonzero(reds[i][both] != reds[j][both])) for i, j in ((0, 1), (0, 2), (1, 3))]
+        assert all(c > 100 for c in changed), changed
+        found['changed'] = f'texels changed between the sets: {changed}'
+        red, rep_, hash1 = applied('AO', 'occ_ao.png')
+        assert hash1 == hash0 and np.array_equal(red, ao0) and 'occlusion' not in rep_, 'Occlusion AO again'
+        found['again'] = 'Occlusion AO again: the AO file byte for byte'
+        # an LO master whose mesh changed: applied, reported (decision 85's rule)
+        s.preview_lo_level, s.preview_lo_contrast, s.preview_lo_pivot, s.preview_lo_base = 0.6, 0.5, 0.25, 0.3
+        pl.data.vertices[0].co.z += 0.001
+        pl.data.update()
+        tb.refresh()
+        _red, rep_s, _h = applied('AO_LO_MIX', 'occ_stale.png')
+        assert rep_s['occlusion']['lo_stale'] == ['OC'] and rep_s['occlusion']['px'] == int(both.sum()), rep_s
+        assert '  LO: mesh changed since its bake, applied anyway: OC' in apply_mod.report_lines(rep_s)
+        found['stale'] = 'an LO master of another mesh: applied, reported'
+        pl.data.vertices[0].co.z -= 0.001
+        pl.data.update()
+        tb.refresh()
+        # finish line 6: the combine's time on a 4096 px target (a measurement)
+        _red, rep_4k, _h = applied('AO_BASE_LOM', 'occ_4096.png', resolution='4096')
+        o4 = rep_4k['occlusion']
+        assert rep_4k['size'] == [4096, 4096], rep_4k['size']
+        found['4096'] = (f"4096 px: the combine {o4['seconds']:.3f} s, the LO copy {o4['lo_seconds']} s, the whole "
+                         f"Apply {rep_4k['seconds']} s")
+    finally:
+        for k, v in keep.items():
+            setattr(s, k, v)
+        s.bake_gi = True
+    FOUND['14'] = '; '.join(found.values())
+    print(f"PASS: test_apply_occlusion ({time.time() - t0:.1f} s; {FOUND['14']})")
+
+
+def test_lo_poses():
+    """Decision 47: the LO's own pose count. A mover with AO Poses 4 and the scene's LO Poses 1 bakes its LO in one
+    view (its AO's item keeps 4 poses); its own LO Poses 3 makes the LO Settings Changed, a bake makes it 3 views (Most
+    Lit, the frames stored) and up to date; the AO Poses do not touch the LO's grade; an LO master baked before
+    decision 47 (no frames stored) is up to date only when it was one pose and one is wanted."""
+    t0 = time.time()
+    blend = new_scene('lo_poses')
+    grey = material('GREY_M', (0.5, 0.5, 0.5))
+    mv = plane('MV', grey, size=0.2, location=(0.0, 0, 0))
+    plane('PLATE', grey, size=1.2, sv=0.5, location=(0.3, 0, -0.05))  # MV moves against it: the AO's poses
+    plane('CEIL', grey, size=0.4, location=(-0.05, 0, 0.12))  # over MV at the start of its path
+    mv.fss_ao_bake.lo_flatten = 'OFF'  # decision 49: Auto would take a mover's LO as White (no LO bake)
+    mv.keyframe_insert('location', frame=1)
+    mv.location.x = 0.6
+    mv.keyframe_insert('location', frame=50)
+    bpy.context.scene.frame_set(1)
+    hemisphere()
+    save(blend)
+    s = bpy.context.scene.fss_ao_bake
+    s.lo_samples, s.bake_gi, s.poses = 64, False, 4
+    tb.refresh()
+
+    def item():
+        return store._state['items'][store._state['by_object']['MV']]
+
+    def grade():
+        tb.refresh()
+        return item()['lo_grades']['lo']
+    assert item().get('mover') and len(item().get('poses') or ()) == 4 and item().get('lo_poses') is None, (
+        item().get('poses'), item().get('lo_poses'))
+    bake(['MV'])
+    lay = entry_of('MV')[0]['lo']['layers']['lo']
+    assert lay['views'] == 1 and not lay['most_lit'] and lay['poses'] is None, lay
+    assert grade() == 'UP_TO_DATE', grade()
+    mv.fss_ao_bake.lo_poses = 3
+    assert grade() == 'SETTINGS', grade()
+    frames = list(item()['lo_poses'])
+    assert len(frames) == 3, frames
+    bake(['MV'])
+    lay = entry_of('MV')[0]['lo']['layers']['lo']
+    assert lay['views'] == 3 and lay['most_lit'] and lay['poses'] == [frames], lay
+    assert grade() == 'UP_TO_DATE', grade()
+    s.poses = 6  # the AO's poses: the LO stays up to date
+    g6 = grade()
+    assert len(item()['poses']) == 6 and g6 == 'UP_TO_DATE', (item()['poses'], g6)
+    # an LO master of before decision 47: no frames stored
+    folder = store.bake_folder()
+    path = Path(folder, 'index.json')
+    import json
+    raw = json.loads(path.read_text(encoding='utf-8'))
+    stem = store._state['by_object']['MV']
+    del raw['masters'][stem]['lo']['layers']['lo']['poses']
+    path.write_text(json.dumps(raw), encoding='utf-8')
+    old_multi = grade()  # baked in 3 poses, 3 wanted: frames unknown, so Settings Changed
+    mv.fss_ao_bake.lo_poses = 0
+    raw['masters'][stem]['lo']['layers']['lo']['most_lit'] = False
+    path.write_text(json.dumps(raw), encoding='utf-8')
+    old_one = grade()  # one pose baked (not Most Lit), one wanted
+    raw['masters'][stem]['lo']['layers']['lo']['most_lit'] = True
+    path.write_text(json.dumps(raw), encoding='utf-8')
+    old_most = grade()  # several poses baked, one wanted
+    assert (old_multi, old_one, old_most) == ('SETTINGS', 'UP_TO_DATE', 'SETTINGS'), (old_multi, old_one, old_most)
+    s.lo_samples, s.bake_gi, s.poses = 1024, True, 5
+    FOUND['16'] = (f"AO Poses 4 and LO Poses 1: LO in 1 view; the object's LO Poses 3: Settings Changed, then 3 views "
+                   f"(frames {frames}) up to date; AO Poses 6: LO still up to date; an entry without frames: "
+                   f"{old_multi.lower()} (several poses wanted), {old_one.lower()} (one baked, one wanted), "
+                   f"{old_most.lower()} (several baked, one wanted)")
+    print(f"PASS: test_lo_poses ({time.time() - t0:.1f} s; {FOUND['16']})")
+
+
+def test_new_layout():
+    """Decision 48: a bake that gives a master whose mesh changed a new layout. The losses predicted (the layers on
+    disk the bake does not bake again); Bake Them Too keeps every layer, in the new layout; Remove Them (a script's
+    default, decision 81) removes them and the log names them."""
+    t0 = time.time()
+    blend = new_scene('new_layout')
+    grey = material('GREY_M', (0.5, 0.5, 0.5))
+    p = plane('P', grey, size=0.5, n=4)
+    plane('W', grey, size=0.5, location=(0, 0.3, 0.2), axis='-y')
+    save(blend)
+    s = bpy.context.scene.fss_ao_bake
+    s.bake_lo = s.bake_gi = False
+    s.bake_ao, s.curvature = True, True
+    bake(['P'])
+    folder = store.bake_folder()
+    stem = store._state['by_object']['P']
+
+    def have():
+        out = [g for g in ('ao', 'curv') if Path(core.image_paths(folder, stem, g)[0]).is_file()]
+        return out + [g for g in core.CHANNEL_GROUPS if all(Path(q).is_file() for q in core.channel_paths(folder,
+                                                                                                          stem, g))]
+    assert have() == ['ao', 'curv'], have()
+    s.bake_ao, s.curvature, s.bake_albedo = False, False, True
+    tb.refresh()
+    assert store.layout_losses({stem: (False, False, False)}, {stem: ['albedo']}) == {}, 'the same mesh: no loss'
+    p.data.vertices[0].co.z += 0.02
+    p.data.update()
+    tb.refresh()
+    losses = store.layout_losses({stem: (False, False, False)}, {stem: ['albedo']})
+    assert losses == {stem: ['ao', 'curv']}, losses
+    assert store.layout_losses({stem: (True, True, False)}, {stem: ['albedo']}) == {}, 'everything baked: no loss'
+    tb.select(['P'])
+    res = bpy.ops.fss.ao_bake_start(scope='SELECTED', hidden=True, wait=True, lost_layers='BAKE')
+    assert res == {'FINISHED'}, res
+    tb.refresh()
+    kept = have()
+    entry = entry_of('P')[0]
+    assert kept == ['ao', 'curv', 'albedo'] and entry['mesh_hash'] == store._state['items'][stem]['mesh_hash'], (
+        kept, log_tail())
+    p.data.vertices[0].co.z += 0.02
+    p.data.update()
+    tb.refresh()
+    tb.select(['P'])
+    res = bpy.ops.fss.ao_bake_start(scope='SELECTED', hidden=True, wait=True)  # a script: Remove Them
+    assert res == {'FINISHED'}, res
+    tb.refresh()
+    removed = have()
+    said = [ln for ln in log_tail(60).splitlines() if 'a new layout (the mesh changed)' in ln]
+    assert removed == ['albedo'] and said and 'AO, Curvature of the old one removed' in said[-1], (removed, said)
+    s.bake_albedo = False
+    s.bake_lo = s.bake_gi = True
+    FOUND['17'] = (f"mesh changed, Albedo alone: AO and Curvature would be lost; Bake Them Too: {', '.join(kept)} "
+                   f"in the new layout; Remove Them: {', '.join(removed)} left, the log: '{said[-1].strip()}'")
+    print(f"PASS: test_new_layout ({time.time() - t0:.1f} s; {FOUND['17']})")
+
+
+TESTS = ('test_calibration', 'test_box', 'test_colour', 'test_left_out', 'test_own_blockers', 'test_copies_poses',
+         'test_staleness', 'test_preview', 'test_flatten', 'test_loss_scale', 'test_preview_kept', 'test_fallback',
+         'test_apply_occlusion', 'test_bake_keeps_copies', 'test_lo_poses', 'test_new_layout')
 
 if __name__ == '__main__':
     t0 = time.time()
@@ -736,4 +1735,4 @@ if __name__ == '__main__':
     for name in names:
         globals()[name]()
     print('LO GI BAKE: ' + '; '.join(f'{k}: {v}' for k, v in FOUND.items()))
-    print(f"{'SELECTED ' if names != TESTS else ''}LO GI BAKE TESTS PASSED ({time.time() - t0:.1f} s)")
+    print(f"{'SELECTED ' if names != TESTS else ''}LO GI BAKE TESTS PASSED with {LO_BY} ({time.time() - t0:.1f} s)")

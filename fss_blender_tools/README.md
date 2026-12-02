@@ -222,7 +222,16 @@ that bake does not bake.
 3. **Apply** (`ao_bake_apply.py`, through Run): per texture set and ticked channel, `ao_bake_core.copy_master` in the
    C++ DLL (`ao_bake_copy.py`, `lib/ao_copy/`, source `native/ao_copy/`), with padding (decision 78: beyond a fold
    over 30 degrees the padding continues its own face), Soften and the per-object rule; a channel whose mesh changed
-   is applied anyway, with a warning (decisions 73, 85); faces without a master keep their pixels.
+   is applied anyway, with a warning (decisions 73, 85); faces without a master keep their pixels. Each master's
+   whole copy, its bands, Soften's folds and candidate edges and the padding's hinge included, is one DLL call
+   (`fss_ao_copy_run`, light-occlusion journal decision 46); the masters are copied on several worker threads at
+   once and written in their order (decision 44). Apply AO's
+   **Occlusion** (light-occlusion journal decisions 38 and 39, `fss_ao_bake.apply_occlusion`): AO, or one of the
+   Preview's two LO and AO combinations (B x AO + (1 - B) x LO\*M, AO x (B + (1 - B) x LO\*M)) with the Preview's M
+   Level, Contrast, Pivot and B; then the LO is copied first at the target's size into an in-memory `PreviewTarget`
+   (with Flatten LO), the AO as always, and the combination (`fss_ao_occlusion` in the DLL, the Preview nodes'
+   arithmetic) is written where the AO goes; texels without an LO value keep the AO, and the report names the
+   formula, the values and the objects whose LO was missing, stale or flattened. GI is not written.
 4. **Fetch** (`fss.ao_fetch_vertex_color`, in `ao_bake_apply.py`): the masters read at every face corner into the
    colour attribute named by Read (decisions 93, 94).
 

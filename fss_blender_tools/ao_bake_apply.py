@@ -33,13 +33,21 @@ follow the AO's Target, folder, resolution and padding.
 Preview (light-occlusion journal decision 15; ao_bake_preview): the same copy (apply_set_steps with a PreviewTarget)
 into rows kept in memory, as a new separate file of the preview's size would hold them; no file is opened.
 
+Occlusion (light-occlusion journal decisions 38 and 39, Session 34): with the scene's Apply Occlusion one of the
+Preview's two LO and AO combinations, Apply AO writes that combination where it writes the AO: the LO copied at the
+target's size into a PreviewTarget, the AO as always, combined per texel in C++ (ao_bake_copy.occlusion) with the
+Preview's M Level, Contrast, Pivot and B. Texels without an LO value keep the AO; the report names the formula, the
+values and the objects whose LO was missing, stale or flattened. GI is not written.
+
 Fetch (decisions 93, 94; fetch_vertex_color): the other way, a master read at every face corner of the selected
 objects into the colour attribute the vertex colour sources read; the masters are only read.
 """
 
 import os
 import shutil
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, wait
 
 import bpy
 import numpy as np
@@ -427,18 +435,22 @@ class PreviewTarget:
     new separate file of this size, kept in memory (`rows`, uint16 (H, W, C), the top first) instead of a file; no
     file is opened. The AO and the curvature as a greyscale file (R = G = B, white or flat where nothing is written);
     a channel as its new separate file (albedo and emissive RGB, without the albedo's alpha; roughness and metal one
-    grey channel). `missing`: the pixels of faces without a master of the layer (set by apply_set_steps)."""
+    grey channel). `missing`: the pixels of faces without a master of the layer, `written`: the pixels given a value
+    (both set by apply_set_steps). height: the rows when they differ from size (Apply's Occlusion: the LO at an AO
+    target's size)."""
 
     in_memory = True
 
-    def __init__(self, material, kind, size):
+    def __init__(self, material, kind, size, height=None):
         self.material, self.channel = material, kind
-        self.W = self.H = int(size)
+        self.W = int(size)
+        self.H = int(size if height is None else height)
         self.kind = 'PREVIEW'
         self.path = f'preview of {material.name}'  # for the report: never a file
         self.warnings, self.backup = [], None
         self.fresh, self.alpha = True, False
-        self.rows, self.missing = None, None
+        self.rows, self.missing, self.written = None, None, None
+        self.white = None  # light-occlusion journal decision 49: Flatten LO White's texels and their padding
         if kind in core.CHANNEL_KINDS:
             grey = kind in CH_GREY
             self.layout = kind
@@ -494,6 +506,30 @@ def lo_problem(folder, stem, entry, kind, ev):
 
 
 GONE = 'not found (renamed or deleted since the last Refresh)'
+# light-occlusion journal decisions 38 and 39: Apply's Occlusion, the Preview's two LO and AO combinations
+OCCLUSION_NAMES = {'AO_LO_MIX': 'B × AO + (1-B) × LO*M', 'AO_BASE_LOM': 'AO × (B + (1-B) × LO*M)'}
+OCCLUSION_ITEMS = [('AO', 'AO', 'The AO as baked (with AO Strength and Soften), as before', 0),
+                   ('AO_LO_MIX', OCCLUSION_NAMES['AO_LO_MIX'], "A weighted mix of the AO and the LO mapped by M: B "
+                    "the AO's share (1: the AO alone, 0: the LO alone); the Preview's layer of the same name", 1),
+                   ('AO_BASE_LOM', OCCLUSION_NAMES['AO_BASE_LOM'], "The AO lifted by the light: B the floor the light "
+                    "lifts from, full light gives the AO; the Preview's layer of the same name", 2)]
+_LO_MEANS = {}  # light-occlusion journal decision 24: (folder, stem, the LO file's mtime) -> its mean
+
+
+def lo_mean(folder, stem):
+    """Decision 24: the mean LO of a master's baked texels (its pixels have one density in 3D: an area-weighted
+    mean), 0..1; None without an LO."""
+    path = core.lo_paths(folder, stem, 'lo')[0]
+    try:
+        key = (folder, stem, os.path.getmtime(path))
+    except OSError:
+        return None
+    if key not in _LO_MEANS:
+        m = core.load_master(folder, stem, 'lo')
+        if m is None or not m['filled'].any():
+            return None
+        _LO_MEANS[key] = float(m['image'][m['filled']].mean() / 65535.0)
+    return _LO_MEANS[key]
 
 
 def _set_tris(item, material, depsgraph):
@@ -531,6 +567,31 @@ def _crop(uvpx, W, H, border):
 
 
 APPLY_BAND = 256  # target rows copied at a time (Session 23); the result does not depend on it
+# light-occlusion journal decision 44 (Session 39): the masters of a texture set copied at once, on this many worker
+# threads (0: as many as the copy's C++ threads, ao_bake_copy.threads_of of the Threads setting); the result does not
+# depend on it
+COPY_WORKERS = 0
+COPY_CALL_THREADS = 0  # the threads of a worker's C++ calls (0: the Threads setting's shared by the workers copying)
+COPY_CALL_MIN = 4  # a worker's C++ calls take at least this many threads (fewer kept a set's large masters waiting)
+COPY_POLL_S = 0.05  # the longest a step waits for a worker before it reports progress
+# light-occlusion journal decision 46 (Sessions 45 on): a worker copies a master's bands in one C++ call
+# (ao_bake_copy.run: copy_master per band, LO's mean, AO Strength, the quantized values); False: band by band through
+# copy_master as before (an Object UV master always: its box read follows each band's copy)
+COPY_RUN = True
+
+
+class StopCopy(Exception):
+    """A worker of apply_set_steps stopped because the copy was closed (Cancel)."""
+
+
+def copy_workers(threads):
+    """Session 39: the masters copied at once."""
+    return int(COPY_WORKERS) if COPY_WORKERS > 0 else core.native_copy().threads_of(threads)
+
+
+def _share(v):
+    """A worker's progress: a float, or the C++ run's (a one-element array it writes)."""
+    return float(v[0]) if isinstance(v, np.ndarray) else float(v)
 
 
 def _quantize(values):
@@ -544,6 +605,13 @@ def _finish(gen):
             next(gen)
         except StopIteration as stop:
             return stop.value
+
+
+def scene_occlusion(scene):
+    """Light-occlusion journal decision 39: the scene's Apply Occlusion ('AO', 'AO_LO_MIX' or 'AO_BASE_LOM')."""
+    s = getattr(scene, 'fss_ao_bake', None)
+    value = getattr(s, 'apply_occlusion', 'AO') if s is not None else 'AO'
+    return value if value in OCCLUSION_NAMES else 'AO'
 
 
 def apply_set(context, material, objects=None, settings=None, band_rows=APPLY_BAND, kind='ao'):
@@ -622,7 +690,7 @@ def narrow_islands(pos_w, ev, tris, uvpx, W, H, width, threads=None):
 
 
 def apply_set_steps(context, material, objects=None, settings=None, band_rows=APPLY_BAND, kind='ao',
-                    ctx_cache=None, target=None):
+                    ctx_cache=None, target=None, poll=None):
     """Apply for one texture set; objects: the selected objects (per-object Apply, P47) or None for the whole set.
     settings: the material's fss_ao_apply or an object with the same attributes. A generator (decision 45): it yields
     (phase, done, total, name) between pieces of work (a master, a band of its copy, a strip of the file), so the
@@ -631,10 +699,14 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
     curvature file (a separate grey file, flat grey where no master is), with its own folder, name and size (the
     Curvature Map rows), no softening.
 
-    Paged (decision 33, Session 23): one master at a time is open, paged (ao_bake_core.open_master: decoded once into
-    scratch files in the bake folder, deleted afterwards, read through a cache of tiles); the copy runs a band of
-    band_rows target rows at a time (with a halo for the padding); the file is written row by row. Held for the whole
-    target: the AO (uint16) and three masks, 8 bytes per target pixel; nothing in proportion to a master.
+    Paged (decision 33, Session 23): a master is open paged (ao_bake_core.open_master: decoded once into scratch files
+    in the bake folder, deleted afterwards, read through a cache of tiles); the copy runs a band of band_rows target
+    rows at a time (with a halo for the padding); the file is written row by row. Held for the whole target: the AO
+    (uint16) and three masks, 8 bytes per target pixel. Light-occlusion journal decision 44 (Session 39): the masters
+    are copied on COPY_WORKERS worker threads at once (each master open in its worker), Blender's data read on this
+    thread in the masters' order, their results written in that order, so the target, its masks and the report are
+    those of one master after another; at most twice the workers' masters are held between their copy and their
+    writing.
 
     kind 'albedo', 'rough', 'metal' or 'emis' (decision 82): a material channel into its target (ChannelTarget), its
     components' masters open at once; faces without an up-to-date master of the channel keep their pixels.
@@ -642,7 +714,16 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
     and target size.
 
     target (light-occlusion journal decision 15): a PreviewTarget, the Preview's; the same copy into its rows in
-    memory, no file opened or written, and its `missing` mask (the faces without a master) filled."""
+    memory, no file opened or written, and its `missing` mask (the faces without a master) filled.
+
+    poll (Session 40): the longest a step waits for the masters' workers (None: COPY_POLL_S); 0: it does not wait but
+    yields ('wait', done, total, name), so a caller on a timer gives Blender back its events at once.
+
+    Occlusion (light-occlusion journal decisions 38 and 39, Session 34): kind 'ao' into a texture with the scene's
+    Apply Occlusion a combination: the LO copied first at the target's size (kind 'lo' into a PreviewTarget, the
+    Preview's way, with Flatten LO and its padding), then the AO as always, then at every texel with an AO value and
+    an LO value the combination (ao_bake_copy.occlusion, C++) with the Preview's M (Level, Contrast, Pivot) and B;
+    texels with an AO value and no LO value keep the AO, texels without an AO value their pixels."""
     t0 = time.time()
     why = core.native_copy().unavailable()  # apply-native-copy decision 6: the DLL and libjxl are required
     if why:
@@ -654,6 +735,8 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
     lo = kind in core.LO_KINDS  # light-occlusion journal decision 16: LO and GI, for the Preview only
     if lo and not getattr(target, 'in_memory', False):
         return dict(material=material.name, error='LO and GI are not applied to textures yet (Preview only)')
+    # decision 39: Apply's Occlusion, into a texture only (the Preview's AO stays the AO)
+    occ = scene_occlusion(scene) if kind == 'ao' and not getattr(target, 'in_memory', False) else 'AO'
     chan = kind in core.CHANNEL_KINDS or lo  # decision 82: a material channel (LO and GI copied as one)
     comps = core.CHANNEL_KINDS[kind] if kind in core.CHANNEL_KINDS else core.LO_KINDS[kind] if lo else (kind,)
     if curv:
@@ -680,6 +763,23 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
                   else Target(scene, material, settings, objects is not None, folder))
     in_memory = getattr(target, 'in_memory', False)  # the Preview (decision 15 of the light-occlusion journal)
     W, H = target.W, target.H
+    lo_t = lo_rep = None
+    if occ != 'AO':  # decision 39: the LO at the target's size first, as the Preview copies it
+        lo_t = PreviewTarget(material, 'lo', W, H)
+        sub = apply_set_steps(context, material, objects, None, band_rows, kind='lo', ctx_cache=ctx_cache,
+                              target=lo_t)
+        try:
+            while True:
+                try:
+                    _ph, _done, total, name = next(sub)
+                except StopIteration as stop:
+                    lo_rep = stop.value
+                    break
+                yield 'master', 0, max(int(total), 1), f'LO: {name}'
+        finally:
+            sub.close()  # Cancel: its workers stopped and its masters closed now
+        if lo_rep.get('error'):
+            return dict(material=material.name, error=f"Occlusion: the LO copy: {lo_rep['error']}")
     masters = store.read_index(folder).get('masters', {}) if folder else {}
     depsgraph = context.evaluated_depsgraph_get()
     report = dict(material=material.name, path=target.path, size=[W, H], target=target.kind, layout=target.layout,
@@ -693,6 +793,7 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
     pending = []  # padding (flat index, values per component, step), written once every face of the set is known
     written = np.zeros((H, W), bool)
     missing = np.zeros((H, W), bool) if in_memory else None  # the Preview: faces without a master
+    white_m = np.zeros((H, W), bool) if kind == 'lo' else None  # light-occlusion journal decision 49
     cover = np.zeros((H, W), bool)
     pad_step = np.full((H, W), 1 << 30, np.int32)
     alpha = chan and target.alpha  # decision 111: the albedo's alpha too, where a master has it
@@ -701,6 +802,7 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
     written_a = np.zeros((H, W), bool) if alpha else None
     Qs = [np.zeros((H, W), np.uint16) for _c in comps]  # the AO (a channel's components) where written
     Q = Qs[0]
+    aoval = np.zeros((H, W), bool) if occ != 'AO' else None  # decision 39: the texels with an AO value
     label_parts = []
     halo = pad + 2  # the padding grows `pad` px: a band copied with this halo equals the whole crop's copy
 
@@ -719,37 +821,60 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
             if uv_c is not None and in_c.any():
                 near.append(_crop(uv_c[np.nonzero(in_c)[0]] * np.array([W, H], dtype=np.float64), W, H, pad + 4))
             del ev_c, uv_c, in_c
-    for k, stem in enumerate(stems):
+    # light-occlusion journal decision 44 (Session 39): the masters copied at once on COPY_WORKERS threads (Python
+    # threads; the C++ calls and numpy release the GIL), Blender's data read on this thread (prep, in order), the copy
+    # of each master in a worker (work: no Blender data), the results written in the masters' order (merge), so the
+    # target, its masks and the report are the ones a copy of one master after another gives
+    mat_name = material.name
+    T_all = core.native_copy().threads_of(threads)
+    lock = threading.Lock()
+    running = np.zeros(1, np.int64)  # the workers copying a master now (read by the C++ run: its bands' threads)
+    stop_flag = np.zeros(1, np.int64)  # set with `stop` (the C++ run stops before its next band)
+    s_ab = scene.fss_ao_bake
+    edge_filter = s_ab.edge_filter
+    curv_width = float(s_ab.curv_width)
+
+    def prep(k, stem):
+        """This thread (Blender's data): the stem's job; job['ops'] the report's entries, in the copy's order."""
         item = store._state['items'][stem]
-        yield 'master', k, len(stems), item['name']
+        job = dict(k=k, name=item['name'], ops=[], work=False)
+        ops = job['ops']
         obj, ev, uv, in_set = _set_tris(item, material, depsgraph)
         if obj is None:  # gone since the last Refresh: its faces keep their pixels, reported
             if stem in chosen:
-                report['white'].append((item['name'], GONE, 0))
-            continue
+                ops.append(('append', 'white', (item['name'], GONE, 0)))
+            return job
         if uv is None or not in_set.any():
-            continue
+            return job
         tri_ids = np.nonzero(in_set)[0]
         uvpx_all = uv * np.array([W, H], dtype=np.float64)
         label_parts.append((uv[tri_ids], ev, tri_ids))
         crop = _crop(uvpx_all[tri_ids], W, H, pad + 4)
-        x0, y0, w, h = crop
-        if w <= 0 or h <= 0:
-            continue
+        if crop[2] <= 0 or crop[3] <= 0:
+            return job
         mine = stem in chosen
+        usable, entry = False, None
+        if mine and kind == 'lo' and store.lo_white(item, scene):
+            # light-occlusion journal decision 49: Flatten LO White: LO 1 on its faces, no master read; the Occlusion
+            # gives the AO alone there
+            ops.append(('add', 'faces', int(len(np.unique(ev['poly'][tri_ids])))))
+            ops.append(('append_new', 'lo_white', item['name']))
+            job.update(work=True, white=True, stem=stem, ev=ev, in_set=in_set, tri_ids=tri_ids, uvpx_all=uvpx_all,
+                       crop=crop, mine=True, usable=True, baked_w=None, flatten=None)
+            return job
         if mine and chan:  # decision 82: without an up-to-date master of the channel the faces keep their pixels
-            report['faces'] += int(len(np.unique(ev['poly'][tri_ids])))
+            ops.append(('add', 'faces', int(len(np.unique(ev['poly'][tri_ids])))))
             entry = masters.get(stem)
             why = (lo_problem(folder, stem, entry, kind, ev) if lo
                    else channel_problem(folder, stem, entry, kind, material, ev))
             if why == 'mesh changed':  # decision 85: applied anyway, as the AO (decision 73)
-                report['mesh_changed'].append(item['name'])
+                ops.append(('append', 'mesh_changed', item['name']))
                 why = ''
             usable = not why
             if why:
-                report['white'].append((item['name'], why, int(len(np.unique(ev['poly'][tri_ids])))))
+                ops.append(('append', 'white', (item['name'], why, int(len(np.unique(ev['poly'][tri_ids]))))))
         elif mine:
-            report['faces'] += int(len(np.unique(ev['poly'][tri_ids])))
+            ops.append(('add', 'faces', int(len(np.unique(ev['poly'][tri_ids])))))
             entry = masters.get(stem)
             # decision 73: a master whose mesh changed since its bake is applied anyway (reported); white only
             # where there is no master
@@ -762,69 +887,96 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
             if not usable:
                 why = (core.REBAKE if unreadable else 'missing' if entry is None or not store.has_files(folder, stem)
                        else 'no curvature baked')
-                report['white'].append((item['name'], why, int(len(np.unique(ev['poly'][tri_ids])))))
+                ops.append(('append', 'white', (item['name'], why, int(len(np.unique(ev['poly'][tri_ids]))))))
             elif entry.get('mesh_hash') != core.mesh_hash(ev):
-                report['mesh_changed'].append(item['name'])
+                ops.append(('append', 'mesh_changed', item['name']))
+        flatten = None
+        baked_w = None
+        if mine and usable:
+            if entry.get('surround_hash') != item['surround_hash'] and not curv and not chan:
+                ops.append(('append', 'outdated', item['name']))
+            baked_w = (entry.get('curvature') or {}).get('width')
+            if curv and baked_w is not None and baked_w != round(curv_width, 6):
+                ops.append(('append', 'warnings', f"{item['name']}: curvature baked at "
+                                                  f"{entry['curvature']['width'] * 1000:g} mm, the setting is "
+                                                  f"{curv_width * 1000:g} mm (re-bake)"))
+            if kind == 'lo':  # light-occlusion journal decision 24: a moving object's LO as its mean
+                flatten = store.lo_flatten(bpy.data.objects.get(item.get('object') or ''), scene, item) == 'MEAN'
+        job.update(work=True, stem=stem, ev=ev, in_set=in_set, tri_ids=tri_ids, uvpx_all=uvpx_all, crop=crop,
+                   mine=mine, usable=usable, baked_w=baked_w, flatten=flatten)
+        return job
+
+    def work(job, stop, prog):
+        """A worker (no Blender data): the master's copy, as the ops merge() writes. stop: a threading.Event (the
+        copy closed: the master closed, StopCopy raised); prog: {k: fraction done}."""
+        with lock:
+            running[0] += 1
+        try:
+            return _work(job, stop, prog)
+        finally:
+            with lock:
+                running[0] -= 1
+
+    def calls():
+        """A worker's C++ threads now: the Threads setting's shared by the masters being copied, at least
+        COPY_CALL_MIN (the result does not depend on them)."""
+        return COPY_CALL_THREADS or max(min(COPY_CALL_MIN, T_all), T_all // max(1, int(running[0])))
+
+    def _work(job, stop, prog):
+        ops = []
+        k, name = job['k'], job['name']
+        ev, in_set, tri_ids, uvpx_all = job['ev'], job['in_set'], job['tri_ids'], job['uvpx_all']
+        crop, mine, usable = job['crop'], job['mine'], job['usable']
+        x0, y0, w, h = crop
         # the faces of the set (also of the objects not chosen): no padding goes there; an object not chosen only
         # where it overlaps an applied object's crop (Session 54)
         windows = [crop] if mine or near is None else [r for r in (_overlap(crop, c) for c in near) if r]
-        for wx0, _wy0, ww, _wh in windows:
-            for yb, yb1, _h0, _h1 in bands((wx0, _wy0, ww, _wh)):
-                own, _cnt = core.raster_window(uvpx_all[tri_ids], ww, yb1 - yb, 1, wx0, yb, threads=threads)
-                inside = own >= 0
-                cover[yb:yb1, wx0:wx0 + ww] |= inside
-                if mine and not usable and missing is not None:
-                    missing[yb:yb1, wx0:wx0 + ww] |= inside
-                if mine and not usable and not chan:
-                    Q[yb:yb1, wx0:wx0 + ww][inside] = fill
-                    written[yb:yb1, wx0:wx0 + ww] |= inside
-                del own, _cnt
+        lost = mine and not usable
+        nat = core.native_copy()
+        if job.get('white'):  # light-occlusion journal decision 49: LO 1 on its faces (written, marked White)
+            for wx0, wy0, ww, wh in windows:
+                mask = nat.cover(uvpx_all[tri_ids], wx0, wy0, ww, wh, band_rows, threads=calls())
+                ops.append(('px', wy0, wy0 + wh, wx0, ww, mask, True, False, True))
+                ops.append(('white', wy0, wy0 + wh, wx0, ww, mask))
+            return ops
+        for wx0, wy0, ww, wh in windows:  # decision 46: a window's raster in one C++ call (in bands there)
+            mask = nat.cover(uvpx_all[tri_ids], wx0, wy0, ww, wh, band_rows, threads=calls())
+            ops.append(('px', wy0, wy0 + wh, wx0, ww, mask, True, lost, lost and not chan))
+            del mask
         if not mine or not usable:
-            continue
-        if entry.get('surround_hash') != item['surround_hash'] and not curv and not chan:
-            report['outdated'].append(item['name'])
-        baked_w = (entry.get('curvature') or {}).get('width')
-        if curv and baked_w is not None and baked_w != round(float(scene.fss_ao_bake.curv_width), 6):
-            report['warnings'].append(f"{item['name']}: curvature baked at {entry['curvature']['width'] * 1000:g} mm, "
-                                      f"the setting is {scene.fss_ao_bake.curv_width * 1000:g} mm (re-bake)")
+            return ops
+
+        def unwritten():
+            """The master's faces without a value: missing (the Preview), white (not a channel)."""
+            mask_ = nat.cover(uvpx_all[tri_ids], x0, y0, w, h, band_rows, threads=calls())
+            ops.append(('px', y0, y0 + h, x0, w, mask_, False, True, not chan))
+
+        if stop.is_set():
+            raise StopCopy()
         why = 'missing'
         try:
             if chan:  # decision 82: the channel's components open at once, each with its own map page
-                cmasters = _chan_open(folder, stem, kind, int(scene.fss_ao_bake.threads), extra=alpha)
+                cmasters = _chan_open(folder, job['stem'], kind, calls(), extra=alpha)
                 master = cmasters[0] if cmasters else None
             else:
-                master = core.open_master(folder, stem, kind=kind, threads=int(scene.fss_ao_bake.threads))
+                master = core.open_master(folder, job['stem'], kind=kind, threads=calls())
                 cmasters = [master]
         except core.MasterUnreadable:  # replaced by one the C++ code does not read since Refresh (decision 6)
             master, why = None, core.REBAKE
         if master is None:  # the files went away since Refresh: white, as a missing master
-            report['white'].append((item['name'], why, int(len(np.unique(ev['poly'][tri_ids])))))
-            if chan and missing is None:  # a channel's faces keep their pixels
-                continue
-            for yb, yb1, _h0, _h1 in bands(crop):
-                own, _cnt = core.raster_window(uvpx_all[tri_ids], w, yb1 - yb, 1, x0, yb, threads=threads)
-                if missing is not None:
-                    missing[yb:yb1, x0:x0 + w] |= own >= 0
-                if not chan:
-                    Q[yb:yb1, x0:x0 + w][own >= 0] = fill
-                    written[yb:yb1, x0:x0 + w] |= own >= 0
-            continue
-        if master.get('open'):
-            opens.setdefault(master['open'], None)
+            ops.append(('append', 'white', (name, why, int(len(np.unique(ev['poly'][tri_ids]))))))
+            if not (chan and missing is None):  # a channel's faces keep their pixels
+                unwritten()
+            return ops
+        if master.get('open'):  # as one after another named it: the Threads setting's
+            ops.append(('opens', f"C++ ({T_all} thread{'s' if T_all != 1 else ''})"))
         try:
             src = master['tri_src']
             if len(src) and int(src.max()) >= len(ev['tris']):  # decision 73: fewer triangles than baked
-                report['white'].append((item['name'], 'triangles changed', int(len(np.unique(ev['poly'][tri_ids])))))
-                if chan and missing is None:  # a channel's faces keep their pixels
-                    continue
-                for yb, yb1, _h0, _h1 in bands(crop):
-                    own, _cnt = core.raster_window(uvpx_all[tri_ids], w, yb1 - yb, 1, x0, yb, threads=threads)
-                    if missing is not None:
-                        missing[yb:yb1, x0:x0 + w] |= own >= 0
-                    if not chan:
-                        Q[yb:yb1, x0:x0 + w][own >= 0] = fill
-                        written[yb:yb1, x0:x0 + w] |= own >= 0
-                continue
+                ops.append(('append', 'white', (name, 'triangles changed', int(len(np.unique(ev['poly'][tri_ids]))))))
+                if not (chan and missing is None):  # a channel's faces keep their pixels
+                    unwritten()
+                return ops
             pos_w, cn_w = core.to_world(ev)
             tris = ev['tris'][src]
             uvpx = uvpx_all[src]
@@ -832,7 +984,7 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
             uvpx = np.where(sel[:, None, None], uvpx, -1e6)
             tisl = np.zeros(len(tris), np.int64)
             # decision 82: one copy_context for a set's channels at this size (per layout: LO has its own)
-            ck = (material.name, stem, W, H) + (('lo',) if lo else ())
+            ck = (mat_name, job['stem'], W, H) + (('lo',) if lo else ())
             ctx = ctx_cache.get(ck) if ctx_cache is not None and chan else None
             if ctx is None:
                 ctx = core.copy_context(pos_w, tris, uvpx, master, core.K_MIN, core.K_MAX)
@@ -840,79 +992,237 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
                     ctx_cache[ck] = ctx
             sctx = (core.soften_context(pos_w, tris, uvpx, ctx, soften_width, use=sel, cn=cn_w[src])
                     if soften_width is not None else None)
+            flat = None  # light-occlusion journal decision 24: a moving object's LO as its mean
+            if job['flatten']:
+                flat = lo_mean(folder, job['stem'])
+                if flat is not None:
+                    ops.append(('append_new', 'lo_flat', name))
             box = _object_uv_box_ok(master, uvpx, sel)  # decision 107
             if box is not None:
-                report['warnings'].append(f"{item['name']}: {box}")
+                ops.append(('append', 'warnings', f"{name}: {box}"))
                 box = False
             else:
                 box = bool((master.get('meta') or {}).get('object_uv'))
                 if box:
-                    report['object_uv'].append(item['name'])
-            for yb, yb1, hy0, hy1 in bands(crop):
-                yield 'master', k + (yb - y0) / max(h, 1), len(stems), item['name']
+                    ops.append(('append', 'object_uv', name))
+            if COPY_RUN and not box:  # decision 46: the master's bands in one C++ call
+                preps = []
+                for cm_ in cmasters:
+                    pr_ = nat.prepare(cm_, (core.PagedArray, core._PagedView))
+                    if pr_ is None:
+                        raise core.MasterUnreadable('a master the C++ code does not read (not uint16, a rect_id map, '
+                                                    'or other arrays): re-bake needed')
+                    preps.append(pr_)
+                mesh, keep = nat.mesh_struct(pos_w, tris, uvpx, ctx)
+                errors = nat.HingeError()
+                rule = core.copy_rule(pos_w, tris, uvpx, ctx, pad, core.K_MAX, core.APPLY_BLEND, edge_filter, None,
+                                      core.COPY_CHUNK, sctx, core.SURFACE_COS, errors)
+                done_ = np.zeros(1, np.float64)
+                prog[k] = done_
+                cjob = nat.CopyJob(W=W, H=H, x0=x0, y0=y0, w=w, h=h, band_rows=int(band_rows), halo=halo,
+                                   flat=float('nan') if flat is None else float(flat), strength=float(strength),
+                                   n_q=len(Qs), stop=stop_flag.ctypes.data, progress=done_.ctypes.data,
+                                   running=running.ctypes.data, threads_all=T_all,
+                                   threads_min=int(COPY_CALL_MIN), threads_fixed=int(COPY_CALL_THREADS))
+                try:
+                    inside, vals, pidx, pstep, pvals, counts = nat.run(
+                        preps, ctx['tri_normal'], core.SURFACE_COS, [cm_.get('face_map') is not None for cm_ in cmasters],
+                        mesh, rule, cjob, errors)
+                except nat.StopCopy:
+                    raise StopCopy() from None
+                del keep, rule
+                ops.append(('copies', 'native', T_all))
+                ops.append(('add', 'stacked_px', int(counts[2])))
+                ops.append(('add', 'softened_px', int(counts[3])))
+                ops.append(('band', y0, y0 + h, x0, w, inside, vals, len(cmasters) == len(Qs),
+                            (pidx, pvals, pstep) if len(pidx) else None))
+                del inside, vals, pidx, pstep, pvals
+            for yb, yb1, hy0, hy1 in (bands(crop) if not COPY_RUN or box else ()):
+                if stop.is_set():
+                    raise StopCopy()
+                prog[k] = (yb - y0) / max(h, 1)
                 outs = []
                 for cm_ in cmasters:  # the AO's one master, or a channel's components (the same layout)
                     out, info, owner_c, steps, count_c = core.copy_master(
                         pos_w, tris, uvpx, tisl, cm_, (x0, hy0, w, hy1 - hy0), core.K_MIN, pad, outside_mode='tri',
                         kmax=core.K_MAX, surface_cos=core.SURFACE_COS, same_face=False, ctx=ctx, soften=sctx,
-                        threads=int(scene.fss_ao_bake.threads), edge_filter=scene.fss_ao_bake.edge_filter)
+                        threads=calls(), edge_filter=edge_filter)
                     outs.append(out)
                 if box:  # decision 107: each covered texel the mean of its block of master pixels (no Soften)
                     jj, ii = np.nonzero(owner_c >= 0)
                     for o_, cm_ in zip(outs, cmasters):
-                        v_, n_ = core.object_uv_box(cm_, uvpx, ii + x0, jj + hy0, threads=int(scene.fss_ao_bake.threads))
+                        v_, n_ = core.object_uv_box(cm_, uvpx, ii + x0, jj + hy0, threads=calls())
                         got = n_ > 0
                         o_[jj[got], ii[got]] = v_[got]
+                if flat is not None:  # decision 24: every value the mean (-1, no value, stays)
+                    outs = [np.where(o_ >= 0, flat, o_) for o_ in outs]
                 if strength != 1.0:  # decision 106: -1 (no value) stays
                     outs = [np.where(o_ >= 0, 1.0 - strength * (1.0 - o_), o_) for o_ in outs]
-                copies.setdefault(info['copy'], info['copy_threads'])
+                ops.append(('copies', info['copy'], T_all))
                 r = slice(yb - hy0, yb1 - hy0)
                 outs, owner_c, steps = [o_[r] for o_ in outs], owner_c[r], steps[r]
                 out = outs[0]
-                report['stacked_px'] += int((count_c[r] > 1).sum())
-                report['softened_px'] += int(info.get('softened_px', 0))
+                ops.append(('add', 'stacked_px', int((count_c[r] > 1).sum())))
+                ops.append(('add', 'softened_px', int(info.get('softened_px', 0))))
                 inside = (owner_c >= 0) & (out >= 0)
-                for q_, o_ in zip(Qs, outs):
-                    q_[yb:yb1, x0:x0 + w][inside] = _quantize(o_[inside])
-                written[yb:yb1, x0:x0 + w] |= inside
-                if alpha and len(outs) == len(Qs):  # decision 111: this master has the alpha
-                    written_a[yb:yb1, x0:x0 + w] |= inside
+                vals = [_quantize(o_[inside]) for o_ in outs[:len(Qs)]]
                 padm = (owner_c < 0) & (steps > 0) & (steps <= pad) & (out >= 0)
                 jj, ii = np.nonzero(padm)
-                if len(jj):
-                    pending.append(((jj + yb) * W + ii + x0, [_quantize(o_[jj, ii]) for o_ in outs],
-                                    steps[jj, ii].astype(np.int32)))
+                pend = (((jj + yb) * W + ii + x0, [_quantize(o_[jj, ii]) for o_ in outs],
+                         steps[jj, ii].astype(np.int32)) if len(jj) else None)
+                ops.append(('band', yb, yb1, x0, w, inside, vals, len(outs) == len(Qs), pend))
                 del out, outs, owner_c, steps, count_c, padm
-            report['copied'].append(item['name'])
+            ops.append(('append', 'copied', name))
             # faces under 4 x: the master's density against each face's density at the target's size
             d = core.densities(pos_w, tris[sel], uvpx[sel])
             low = (d > 0) & (master['density'] < 4.0 * d * (1 - UNDER_TOLERANCE))
-            report['faces_under_4x'] += int(len(np.unique(ev['poly'][src[sel][low]])))
+            ops.append(('add', 'faces_under_4x', int(len(np.unique(ev['poly'][src[sel][low]])))))
             if curv:  # decision 55: islands where the width is under CURV_MIN_PX texture pixels
+                bw = job['baked_w']
                 got = narrow_islands(pos_w, ev, tris[sel], uvpx[sel], W, H,
-                                     float(baked_w if baked_w is not None else scene.fss_ao_bake.curv_width),
-                                     threads=threads)
+                                     float(bw if bw is not None else curv_width), threads=calls())
                 if got:
-                    report['narrow'].append((item['name'],) + got)
-            report.setdefault('page_loads', []).append([int(p.loads) for p in master.get('pages', ())])
+                    ops.append(('append', 'narrow', (name,) + got))
+            ops.append(('append_new', 'page_loads', [int(p.loads) for p in master.get('pages', ())]))
         finally:
             for cm_ in cmasters:
                 cm_['close']()
+        prog[k] = 1.0
+        return ops
+
+    def merge(ops):
+        """A master's ops into the target, its masks and the report (this thread, in the masters' order)."""
+        for op in ops:
+            what = op[0]
+            if what == 'append':
+                report[op[1]].append(op[2])
+            elif what == 'append_new':
+                report.setdefault(op[1], []).append(op[2])
+            elif what == 'add':
+                report[op[1]] += op[2]
+            elif what == 'opens':
+                opens.setdefault(op[1], None)
+            elif what == 'copies':
+                copies.setdefault(op[1], op[2])
+            elif what == 'px':  # a raster's faces: the set's cover; without a master missing, and white
+                _w, yb, yb1, xa, ww, inside, is_cover, is_missing, is_fill = op
+                if is_cover:
+                    cover[yb:yb1, xa:xa + ww] |= inside
+                if is_missing and missing is not None:
+                    missing[yb:yb1, xa:xa + ww] |= inside
+                if is_fill:
+                    Q[yb:yb1, xa:xa + ww][inside] = fill
+                    written[yb:yb1, xa:xa + ww] |= inside
+                    if aoval is not None:
+                        aoval[yb:yb1, xa:xa + ww] &= ~inside
+            elif what == 'white':  # light-occlusion journal decision 49: Flatten LO White's texels
+                _w, yb, yb1, xa, ww, inside = op
+                white_m[yb:yb1, xa:xa + ww] |= inside
+            elif what == 'band':  # a band of a master's copy
+                _w, yb, yb1, x0, w, inside, vals, has_all, pend = op
+                for q_, v_ in zip(Qs, vals):
+                    q_[yb:yb1, x0:x0 + w][inside] = v_
+                written[yb:yb1, x0:x0 + w] |= inside
+                if aoval is not None:
+                    aoval[yb:yb1, x0:x0 + w] |= inside
+                if alpha and has_all:  # decision 111: this master has the alpha
+                    written_a[yb:yb1, x0:x0 + w] |= inside
+                if pend is not None:
+                    pending.append(pend)
+
+    n_workers = max(1, min(copy_workers(threads), len(stems)))
+    stop = threading.Event()
+    prog = {}
+    pool = ThreadPoolExecutor(n_workers, thread_name_prefix='fss_copy')
+    lookahead = 2 * n_workers  # masters prepared ahead of the one written next (their copies held until written)
+    jobs = []  # (job, future, or the exception its preparation raised), in the masters' order
+    try:
+        merged = 0
+        while merged < len(stems):
+            if merged < len(jobs):
+                job, got = jobs[merged]
+                if isinstance(got, Exception):  # raised in the masters' order, as one after another would
+                    raise got
+                if got is None or got.done():
+                    merge(job['ops'])
+                    if got is not None:
+                        merge(got.result())  # a worker's error raised here, in the masters' order
+                    jobs[merged] = None  # its arrays freed
+                    prog.pop(merged, None)
+                    merged += 1
+                    yield 'master', merged, len(stems), job['name']
+                    continue
+            if len(jobs) < len(stems) and len(jobs) - merged < lookahead:
+                k = len(jobs)
+                try:
+                    job = prep(k, stems[k])
+                except Exception as exc:
+                    jobs.append((dict(k=k, name=stems[k], ops=[], work=False), exc))
+                    continue
+                jobs.append((job, pool.submit(work, job, stop, prog) if job['work'] else None))
+                yield 'master', merged, len(stems), job['name']  # Blender's data read for one master per step
+                continue
+            job, got = jobs[merged]
+            done = merged + sum(_share(prog.get(j, 0.0)) for j in range(merged, len(jobs)))
+            if poll == 0:
+                yield 'wait', done, len(stems), job['name']
+            else:
+                yield 'master', done, len(stems), job['name']
+                wait([got], timeout=COPY_POLL_S if poll is None else poll)
+    finally:
+        stop_flag[0] = 1
+        stop.set()
+        pool.shutdown(wait=True, cancel_futures=True)  # the workers close their masters
     # padding only where no face of the set lies (P47), the nearest island's first
     flat_cover, flat_step, flat_w = cover.ravel(), pad_step.ravel(), written.ravel()
     flat_qs = [q_.ravel() for q_ in Qs]
     flat_wa = written_a.ravel() if alpha else None
+    flat_av = aoval.ravel() if aoval is not None else None
     for idx, vals_, st in pending:
         take = ~flat_cover[idx] & (st < flat_step[idx])
         for fq, val in zip(flat_qs, vals_):
             fq[idx[take]] = val[take]
         flat_step[idx[take]] = st[take]
         flat_w[idx[take]] = True
+        if flat_av is not None:
+            flat_av[idx[take]] = True
         if alpha:  # decision 111: the nearest island's alpha, or none where it has none
             flat_wa[idx[take]] = len(vals_) == len(Qs)
-    del pending, cover, pad_step
+    if white_m is not None and white_m.any() and pad > 0:
+        # light-occlusion journal decision 49: Flatten LO White's padding, LO 1, as a master's (the nearest island)
+        own, st = core.dilate_ids(np.where(white_m, 0, -1).astype(np.int32), pad, threads=threads)
+        take = (own >= 0) & ~white_m & ~cover & (st > 0) & (st < pad_step)
+        for q_ in Qs:
+            q_[take] = fill
+        written |= take
+        white_m |= take
+        del own, st, take
+    pending = cover = pad_step = None  # freed (merge, which writes them, has run for every master)
     if in_memory:
-        target.missing = missing
+        target.missing, target.written = missing, written
+        if white_m is not None and white_m.any():  # decision 49: White's texels and their padding
+            target.white = white_m
+            report['white_mask'] = white_m
+        report['white_px'] = int(white_m.sum()) if white_m is not None else 0
+    if occ != 'AO':  # decision 39: the combination where the texel has an AO value and an LO value
+        yield 'master', len(stems), len(stems), 'Occlusion'
+        s_ = scene.fss_ao_bake
+        vals = dict(level=float(s_.preview_lo_level), contrast=float(s_.preview_lo_contrast),
+                    pivot=float(s_.preview_lo_pivot), base=float(s_.preview_lo_base))
+        lo_v = np.ascontiguousarray(lo_t.rows[::-1, :, 0])  # the bottom row first, as Q
+        both = aoval & lo_t.written
+        if getattr(lo_t, 'white', None) is not None:  # decision 49: Flatten LO White, the AO alone there
+            both &= ~lo_t.white
+        t_c = time.time()
+        core.native_copy().occlusion(Q, lo_v, ~both, occ, threads=threads, out=Q, **vals)
+        report['occlusion'] = dict(
+            formula=occ, name=OCCLUSION_NAMES[occ], **{k: round(v, 4) for k, v in vals.items()},
+            px=int(both.sum()), ao_alone_px=int((aoval & ~both).sum()), seconds=round(time.time() - t_c, 3),
+            lo_white=list(lo_rep.get('lo_white', ())),
+            lo_missing=[(n, why) for n, why, _f in lo_rep.get('white', ())],
+            lo_stale=list(lo_rep.get('mesh_changed', ())), lo_flat=list(lo_rep.get('lo_flat', ())),
+            lo_seconds=lo_rep.get('seconds'))
+        del lo_v, both, lo_t
     if chan:  # decision 82: the components into their columns of the target, the rest as it was
         masks = [None] * (len(Qs) - 1) + [written_a] if alpha else None
         report['png'] = yield from target.write_steps(Qs, written, threads, masks)
@@ -1075,6 +1385,19 @@ def report_lines(rep):
         lines.append(f"  strength {rep['strength']:g}: the darkening scaled toward white")
     if rep.get('soften_mm') is not None:
         lines.append(f"  sharp edges softened ({rep['soften_mm']:g} mm, at least a texel): {rep['softened_px']} px")
+    occ = rep.get('occlusion')
+    if occ:  # light-occlusion journal decision 39
+        lines.append(f"  occlusion {occ['name']} (M Level {occ['level']:g}, M Contrast {occ['contrast']:g}, M Pivot "
+                     f"{occ['pivot']:g}, B {occ['base']:g}): {occ['px']} px with the LO, {occ['ao_alone_px']} px "
+                     f"the AO alone")
+        if occ['lo_missing']:
+            lines.append('  no LO, the AO alone: ' + ', '.join(f'{n} ({why})' for n, why in occ['lo_missing']))
+        if occ['lo_stale']:
+            lines.append('  LO: mesh changed since its bake, applied anyway: ' + ', '.join(occ['lo_stale']))
+        if occ['lo_flat']:
+            lines.append('  LO flattened to its mean (Flatten LO): ' + ', '.join(occ['lo_flat']))
+        if occ.get('lo_white'):  # decision 49
+            lines.append('  the AO alone (Flatten LO White): ' + ', '.join(occ['lo_white']))
     lines += [f'  {w}' for w in rep['warnings']]
     return lines
 

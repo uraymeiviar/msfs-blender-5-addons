@@ -125,6 +125,32 @@ def edge_map(wtris):
     return em
 
 
+def edge_groups(wtris):
+    """edge_map as arrays (light-occlusion journal Session 39: no Python loop per triangle): its entries (tri,
+    corner_of_a, corner_of_b) grouped by edge, the groups in the order edge_map's dict holds them (an edge's first
+    occurrence) and each group's entries in its list's order. Returns (tri, ci, cj, start, count): group g is
+    entries start[g] .. start[g] + count[g] - 1."""
+    wt = np.asarray(wtris, np.int64).reshape(-1, 3)
+    T = len(wt)
+    ci = np.tile(np.array([0, 1, 2], np.int64), T)
+    cj = np.tile(np.array([1, 2, 0], np.int64), T)
+    tri = np.repeat(np.arange(T, dtype=np.int64), 3)
+    if not T:
+        z = np.zeros(0, np.int64)
+        return z, z, z, z, z
+    va, vb = wt[tri, ci], wt[tri, cj]
+    n = int(wt.max()) + 1
+    key = np.minimum(va, vb) * n + np.maximum(va, vb)  # welded ids are below 3e9: no overflow
+    _u, first, inv = np.unique(key, return_index=True, return_inverse=True)
+    rank = np.empty(len(first), np.int64)
+    rank[np.argsort(first, kind='stable')] = np.arange(len(first))
+    g = rank[inv.ravel()]
+    order = np.argsort(g, kind='stable')
+    count = np.bincount(g, minlength=len(first)).astype(np.int64)
+    start = np.concatenate([[0], np.cumsum(count)[:-1]]).astype(np.int64)
+    return tri[order], ci[order], cj[order], start, count
+
+
 def uv_islands(wtris, uv, tol=1e-6, threads=None):
     """Island label (int64) per triangle: triangles sharing an edge with equal UVs (within tol) at both ends are in one
     island. fss_ao_copy_uv_islands on `threads` threads; wtris (T,3) welded vertex ids, uv (T,3,2) (as float64)."""
@@ -909,14 +935,18 @@ def check_master(pos, tris, m):
 # -------------------------------------------------------------------------------------------------------------------
 
 def _neighbours(wt):
-    """(T,3) neighbour triangle across the edge opposite corner k (-1 if none), choosing the first other triangle."""
-    em = edge_map(wt)
+    """(T,3) neighbour triangle across the edge opposite corner k (-1 if none), choosing the first other triangle (in
+    edge_map's list order; light-occlusion journal Session 39: from edge_groups, the same choice)."""
     nb = np.full((len(wt), 3), -1, dtype=np.int64)
-    for lst in em.values():
-        for (t, i, j) in lst:
-            others = [u for (u, _, _) in lst if u != t]
-            if others:
-                nb[t, 3 - i - j] = others[0]
+    tri, ci, cj, start, count = edge_groups(wt)
+    if not len(tri):
+        return nb
+    gid = np.repeat(np.arange(len(start)), count)
+    a = tri[start]  # each edge's first triangle
+    idx = np.arange(len(tri))
+    first_other = np.minimum.reduceat(np.where(tri != a[gid], idx, len(tri)), start)  # its first other one
+    b = np.where(first_other < start + count, tri[np.minimum(first_other, len(tri) - 1)], -1)
+    nb[tri, 3 - ci - cj] = np.where(tri != a[gid], a[gid], b[gid])
     return nb
 
 
@@ -953,6 +983,12 @@ def _hinged_uv(pos, tris, wt, uvpx, t, k, u):
 
 
 COPY_CHUNK = 1 << 19  # sub-samples per step of the copy (Session 23: bounds its temporaries, not the result)
+# light-occlusion journal decision 46 (Sessions 45 on): the copy's two parts whose last bits differ from numpy's.
+# COPY_FIT: the padding's hinge (_hinged_uv's least squares) 'C++' (fss_ao_copy_hinge) or 'PYTHON' (numpy's lstsq,
+# called back from the C++ copy); SOFTEN_KD: soften_context's candidate edges 'C++' (a range search in float64) or
+# 'PYTHON' (mathutils' KD-tree in float32). The locked references were recorded with 'PYTHON'.
+COPY_FIT = 'C++'
+SOFTEN_KD = 'C++'
 
 
 def raster_window(uvpx, W, H, k=1, x0=0, y0=0, eps=1e-9, threads=None):
@@ -967,7 +1003,7 @@ def copy_context(pos, tris, uvpx, master, k, kmax=16):
     bands (Session 23) computes it once."""
     muv = master['muv']
     wt = weld_ids(pos)[tris]
-    nb = _neighbours(wt)
+    nb = native_copy().neighbours(wt)  # light-occlusion journal decision 46: _neighbours in C++, the same choice
     pp = pos[tris]
     tri_normal = np.cross(pp[:, 1] - pp[:, 0], pp[:, 2] - pp[:, 0])
     tri_normal /= np.maximum(np.linalg.norm(tri_normal, axis=1, keepdims=True), 1e-30)
@@ -996,7 +1032,7 @@ SOFT_SMOOTH_COS = math.cos(math.radians(1.0))  # corner normals this close acros
 SOFT_FLAT = 1e-6
 
 
-def soften_context(pos, tris, uvpx, ctx, width, use=None, sharp_deg=None, max_samples=512, cn=None):
+def soften_context(pos, tris, uvpx, ctx, width, use=None, sharp_deg=None, max_samples=512, cn=None, threads=None):
     """The folds for Apply's edge softening (auto-bake journal, decisions 46 and 58), computed once per master.
 
     A fold: two faces (welded neighbours) whose normals differ by more than sharp_deg (the copy's surface angle), each
@@ -1005,67 +1041,44 @@ def soften_context(pos, tris, uvpx, ctx, width, use=None, sharp_deg=None, max_sa
     both ends); a hard-shaded edge (split normals, marked sharp) is left as baked. None: every fold counts as smooth.
     Convex: each face's far corner lies behind the other face (a lip, a rim); else concave (an inside corner). Per
     triangle of `use` (the texture set's), the width it softens over: `width` (m), at least one target texel of that
-    triangle; and the edges that can lie within it (the candidates). Returns None without such edges."""
-    from mathutils import Vector
-    from mathutils.kdtree import KDTree
+    triangle; and the edges that can lie within it (the candidates). Returns None without such edges.
+
+    Light-occlusion journal decision 46: the folds, their edges, heights and widths in C++ (fss_ao_soften_build, the
+    numpy code's values bit for bit); the candidates by SOFTEN_KD: 'C++' (a range search of the edges' points in
+    float64) or 'PYTHON' (mathutils' KD-tree, float32)."""
     sharp_cos = math.cos(math.radians(SURFACE_DEG if sharp_deg is None else sharp_deg))
-    wt, tn = ctx['wt'], ctx['tri_normal']
     T = len(tris)
     use = np.ones(T, bool) if use is None else np.asarray(use, bool)
-    if cn is not None:
-        cn = np.asarray(cn, np.float64)
-        cn = cn / np.maximum(np.linalg.norm(cn, axis=2, keepdims=True), 1e-30)
-    rows, convex = [], []
-    for lst in edge_map(wt).values():
-        if len(lst) != 2:
-            continue
-        (t1, i1, j1), (t2, i2, j2) = lst
-        if not (use[t1] or use[t2]) or float(tn[t1] @ tn[t2]) >= sharp_cos:
-            continue
-        iy, jy = (i2, j2) if wt[t2, i2] == wt[t1, i1] else (j2, i2)
-        if cn is not None and not (float(cn[t1, i1] @ cn[t2, iy]) >= SOFT_SMOOTH_COS
-                                   and float(cn[t1, j1] @ cn[t2, jy]) >= SOFT_SMOOTH_COS):
-            continue  # shaded hard: left as baked
-        a = pos[tris[t1, i1]]
-        f1, f2 = pos[tris[t1, 3 - i1 - j1]], pos[tris[t2, 3 - i2 - j2]]
-        ab = pos[tris[t1, j1]] - a
-        ab = ab / max(float(np.linalg.norm(ab)), 1e-30)
-        if min(float(np.linalg.norm((f - a) - ((f - a) @ ab) * ab)) for f in (f1, f2)) < SOFT_FLAT:
-            continue  # decision 103: a flat triangle's edge
-        convex.append(bool((f2 - a) @ tn[t1] < 0 and (f1 - a) @ tn[t2] < 0))
-        rows.append((t1, i1, j1, t2, iy, jy))
-    if not rows:
+    kd = SOFTEN_KD != 'PYTHON'
+    got = native_copy().soften_build(pos, tris, ctx['wt'], ctx['tri_normal'], uvpx, use, cn, sharp_cos, width,
+                                     max_samples, kd, threads=threads)
+    if got is None:
         return None
-    E = np.array(rows, dtype=np.int64)
-    A, B = pos[tris[E[:, 0], E[:, 1]]], pos[tris[E[:, 0], E[:, 2]]]
+    E, A, B, mX, mY, hX, hY, convex, Wt, start, cand = got
+    if not kd:
+        start, cand = _soften_candidates(pos, tris, use, A, B, Wt, width, max_samples)
+    return dict(E=E, A=A, B=B, mX=mX, mY=mY, hX=hX, hY=hY, convex=convex, pos=pos, tris=tris,
+                Wt=Wt, start=start, cand=cand, width=float(width), edges=len(E))
+
+
+def _soften_candidates(pos, tris, use, A, B, Wt, width, max_samples):
+    """soften_context's candidates by mathutils' KD-tree (SOFTEN_KD 'PYTHON'): the edge points (spaced at most
+    `width`) within reach of each triangle of `use`. Returns (start, cand)."""
+    from mathutils import Vector
+    from mathutils.kdtree import KDTree
+    T = len(tris)
     d = B - A
     L = np.linalg.norm(d, axis=1)
-    dn = d / np.maximum(L, 1e-30)[:, None]
-
-    def inward(t, far):
-        v = pos[tris[t, far]] - A
-        v = v - (v * dn).sum(axis=1, keepdims=True) * dn
-        return v / np.maximum(np.linalg.norm(v, axis=1, keepdims=True), 1e-30)
-    mX = inward(E[:, 0], 3 - E[:, 1] - E[:, 2])
-    mY = inward(E[:, 3], 3 - E[:, 4] - E[:, 5])
-    hX = ((pos[tris[E[:, 0], 3 - E[:, 1] - E[:, 2]]] - A) * mX).sum(axis=1)  # each face's height over the edge
-    hY = ((pos[tris[E[:, 3], 3 - E[:, 4] - E[:, 5]]] - A) * mY).sum(axis=1)
-    a3 = tri_areas_3d(pos, tris)
-    with np.errstate(all='ignore'):
-        texel = np.sqrt(a3 / np.abs(tri_areas_2d(uvpx)))
-    texel = np.where(use & np.isfinite(texel), texel, 0.0)
-    Wt = np.maximum(float(width), texel)
-    # the candidates: edge points (spaced at most `step`) near each triangle of `use`
     step = max(float(width), 1e-6)
     n_s = np.clip(np.ceil(L / step), 1, max_samples).astype(np.int64)
     half = float((L / n_s).max()) / 2
     kd = KDTree(int(n_s.sum()))
-    owner = np.repeat(np.arange(len(E)), n_s)
-    k = 0
-    for e in range(len(E)):
-        for s in range(n_s[e]):
-            kd.insert(Vector(A[e] + d[e] * ((s + 0.5) / n_s[e])), k)
-            k += 1
+    owner = np.repeat(np.arange(len(A)), n_s)
+    # the points A + d (s + 0.5) / n as before, elementwise (the same values), inserted in the same order
+    s_of = np.arange(len(owner)) - np.repeat(np.cumsum(n_s) - n_s, n_s)
+    pts = A[owner] + d[owner] * ((s_of + 0.5) / n_s[owner])[:, None]
+    for k, p in enumerate(pts):
+        kd.insert(Vector(p), k)
     kd.balance()
     cen = pos[tris].mean(axis=1)
     rad = np.linalg.norm(pos[tris] - cen[:, None], axis=2).max(axis=1)
@@ -1082,8 +1095,7 @@ def soften_context(pos, tris, uvpx, ctx, width, use=None, sharp_deg=None, max_sa
     cand = np.zeros(int(start[-1]), np.int64)
     for t, ids in lists:
         cand[start[t]:start[t + 1]] = ids
-    return dict(E=E, A=A, B=B, mX=mX, mY=mY, hX=hX, hY=hY, convex=np.array(convex, bool), pos=pos, tris=tris,
-                Wt=Wt, start=start, cand=cand, width=float(width), edges=len(E))
+    return start, cand
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1869,6 +1881,24 @@ def denoise_master_oidn(folder, stem, pos, tris, cn, opts, device='GPU', on_band
                 mean_change=round(change / max(n_px, 1), 6), seconds=round(time.time() - t0, 2))
 
 
+def copy_rule(pos, tris, uvpx, ctx, padding, kmax, blend, edge_filter, fold_cos, chunk, soften, surface_cos, errors):
+    """copy_master's rule as the C++ copy reads it (fss_ao_copy_rule): with COPY_FIT 'PYTHON' the hinge called back
+    (_hinged_uv, kept in ctx['hinged']), else the C++ fit. The rule holds the callback and the soften struct; keep it
+    until the call returns."""
+    nat = native_copy()
+    soft_cos = SURFACE_COS if surface_cos is None else surface_cos
+    ss = nat.soften_struct(soften, soft_cos)[0] if soften is not None else None
+    hinge = None
+    if COPY_FIT == 'PYTHON':
+        wt = ctx['wt']
+        hinge = nat.python_hinge(lambda t, k_, u: _hinged_uv(pos, tris, wt, uvpx, t, k_, u),
+                                 ctx.setdefault('hinged', {}), errors)
+    rule = nat.rule_struct(padding, kmax, blend, BLEND_MIN_LEVEL, EDGE_FILTERS.get(edge_filter, 0) if blend else 0,
+                           PADDING_FOLD_COS if fold_cos is None else fold_cos, chunk, ss, hinge)
+    rule._keep = (hinge, ss)  # the callback and the struct live while the rule does
+    return rule
+
+
 def copy_master(pos, tris, uvpx, tisl, master, crop, k, padding=8, outside_mode='tri', kmax=16, surface_cos=None,
                 same_face=False, ctx=None, chunk=COPY_CHUNK, soften=None, threads=None, fold_cos=None, blend=None,
                 edge_filter='BOX'):
@@ -1904,100 +1934,23 @@ def copy_master(pos, tris, uvpx, tisl, master, crop, k, padding=8, outside_mode=
     if prep is None:
         raise MasterUnreadable('a master the C++ code does not read (not uint16, a rect_id map, or other arrays): '
                                're-bake needed')
-    wt = ctx['wt']
-    nb = ctx['nb']
-    tri_normal = ctx['tri_normal']
     surface_read = surface_cos is not None and master.get('face_map') is not None
-    owner_c, count_c = raster_window(uvpx, w, h, 1, x0, y0, threads=threads)
-    out = np.full((h, w), -1.0)
-    sig, kt_raw, kt = ctx['sig'], ctx['kt_raw'], ctx['kt']
-    n_cl_in = 0
-    jj, ii = np.nonzero(owner_c >= 0)
     blend = APPLY_BLEND if blend is None else bool(blend)
-    lvl = kt[owner_c[jj, ii]]
-    if blend:  # decision 108
-        lvl = np.maximum(lvl, BLEND_MIN_LEVEL)
-    capped_px = int((kt_raw[owner_c[jj, ii]] > kmax).sum())
-    gx = np.zeros(len(jj), np.int64)
-    gy = np.zeros(len(jj), np.int64)
-    for L in np.unique(lvl):
-        at_level = np.nonzero(lvl == L)[0]
-        # in square blocks whose sub-sample raster (the block's area x L x L) is at most `chunk`: the pixels of one
-        # level may lie scattered over the whole window; each pixel gets the corner of its block's raster grid (the
-        # box of the block's pixels), the grid its sub-samples' owners are rasterized on
-        side = max(1, int(math.sqrt(chunk / (int(L) * int(L)))))
-        key = (jj[at_level] // side) * (w // side + 1) + ii[at_level] // side
-        order = np.argsort(key, kind='stable')
-        cuts = np.flatnonzero(np.diff(key[order])) + 1
-        idx = at_level[order]
-        starts = np.concatenate([[0], cuts]).astype(np.int64)
-        n_in = np.diff(np.append(starts, len(idx)))
-        gx[idx] = x0 + np.repeat(np.minimum.reduceat(ii[idx], starts), n_in)
-        gy[idx] = y0 + np.repeat(np.minimum.reduceat(jj[idx], starts), n_in)
-    if len(jj):
-        vals_in, n_cl_in = nat.inside(prep, tri_normal, surface_cos, surface_read, uvpx, x0 + ii, y0 + jj,
-                                      owner_c[jj, ii], lvl, gx, gy, threads, blend=blend,
-                                      edge_filter=EDGE_FILTERS.get(edge_filter, 0))
-        out[jj, ii] = vals_in
-        del vals_in
-    soft_cos = SURFACE_COS if surface_cos is None else surface_cos
-    n_soft = 0
-    if soften is not None and len(jj):
-        own = owner_c[jj, ii]
-        cb = barycentric_many(np.stack([x0 + ii + 0.5, y0 + jj + 0.5], axis=1), uvpx[own])
-        p3 = np.einsum('nk,nkd->nd', cb, pos[tris[own]])
-        out[jj, ii], n_soft = nat.soften(prep, tri_normal, surface_cos, surface_read, soften, soft_cos, own, p3,
-                                         out[jj, ii], threads)
-    # padding pixels
-    grown, steps = dilate_ids(owner_c, padding, threads=threads)
-    pj, pi = np.nonzero((owner_c < 0) & (grown >= 0))
-    n_cl_pad = 0
-    n_no_nb = 0
-    n_fold = 0
-    if len(pi):
-        T = grown[pj, pi]
-        cen = np.stack([x0 + pi + 0.5, y0 + pj + 0.5], axis=1)
-        bc_c = barycentric_many(cen, uvpx[T])
-        kmin = np.argmin(bc_c, axis=1)
-        U = nb[T, kmin]
-        # the pixel's own triangle where it has no neighbour across that edge or its centre is not beyond that edge;
-        # else the neighbour hinged flat across the edge, computed once per distinct (triangle, edge)
-        flat = (U < 0) | (bc_c[np.arange(len(T)), kmin] >= 0)
-        n_no_nb = int((U < 0).sum())
-        # decision 78: beyond a sharp fold the neighbour's AO (another surface, e.g. a panel's top past a hole's wall)
-        # is not this face's: texture filtering would blend it into the face's edge texels along the pixel staircase
-        f_cos = PADDING_FOLD_COS if fold_cos is None else fold_cos
-        has = np.nonzero(~flat)[0]
-        fold = np.einsum('nd,nd->n', tri_normal[T[has]], tri_normal[U[has]]) < f_cos
-        n_fold = int(fold.sum())
-        flat[has[fold]] = True
-        tri_uv = np.array(uvpx[T], dtype=np.float64)
-        src = np.array(T, dtype=np.int64)
-        hinge = np.nonzero(~flat)[0]
-        if len(hinge):
-            keys, inv = np.unique(T[hinge] * 3 + kmin[hinge], return_inverse=True)
-            hinged = np.array([_hinged_uv(pos, tris, wt, uvpx, key // 3, key % 3, int(nb[key // 3, key % 3]))
-                               for key in keys.tolist()]).reshape(-1, 3, 2)
-            tri_uv[hinge] = hinged[inv.ravel()]
-            src[hinge] = U[hinge]
-        plvl = kt[T]
-        vals_pad, n_cl_pad = nat.padding(prep, tri_normal, surface_cos, surface_read, x0 + pi, y0 + pj, src, tri_uv,
-                                         plvl, threads)
-        out[pj, pi] = vals_pad
-        del vals_pad
-        if soften is not None:
-            # the padding pixel's point: its centre on the face it copies, clamped onto it
-            bc = np.clip(barycentric_many(cen, tri_uv), 0, None)
-            bc /= np.maximum(bc.sum(axis=1, keepdims=True), 1e-30)
-            p3 = np.einsum('nk,nkd->nd', bc, pos[tris[src]])
-            out[pj, pi], n_pad_soft = nat.soften(prep, tri_normal, surface_cos, surface_read, soften, soft_cos, src,
-                                                 p3, out[pj, pi], threads)
-            n_soft += n_pad_soft
-    info = dict(k_min=k, k_max=kmax, k_levels={int(L): int((lvl == L).sum()) for L in np.unique(lvl)},
-                px_at_k_cap=capped_px, footprint_px_median=float(np.median(sig)), footprint_px_max=float(sig.max()),
-                inside_px=int(len(ii)), padding_px=int(len(pi)), clamped_inside_points=n_cl_in,
-                clamped_padding_points=n_cl_pad, padding_without_neighbour=n_no_nb, padding_at_folds=n_fold,
-                stacked_px=int((count_c > 1).sum()), softened_px=n_soft, copy='native',
+    sig = ctx['sig']
+    # light-occlusion journal decision 46: the body in C++ (fss_ao_copy_window), the numpy code's operations
+    mesh, keep = nat.mesh_struct(pos, tris, uvpx, ctx)
+    errors = nat.HingeError()
+    rule = copy_rule(pos, tris, uvpx, ctx, padding, kmax, blend, edge_filter, fold_cos, chunk, soften, surface_cos,
+                     errors)
+    out, owner_c, steps, count_c, st, levels = nat.window([prep], ctx['tri_normal'], surface_cos, [surface_read], mesh,
+                                                          rule, crop, threads, errors)
+    del keep, rule
+    out = out[0]
+    info = dict(k_min=k, k_max=kmax, k_levels={int(L): int(levels[L]) for L in np.nonzero(levels)[0]},
+                px_at_k_cap=int(st[8]), footprint_px_median=float(np.median(sig)), footprint_px_max=float(sig.max()),
+                inside_px=int(st[0]), padding_px=int(st[1]), clamped_inside_points=int(st[2]),
+                clamped_padding_points=int(st[3]), padding_without_neighbour=int(st[4]), padding_at_folds=int(st[5]),
+                stacked_px=int((count_c > 1).sum()), softened_px=int(st[7]), copy='native',
                 copy_threads=nat.threads_of(threads), blend=blend,
                 edge_filter=edge_filter if blend else None)
     return out, info, owner_c, steps, count_c
@@ -2019,7 +1972,7 @@ SURFACE_COS = math.cos(math.radians(SURFACE_DEG))
 PADDING_FOLD_COS = SURFACE_COS  # decision 78: padding beyond a sharper fold continues its own face (copy_master)
 APPLY_BLEND = True  # decision 108: an inside pixel across several faces averages each face's sub-samples (copy_master)
 BLEND_MIN_LEVEL = 4  # decision 108: at least 4 x 4 sub-samples per pixel when blending
-EDGE_FILTERS = {'BOX': 0, 'ADAPTIVE': 1}  # decision 109: the blend's weights over a pixel across several faces
+EDGE_FILTERS = {'BOX': 0, 'ADAPTIVE': 1, 'WIDE': 2}  # decision 109 (Wide: light-occlusion journal decision 29)
 K_MIN = 2
 K_MAX = 16
 SEEDS = (11, 12)  # core and skirt bakes
@@ -2976,7 +2929,8 @@ class PagedArray:
         self.mask = T - 1
         self.ntx, nty = -(-W // T), -(-H // T)
         self.cap = int(max(4, cache_bytes // (T * T * self.dtype.itemsize)))
-        self.cache = np.empty((self.cap, T * T), self.dtype)
+        self.cache = None  # Session 39 of the light-occlusion journal: made at the first read through the cache (the
+        # C++ copy reads the mapped file: a master open in each of the copy's workers holds no cache)
         self.slot_of = np.full(self.ntx * nty, -1, np.int64)
         self.tile_in = np.full(self.cap, -1, np.int64)
         self.used = np.zeros(self.cap, np.int64)
@@ -3023,6 +2977,8 @@ class PagedArray:
         return self.cache.reshape(-1)[self.slot_of[t] * (self.T * self.T) + local]
 
     def _ensure(self, need):
+        if self.cache is None:
+            self.cache = np.empty((self.cap, self.T * self.T), self.dtype)
         self.clock += 1
         slots = self.slot_of[need]
         missing = need[slots < 0]

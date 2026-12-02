@@ -165,15 +165,18 @@ RULE = RuleReference('suite')
 def recorded_padding(fn):
     """The test's reference values were recorded before auto-bake decision 78 (the padding hinged across every edge,
     also sharp folds): it runs with that rule; the rule of decision 78 is checked in test_ao_copy_native.py
-    (test_fold_padding)."""
+    (test_fold_padding). Likewise with the Python fit and KD-tree (light-occlusion journal decision 46)."""
     def run(*args, **kwargs):
-        keep, keep_blend = core.PADDING_FOLD_COS, core.APPLY_BLEND
+        keep = core.PADDING_FOLD_COS, core.APPLY_BLEND, core.COPY_FIT, core.SOFTEN_KD
         core.PADDING_FOLD_COS = -2.0
         core.APPLY_BLEND = False  # and before decision 108: only the owner's sub-samples
+        # and before light-occlusion journal decision 46: numpy's lstsq for the hinge, mathutils' KD-tree for Soften's
+        # candidates (tests/test_ao_copy_native.py compares the C++ ones)
+        core.COPY_FIT = core.SOFTEN_KD = 'PYTHON'
         try:
             return fn(*args, **kwargs)
         finally:
-            core.PADDING_FOLD_COS, core.APPLY_BLEND = keep, keep_blend
+            core.PADDING_FOLD_COS, core.APPLY_BLEND, core.COPY_FIT, core.SOFTEN_KD = keep
     run.__name__ = fn.__name__
     return run
 _RULE_CALLS = {}
@@ -222,8 +225,19 @@ def _checked_detect(context, objs):
     return done
 
 
+# auto-bake decision 116: the tests recorded before it (the scene rule reference, test_poses' limits) bake a mover's
+# poses averaged, as they were; test_pose_combine runs the new rule (Most Lit, the scene's default)
+_store_pose_combine = store.pose_combine
+POSE_RULE = ['AVERAGE']
+
+
+def _recorded_pose_combine(obj, scene):
+    return POSE_RULE[0] or _store_pose_combine(obj, scene)
+
+
 if __name__ == '__main__':  # this suite's own run (other suites import this module for its scene)
     store.refresh, store.detect_occluders = _checked_refresh, _checked_detect
+    store.pose_combine = _recorded_pose_combine
     # auto-bake decision 112: the bake reads the tags alone; the tests recorded before it (the scene rule reference,
     # FL7's decal and glass faces) run under the material rule, test_skip_sets_and_alpha under the tags
     store.MATERIAL_RULE = True
@@ -2916,6 +2930,61 @@ def test_move_together():
           f"made it stale, back: up to date; {store._state.get('motion_frames')} frames sampled)")
 
 
+def test_muted_animation():
+    """Light-occlusion journal decision 17: an object whose only animation (its parent's) sits on a muted NLA track,
+    or in a muted strip, stands still in Blender: it is an ordinary occluder, not a mover the rule cannot sample. With
+    the track and strip playing it is a mover again; a parent moved by a driver alone is still left out (decision 59)."""
+    with rule_unrecorded():  # added after the reference was recorded
+        scene = bpy.context.scene
+        mat = material('SET_MUTE', 512)
+        plane('MUTE_T', (20.0, 0.0, 0.0), mat, 0)
+        c = cube('MUTE_C', (20.0, 0.0, 0.03), mat, 1)
+        e = bpy.data.objects.new('MUTE_E', None)
+        scene.collection.objects.link(e)
+        e.location = (20.0, 0.0, 0.0)
+        bpy.context.view_layer.update()  # the empty's matrix_world, for the parent inverse
+        c.parent = e
+        c.matrix_parent_inverse = e.matrix_world.inverted()
+        f0 = scene.frame_current
+        e.keyframe_insert('location', index=1, frame=0)
+        e.location.y = 0.05
+        e.keyframe_insert('location', index=1, frame=100)
+        e.location.y = 0.0
+        ad = e.animation_data
+        act = ad.action
+        track = ad.nla_tracks.new()
+        strip = track.strips.new(act.name, 0, act)
+        ad.action = None
+        scene.frame_set(f0)
+
+        def state():
+            refresh()
+            items, by = store._state['items'], store._state['by_object']
+            return store.is_mover(c, scene), items[by['MUTE_T']]
+        track.mute = True
+        mover, it = state()
+        assert not mover and 'MUTE_C' in it['occluders'] and not it['against'], (mover, it['occluders'], it['against'])
+        track.mute, strip.mute = False, True
+        mover2, it2 = state()
+        assert not mover2 and 'MUTE_C' in it2['occluders'] and not it2['against'], (mover2, it2['against'])
+        strip.mute = False
+        mover3, it3 = state()
+        assert mover3 and it3['against'] == ['MUTE_C'], (mover3, it3['against'])
+        # the control: a driver alone (no range to sample) keeps the parent's child out, as before
+        ad.nla_tracks.remove(track)
+        fc = e.driver_add('location', 2)
+        fc.driver.expression = '0'
+        mover4, it4 = state()
+        assert mover4 and 'MUTE_C' not in it4['occluders'], (mover4, it4['occluders'])
+        e.driver_remove('location', 2)
+        for name in ('MUTE_C', 'MUTE_T', 'MUTE_E'):
+            bpy.data.objects.remove(bpy.data.objects[name])
+        scene.frame_set(f0)
+        refresh()
+        print('PASS: test_muted_animation (a muted track and a muted strip: an occluder that stands still; playing: a '
+              'mover against the target; a driver alone: left out)')
+
+
 def test_resolution_choice():
     """Resolution: "ORM Texture Size" is offered only with an ORM texture (its size in the name); without one the
     choice reads the texture set's size; an existing file keeps its size whatever the choice (the panel shows it)."""
@@ -3212,8 +3281,10 @@ def test_native_copy():
              # Session 11: green and blue resampled inside islands (uv_islands, island_labels)
              ('orm_resampled', 'SET_GB', 'ao', dict(file_name='nc_gb_512.png', layout='ORM', green_blue='COPY',
                                                     resolution='512'), None)]
-    # Session 11: the C++ raster, dilation, UV islands and Soften counted, to see which code ran
-    calls = dict(raster_ids=0, dilate=0, soften=0, uv_islands=0)
+    # Session 11: the C++ raster, dilation, UV islands and Soften counted, to see which code ran; light-occlusion
+    # journal decision 46: a master's bands in one C++ call (run: the raster, the dilation and Soften inside it) and
+    # soften_context's folds (soften_build)
+    calls = dict(raster_ids=0, dilate=0, soften=0, uv_islands=0, run=0, soften_build=0)
     real = {n: getattr(nat, n) for n in calls}
 
     def counted(n):
@@ -3238,9 +3309,10 @@ def test_native_copy():
                                       target, kind=kind)
         assert not rep.get('error') and rep['copied'], rep
         ran = {k: v for k, v in calls.items() if v}
-        # the raster and the dilation always, Soften only when on, the UV islands when needed
-        assert ran.get('raster_ids') and ran.get('dilate'), (label, ran)
-        assert not ran.get('soften') or (s.soften_edges and kind == 'ao'), (label, ran)
+        # the raster and the dilation always (in the run), Soften only when on, the UV islands when needed
+        assert ran.get('run') or (ran.get('raster_ids') and ran.get('dilate')), (label, ran)
+        assert not (ran.get('soften') or ran.get('soften_build')) or (s.soften_edges and kind == 'ao'), (label, ran)
+        assert not s.soften_edges or kind != 'ao' or ran.get('soften_build'), (label, ran)
         assert bool(ran.get('uv_islands')) == (label.startswith(('orm_resampled', 'curvature'))), (label, ran)
         for k_, v_ in ran.items():
             totals[k_] += v_
@@ -3286,7 +3358,7 @@ def test_native_copy():
         orm_path.write_bytes(orm_bytes)
         for n, fn in real.items():
             setattr(nat, n, fn)
-    assert totals['raster_ids'] and totals['dilate'] and totals['uv_islands'], totals
+    assert (totals['run'] or (totals['raster_ids'] and totals['dilate'])) and totals['uv_islands'], totals
     print(f"PASS: test_native_copy, Session 11 (the C++ calls {totals})")
     print(f"PASS: test_native_copy ({len(results)} Apply configurations x C++ 12, 1 and {ALL_THREADS} threads = "
           f"{n_files} files: "
@@ -3625,7 +3697,10 @@ def test_unavailable():
             # a job started anyway fails in the second Blender, the reason in the log and the status
             reports = []
             op = SimpleNamespace(scope='SELECTED', hidden=True, wait=True, test_delay=0.0, tile=0, test_tile_delay=0.0,
+                                 lost_layers='REMOVE', then_apply=False,  # light-occlusion journal decision 48
                                  report=lambda kind, msg: reports.append(msg))
+            op._plan = lambda context: ao_bake.FSS_OT_AOBakeStart._plan(op, context)
+            op._launch = lambda context, plan: ao_bake.FSS_OT_AOBakeStart._launch(op, context, plan)
             # Refresh needs the DLL too (its scene rule, bake-post-native journal Session 5): the job starts on the
             # Refresh made above, with the DLL in place
             keep, store.refresh = store.refresh, lambda context, relink=True, instances=None: store._state
@@ -4032,6 +4107,83 @@ def ch_own_targets(exp, k1):
             m.albedo_target = m.emis_target = 'FILE'
             m.albedo_resolution = m.emis_resolution = str(SIZE)
     return found
+
+
+def test_pose_combine():
+    """Decision 116, in a new wheel scene (W in 8 poses, half sunk in SLAB, PEG posed with it): the scene's Pose
+    Combine is Most Lit by default and the object's override names it. Average (Full Quality) and Most Lit bake the
+    same poses with the same seeds and samples, so every master pixel of Most Lit is at least its Average (one 16-bit
+    step for the rounding) and the master is lighter on the whole; Most Lit gives every pose all the samples under
+    Split Samples too, Average splits them. Each switch, of the scene's setting or the object's override, makes the
+    master "surroundings changed". That Average keeps the keys of the masters baked before decision 116 is the
+    scene rule reference's check (its recorded hashes)."""
+    keep = POSE_RULE[0]
+    POSE_RULE[0] = None
+    try:
+        with rule_unrecorded():  # added after the scene rule reference was recorded
+            _test_pose_combine()
+    finally:
+        POSE_RULE[0] = keep
+
+
+def _test_pose_combine():
+    build_wheel_scene()
+    s = bpy.context.scene.fss_ao_bake
+    w = bpy.data.objects['W']
+    assert s.pose_combine == 'LIGHTEST', s.pose_combine
+    assert w.fss_ao_bake.pose_combine == 'DEFAULT'
+    assert ao_bake.object_pose_combine_items(w.fss_ao_bake, bpy.context)[0][1] == 'Default (Most Lit)'
+
+    def bake_w():
+        refresh()
+        select(['W'])
+        assert bpy.ops.fss.ao_bake_start(scope='SELECTED', hidden=True, wait=True) == {'FINISHED'}
+        status = store.read_status()
+        r = status['results'][0]
+        assert status['state'] == 'done' and r['status'] == 'baked' and r.get('n_poses') == 8, status
+        refresh()
+        assert grade_of('W') == 'UP_TO_DATE', grade_of('W')
+        folder, stem = store.bake_folder(), store._state['by_object']['W']
+        m = core.load_master(folder, stem)
+        entry = store.read_index(folder, use_cache=False)['masters'][stem]
+        return m['image'].astype(np.int64), m['filled'], entry
+
+    def item_w():
+        return store._state['items'][store._state['by_object']['W']]
+    # Average with all the samples in every pose: the reference Most Lit is compared with
+    s.pose_combine, s.sample_quality = 'AVERAGE', 'FULL'
+    refresh()
+    assert item_w()['pose_combine'] == 'AVERAGE'
+    img_a, fill_a, ent_a = bake_w()
+    samples = int(ent_a['samples'])  # the baker's (Cycles' or FSS OptiX's samples)
+    assert ent_a['pose_combine'] == 'AVERAGE' and ent_a['view_samples'] == [samples], ent_a
+    # Most Lit (the default) under Split Samples: every pose with all the samples
+    s.pose_combine, s.sample_quality = 'LIGHTEST', 'SPLIT'
+    refresh()
+    assert item_w()['pose_combine'] == 'LIGHTEST' and grade_of('W') == 'SURROUNDINGS', grade_of('W')
+    img_l, fill_l, ent_l = bake_w()
+    assert ent_l['pose_combine'] == 'LIGHTEST' and ent_l['view_samples'] == [samples], ent_l
+    assert (fill_a == fill_l).all() and img_a.shape == img_l.shape
+    f = fill_a
+    darker = int((img_l[f] < img_a[f] - 1).sum())
+    mean_a, mean_l = float(img_a[f].mean() / 65535), float(img_l[f].mean() / 65535)
+    assert darker == 0 and mean_l > mean_a + 0.01, (darker, mean_a, mean_l)
+    # the object's override: Average for W alone, then back to the scene's
+    w.fss_ao_bake.pose_combine = 'AVERAGE'
+    refresh()
+    assert item_w()['pose_combine'] == 'AVERAGE' and grade_of('W') == 'SURROUNDINGS', grade_of('W')
+    w.fss_ao_bake.pose_combine = 'DEFAULT'
+    refresh()
+    assert item_w()['pose_combine'] == 'LIGHTEST' and grade_of('W') == 'UP_TO_DATE', grade_of('W')
+    # Average under Split Samples shares the samples over the 8 poses
+    s.pose_combine = 'AVERAGE'
+    refresh()
+    _img, _fill, ent_s = bake_w()
+    assert ent_s['view_samples'] == [core.view_samples(samples, 8, True)], ent_s
+    s.pose_combine = 'LIGHTEST'
+    print(f"PASS: test_pose_combine (Most Lit mean {mean_l:.4f} against Average {mean_a:.4f}, no pixel darker; "
+          f"Most Lit at {ent_l['view_samples']} samples per pose under Split Samples, Average split "
+          f"{ent_s['view_samples']}; the scene's setting and the object's override make the master stale)")
 
 
 def test_material_channels():
@@ -5653,6 +5805,8 @@ elif __name__ == '__main__':
     test_object_preview()
     test_poses()  # last: it replaces the scene with the wheel's
     test_move_together()  # in the wheel's scene
+    test_muted_animation()  # light-occlusion journal decision 17, in the wheel's scene
+    test_pose_combine()  # decision 116, in a new wheel scene
     test_material_channels()  # decisions 79 to 83, in a scene of its own
     test_layout_kept()  # decision 114, in the channel scene built again
     test_cycles_output()  # a second Material Output for Cycles, in the channel scene built again

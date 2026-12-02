@@ -19,8 +19,9 @@ the seed offset `seed`; each target's LO, stored GI, texel weights (the 3D area 
 its triangle's UV area in pixels) and world points into <run>/<k>.npz, the index entries' LO records into
 <run>/entries.json, and with png=1 the LO (linear, 16-bit) and the GI tint (stored, sRGB 8-bit) as PNGs. Measurements
 of where the add-on and the prototype differ: portal_front=1 bakes with the prototype's portal (FSS_LO_BAKE_PORTAL_FRONT:
-emission on the front only, black behind, instead of P15's both sides); movers=1 adds to the occluders the movers the
-AO's scene rule leaves out because their motion is not sampled (auto-bake decision 59).
+emission on the front only, black behind, instead of P15's both sides); movers=1 added to the occluders the movers the
+AO's scene rule leaves out because their motion is not sampled (auto-bake decision 59); obsolete since decision 18,
+which gives LO its own blockers (Session 13).
 compare: the area-weighted mean LO of each target and of each run against the prototype's D + lum(Breal)
 (tests/_work/lo_gi/review512/<k>_D.npy, <k>_Breal.npy, texels >= 0, which Smart UV packs at one density); the noise
 of each sample count as the RMS of the two seeds' difference (as the prototype's analyze.py); into compare.json.
@@ -140,12 +141,7 @@ def bake(t, a):
     s.lo_samples = int(a['samples'])
     run = OUT / a['run']
     run.mkdir(parents=True, exist_ok=True)
-    if a['movers'] == '1':
-        rule = t.store.lo_scene_names
-
-        def with_movers(scene_, meshes, occluders):
-            return rule(scene_, meshes, [o for o in meshes if t.store.is_occluder(o, scene_)])
-        t.store.lo_scene_names = with_movers
+    assert a['movers'] != '1', 'movers=1: obsolete since decision 18 (LO takes every shown mesh, movers too)'
     t.tb.refresh()
     keys = a['targets'].split(',')
     names = [TARGETS[k] for k in keys]
