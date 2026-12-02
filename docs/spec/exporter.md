@@ -87,11 +87,14 @@ forks do, not that a single FSS feature works.
 - **Status:** implemented
 - **Requirement:** An Anisotropic or Hair material with an anisotropic texture shows the effect in Material Preview
   and Rendered views: true anisotropy in Cycles, an approximation in EEVEE. The material's own Principled BSDF, its
-  Material Output and the artist's image stay as they are, and every export is identical with and without the
-  preview. Metal, emission and alpha work in both engines. Without the texture the material is unchanged. The preview
+  Material Output stay as they are, and every export is identical with and without the preview. The anisotropic
+  image is set to Non-Color, as a normal map (not when a colour slot of some material uses the same image); no copy
+  of it is made, and copies made by earlier versions (`.fss_aniso_preview`) are removed. Metal, emission and alpha work in both engines. Without the texture the material is unchanged. The preview
   appears when the texture is set and when a file opens; the operator Update Material Nodes applies it to all such
-  materials of the file.
-- **Decision:** AP S1 decisions 1 to 5
+  materials of the file, and is shown only on a material whose preview a rebuild would change. The clearcoat preview
+  follows the same rules: its colour and roughness image is set to sRGB with the alpha as data (the slot asks for
+  sRGB), its normal image to Non-Color, no copy is made and earlier copies (`.fss_coat_preview`) are removed.
+- **Decision:** AP S1 decisions 1 to 5, S2 decision 6
 - **Test:** `tests/test_anisotropic_preview.py`
 - **Code:** `anisotropic_preview.py`; marked lines in `blender/material/msfs_material_anisotropic.py`,
   `blender/material/msfs_material_hair.py`, `io/com/extensions/material/asobo_material_anisotropic.py`

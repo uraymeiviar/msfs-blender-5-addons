@@ -641,6 +641,32 @@ def msfs_get_detail_normal_tex_config(self, blend_mask_texture_index=-1):
 # endregion
 
 
+# region FSS: Dither keeps a valid core alphaMode
+# Asobo 8.4.2 copies the material's Alpha Mode into the core glTF alphaMode (AsoboMaterialCommon.to_extension for MSFS
+# 2024, MSFS2020_Material_IO.export for MSFS 2020), so a Dither material was written as "alphaMode": "DITHER", which glTF
+# does not allow (OPAQUE, MASK, BLEND); the package builder warns "unknown alpha mode, defaulting to opaque". Asobo's
+# own samples and 3ds Max exporter write no core alphaMode (OPAQUE) and only ASOBO_material_alphamode_dither. The
+# dither extension runs after the core alphaMode is set in both lists.
+_original_dither_to_extension = None
+_original_dither_to_extension_2020 = None
+
+
+def _opaque_core_alpha(gltf2_material):
+    if gltf2_material.alpha_mode == "DITHER":
+        gltf2_material.alpha_mode = "OPAQUE"
+
+
+def msfs_dither_to_extension(blender_material, gltf2_material, export_settings):
+    _original_dither_to_extension(blender_material, gltf2_material, export_settings)
+    _opaque_core_alpha(gltf2_material)
+
+
+def msfs2020_dither_to_extension(blender_material, gltf2_material, export_settings):
+    _original_dither_to_extension_2020(blender_material, gltf2_material, export_settings)
+    _opaque_core_alpha(gltf2_material)
+# endregion
+
+
 # region FSS: inverse bind matrices of an armature below a bone
 # With Rest Position Armature (always on for MSFS), the Khronos tree writes an object parented to a bone, and
 # everything below it, at its rest-pose world (VExportTree: _rest @ _delta, original_matrix_world keeps the posed one).
@@ -812,6 +838,16 @@ def register():
     if _original_get_detail_normal_tex_config is None:
         _original_get_detail_normal_tex_config = GltfMaterial.get_detail_normal_tex_config
         GltfMaterial.get_detail_normal_tex_config = msfs_get_detail_normal_tex_config
+    global _original_dither_to_extension
+    from io_scene_gltf2_msfs_fss.io.com.extensions.material.asobo_material_alphamode_dither import AsoboAlphaModeDither
+    if _original_dither_to_extension is None:
+        _original_dither_to_extension = AsoboAlphaModeDither.to_extension
+        AsoboAlphaModeDither.to_extension = staticmethod(msfs_dither_to_extension)
+    global _original_dither_to_extension_2020
+    from io_scene_gltf2_msfs_fss._msfs2020.com.msfs_material_props import AsoboAlphaModeDither as Dither2020
+    if _original_dither_to_extension_2020 is None:
+        _original_dither_to_extension_2020 = Dither2020.to_extension
+        Dither2020.to_extension = staticmethod(msfs2020_dither_to_extension)
 
     # Not following pep8 but import must be done in register in order to correctly patch exporter in background mode.
     global _original_gather_sample_object_channel
@@ -930,6 +966,16 @@ def unregister():
     if _original_get_detail_normal_tex_config is not None:
         GltfMaterial.get_detail_normal_tex_config = _original_get_detail_normal_tex_config
         _original_get_detail_normal_tex_config = None
+    global _original_dither_to_extension
+    from io_scene_gltf2_msfs_fss.io.com.extensions.material.asobo_material_alphamode_dither import AsoboAlphaModeDither
+    if _original_dither_to_extension is not None:
+        AsoboAlphaModeDither.to_extension = staticmethod(_original_dither_to_extension)
+        _original_dither_to_extension = None
+    global _original_dither_to_extension_2020
+    from io_scene_gltf2_msfs_fss._msfs2020.com.msfs_material_props import AsoboAlphaModeDither as Dither2020
+    if _original_dither_to_extension_2020 is not None:
+        Dither2020.to_extension = staticmethod(_original_dither_to_extension_2020)
+        _original_dither_to_extension_2020 = None
 
     # Reload patched modules to undo patch - Force Keep Animation
     to_reload = []

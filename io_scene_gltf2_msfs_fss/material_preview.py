@@ -70,7 +70,7 @@ OMR_OCCLUSION_NODE = "FSS Occlusion"
 OMR_EITHER_NODE = "FSS Occlusion Detail Or Blend"
 DETAIL_NORMAL_PREFIX = "FSS Detail Normal "
 DETAIL_NORMAL_MIX = DETAIL_NORMAL_PREFIX + "Mix"
-_IMAGE_COPY_SUFFIX = ".fss_coat_preview"
+_IMAGE_COPY_SUFFIX = ".fss_coat_preview"  # copies made by the preview before 20261125, only removed now
 _INPUTS = MSFS2024_PrincipledBSDFInputs
 _P = MSFS2024_MaterialProperties
 
@@ -297,25 +297,26 @@ def _remove_coat_nodes(owner):
         owner.nodes.remove(node)
 
 
-def _preview_image(image, colorspace):
+def _read_image(image, colorspace, alpha_as_data=False):
     """
-    The image for a preview node, read in `colorspace` with its alpha as data.
-
-    The artist's image stays as it is: the material property is what gets exported, and Asobo's slot validation
-    keeps it Non-Color.
+    Set the artist's image to `colorspace` (and its alpha to Channel Packed, read as data) for the coat node to read it
+    directly. No copy is made: the clearcoat slot asks for the same setting when the texture is set (marked # FSS in
+    msfs_material_properties_update.py), and the colour space does not change the exported file.
     """
-    if image is None or (image.colorspace_settings.name == colorspace and image.alpha_mode == "CHANNEL_PACKED"):
+    if image is None or image.library:
         return image
-    name = image.name + _IMAGE_COPY_SUFFIX + "." + colorspace
-    copy = bpy.data.images.get(name)
-    if copy is None or copy.filepath != image.filepath:
-        if copy is not None:
-            bpy.data.images.remove(copy)
-        copy = image.copy()
-        copy.name = name
-        copy.colorspace_settings.name = colorspace
-        copy.alpha_mode = "CHANNEL_PACKED"
-    return copy
+    if image.colorspace_settings.name != colorspace:
+        image.colorspace_settings.name = colorspace
+    if alpha_as_data and image.alpha_mode != "CHANNEL_PACKED":
+        image.alpha_mode = "CHANNEL_PACKED"
+    return image
+
+
+def remove_unused_copies():
+    """Remove the copies that earlier versions of the coat preview made (`.fss_coat_preview.<colour space>`) once
+    unused."""
+    for image in [i for i in bpy.data.images if _IMAGE_COPY_SUFFIX in i.name and i.users == 0]:
+        bpy.data.images.remove(image)
 
 
 def _build_coat(owner, principled, uv):
@@ -374,7 +375,7 @@ def _build_coat(owner, principled, uv):
             link(links, separate.outputs[1], roughness_factor.inputs[0])
     elif coat_image is not None:
         texture = add("Color Roughness", MSFS2024_ShaderNodeTypes.SHADERNODETEXIMAGE.value, -300.0, -200.0)
-        texture.image = _preview_image(coat_image, "sRGB")
+        texture.image = _read_image(coat_image, "sRGB", alpha_as_data=True)
         link(links, tiled_uv("Color Roughness UV", _attr(material, _P.CLEARCOATCOLORROUGHNESSTILING), -200.0), texture.inputs[0])
         link(links, texture.outputs[0], bsdf.inputs["Coat Tint"])
         link(links, texture.outputs[1], roughness_factor.inputs[0])
@@ -386,7 +387,7 @@ def _build_coat(owner, principled, uv):
     normal_image = _attr(material, _P.CLEARCOATNORMALTEXTURE)
     if normal_image is not None:
         texture = add("Normal Texture", MSFS2024_ShaderNodeTypes.SHADERNODETEXIMAGE.value, -300.0, -600.0)
-        texture.image = _preview_image(normal_image, "Non-Color")
+        texture.image = _read_image(normal_image, "Non-Color")
         link(links, tiled_uv("Normal UV", _attr(material, _P.CLEARCOATNORMALTILING), -600.0), texture.inputs[0])
         normal_map = add("Normal Map", MSFS2024_ShaderNodeTypes.SHADERNODENORMALMAP.value, 0.0, -600.0)
         normal_map.inputs["Strength"].default_value = _attr(material, _P.CLEARCOATNORMALFACTOR)
@@ -414,6 +415,49 @@ def _build_coat(owner, principled, uv):
         link(links, bsdf.outputs[0], output.inputs[0])
 
 
+def coat_needs_update(material):
+    """
+    Whether a rebuild would change the coat preview of `material` (Clearcoat): read only, for the panel. Checks what
+    the rebuild derives from the material (its branch, textures, colour spaces, factors and tilings); False for a tree
+    the rebuild cannot handle.
+    """
+    nodes = material.node_tree.nodes
+    principled = nodes.get(MSFS2024_ShaderNodes.PRINCIPLEDBSDF.value)
+    if principled is None or nodes.get(MSFS2024_GroupNodes.UVGROUP.value) is None:
+        return False
+    if any(_IMAGE_COPY_SUFFIX in i.name for i in bpy.data.images):
+        return True
+    node = lambda name: nodes.get(COAT_PREFIX + name)
+    if any(node(name) is None for name in ("Preview", "BSDF", "Roughness", "Eevee Output", "Cycles Output")):
+        return True
+    if abs(node("Roughness").inputs[1].default_value - _attr(material, _P.CLEARCOATROUGHNESSFACTOR)) > 1e-6:
+        return True
+
+    def texture_stale(name, uv_name, image, colorspace, tiling, alpha_as_data=False):
+        texture = node(name)
+        if image is None:
+            return texture is not None
+        if texture is None or texture.image != image or image.colorspace_settings.name != colorspace:
+            return True
+        if alpha_as_data and image.alpha_mode != "CHANNEL_PACKED":
+            return True
+        scale = node(uv_name)
+        return scale is None or abs(scale.inputs["Scale"].default_value - tiling) > 1e-6
+
+    uniform = _attr(material, _P.CLEARCOATINVERSEROUGHNESS)
+    coat_image = None if uniform else _attr(material, _P.CLEARCOATCOLORROUGHNESSTEXTURE)
+    if texture_stale("Color Roughness", "Color Roughness UV", coat_image, "sRGB", _attr(material, _P.CLEARCOATCOLORROUGHNESSTILING), True):
+        return True
+    normal_image = _attr(material, _P.CLEARCOATNORMALTEXTURE)
+    if texture_stale("Normal Texture", "Normal UV", normal_image, "Non-Color", _attr(material, _P.CLEARCOATNORMALTILING)):
+        return True
+    if normal_image is not None:
+        normal_map = node("Normal Map")
+        if normal_map is None or abs(normal_map.inputs["Strength"].default_value - _attr(material, _P.CLEARCOATNORMALFACTOR)) > 1e-6:
+            return True
+    return False
+
+
 def sync(owner):
     """Rebuild the clearcoat preview branch of `owner` (an MSFS2024_Material of type Clearcoat)."""
     if owner.node_tree is None:
@@ -421,6 +465,7 @@ def sync(owner):
     principled = get_node_by_name(owner.nodes, MSFS2024_ShaderNodes.PRINCIPLEDBSDF.value)
     uv_group = get_node_by_name(owner.nodes, MSFS2024_GroupNodes.UVGROUP.value)
     _remove_coat_nodes(owner)
+    remove_unused_copies()
     if principled is None or uv_group is None:
         return  # not an MSFS 2024 preview tree, for instance a legacy MSFS 2020 one
     # Asobo's links from the clearcoat textures to today's Principled (Coat Tint, Coat Roughness, Coat Normal) stay:

@@ -531,7 +531,7 @@ class MSFS2024_Clearcoat(material_preview.ClearcoatPreviewMixin, MSFS2024_Materi
             prop=MSFS2024_MaterialProperties.CLEARCOATNORMALTEXTURE.attribute_name(),
             text=MSFS2024_MaterialProperties.CLEARCOATNORMALTEXTURE.property_name()
         )
-        anisotropic_preview.draw_update_operator(box, material, always=True)  # FSS
+        anisotropic_preview.draw_update_operator(box, material)  # FSS
         
         ## Wear Albedo (RGB) Mask (A)
         MSFS2024_MaterialUtilsUI.draw_wear_albedo_mask_texture_prop(

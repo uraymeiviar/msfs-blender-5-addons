@@ -569,7 +569,8 @@ class MSFS2024_MaterialPropUpdate:
             material,
             MSFS2024_MaterialProperties.CLEARCOATCOLORROUGHNESSTEXTURE.attribute_name(),
             msfs_image.ImageAlphaMode.NONE,
-            msfs_image.ImageColorSpace.NON_COLOR,
+            # FSS: the colour (RGB) is a colour, as the SDK documents; the coat preview reads the image without a copy
+            msfs_image.ImageColorSpace.SRGB,
         )
         if isinstance(msfs_material, MSFS2024_Clearcoat):
             msfs_material.set_clearcoat_tex(image)

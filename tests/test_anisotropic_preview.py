@@ -67,6 +67,22 @@ def image(name, pixel, colorspace):
     return im
 
 
+def image16(name, pixel, colorspace):
+    """A 16-bit PNG, as the cockpit's _XYR16 textures: Blender reads it into a float buffer."""
+    path = SCRATCH_DIR / 'tex' / f'{name}.png'
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        im = bpy.data.images.new(name, 8, 8, alpha=False, float_buffer=True)
+        im.pixels = list(pixel) * 64
+        settings = bpy.context.scene.render.image_settings
+        settings.file_format, settings.color_mode, settings.color_depth = 'PNG', 'RGB', '16'
+        im.save_render(str(path))
+        bpy.data.images.remove(im)
+    im = bpy.data.images.load(str(path), check_existing=True)
+    im.colorspace_settings.name = colorspace
+    return im
+
+
 def new_material(name, material_type, with_aniso=True):
     material = bpy.data.materials.new(name)
     material.msfs_material_type = material_type
@@ -74,7 +90,7 @@ def new_material(name, material_type, with_aniso=True):
     material.msfs_occlusion_metallic_roughness_texture = image('t_comp', (1, 0.3, 0, 1), 'Non-Color')
     material.msfs_normal_texture = image('t_norm', (0.5, 0.5, 1, 1), 'Non-Color')
     if with_aniso:
-        setattr(material, ANISO, image(f't_aniso_{name}', (0.8, 0.6, 0.7, 1), 'Non-Color'))
+        setattr(material, ANISO, image16(f't_aniso_{name}', (0.8, 0.6, 0.7, 1), 'Non-Color'))
     return material
 
 
@@ -162,16 +178,38 @@ def test_standard_ignores_image():
 
 def test_colorspace():
     material = new_material('colorspace', 'msfs_anisotropic', with_aniso=False)
-    srgb = image('t_aniso_srgb', (0.8, 0.6, 0.7, 1), 'sRGB')
-    material.msfs_base_color_texture = srgb  # the same image in another slot, which needs sRGB
+    srgb = image16('t_aniso_srgb', (0.8, 0.6, 0.7, 1), 'sRGB')
+    images_before = len(bpy.data.images)
     setattr(material, ANISO, srgb)
     node_image = material.node_tree.nodes['Anisotropic Tex'].image
     check(getattr(material, ANISO) == srgb, "the artist's image stays in the property")
-    check(srgb.colorspace_settings.name == 'sRGB', "the artist's image keeps its colour space")
-    check(node_image != srgb and node_image.colorspace_settings.name == 'Non-Color', 'the node reads the image as Non-Color')
+    check(srgb.colorspace_settings.name == 'Non-Color', 'the anisotropic image is set to Non-Color, as a normal map')
+    check(node_image == srgb, 'the node reads the image itself')
+    check(len(bpy.data.images) == images_before, 'no image is made')
+
+    # An image that is also a colour texture: keeps sRGB, and still no copy
+    shared = new_material('colorspace_shared', 'msfs_anisotropic', with_aniso=False)
+    colour = image('t_aniso_colour', (0.8, 0.6, 0.7, 1), 'sRGB')
+    shared.msfs_base_color_texture = colour
     images_before = len(bpy.data.images)
-    setattr(material, ANISO, srgb)
-    check(len(bpy.data.images) == images_before, 'setting it again makes no further copy')
+    setattr(shared, ANISO, colour)
+    check(colour.colorspace_settings.name == 'sRGB', 'an image also used as a base colour keeps sRGB')
+    check(shared.node_tree.nodes['Anisotropic Tex'].image == colour, 'the node reads that image itself')
+    check(len(bpy.data.images) == images_before, 'no image is made for it either')
+
+    # A file saved with a copy of the earlier preview: the next rebuild drops the copy
+    old = new_material('colorspace_old', 'msfs_anisotropic', with_aniso=False)
+    old_image = image('t_aniso_old_copy', (0.8, 0.6, 0.7, 1), 'sRGB')
+    setattr(old, ANISO, old_image)
+    copy = old_image.copy()
+    copy.name = old_image.name + '.fss_aniso_preview'
+    old.node_tree.nodes['Anisotropic Tex'].image = copy
+    old_image.colorspace_settings.name = 'sRGB'
+    check(copy.users == 1, 'an earlier copy in use, as in a saved file')
+    MSFS2024_MaterialPropUpdate.get_material(old).force_update_nodes()
+    check(not [i for i in bpy.data.images if i.name.endswith('.fss_aniso_preview')], 'the rebuild removes the earlier copy')
+    check(old.node_tree.nodes['Anisotropic Tex'].image == old_image, 'and the node reads the image itself')
+    check(old_image.colorspace_settings.name == 'Non-Color', 'which is now Non-Color')
 
 
 def test_operator():
@@ -181,9 +219,27 @@ def test_operator():
     ap._remove_preview_nodes(MSFS2024_MaterialPropUpdate.get_material(material))
     material.node_tree.nodes['Anisotropic Tex'].image = None
     check(not preview_nodes(material), 'an old material has no preview nodes')
+    check(ap.needs_update(material), 'the button shows for it')
     result = bpy.ops.msfs_fss.update_material_nodes()
     check(result == {'FINISHED'}, 'the operator finishes')
     check(preview_nodes(material), 'the operator adds the preview nodes')
+    check(not ap.needs_update(material), 'and the button is gone')
+    check(not any(ap.needs_update(m) for m in bpy.data.materials if m.msfs_material_type in ap._MATERIAL_TYPES),
+          'no material of this file shows the button after the operator')
+
+    # Out of step with its texture: the image set to sRGB by hand, a preview group of an older add-on
+    getattr(material, ANISO).colorspace_settings.name = 'sRGB'
+    check(ap.needs_update(material), 'the button shows after the image is set to sRGB')
+    bpy.ops.msfs_fss.update_material_nodes()
+    check(not ap.needs_update(material), 'one click and it is gone')
+    material.node_tree.nodes[ap.NODE_PREFIX + 'EEVEE'].node_tree = bpy.data.node_groups.new('.FSS Anisotropic EEVEE v1', 'ShaderNodeTree')
+    check(ap.needs_update(material), 'the button shows for a preview group of an older add-on')
+    bpy.ops.msfs_fss.update_material_nodes()
+    check(not ap.needs_update(material), 'one click and it is gone')
+
+    # Without the texture: a material without preview shows no button
+    plain = new_material('no_texture', 'msfs_anisotropic', with_aniso=False)
+    check(not ap.needs_update(plain), 'a material without the texture shows no button')
     count = len(preview_nodes(material))
     bpy.ops.msfs_fss.update_material_nodes()
     check(len(preview_nodes(material)) == count, 'running it again changes nothing')
@@ -322,7 +378,7 @@ def test_render_features(material_type):
     check(cycles[3] > 0.95, f'alpha mask above the cutoff: Cycles opaque, alpha {cycles[3]:.2f}')
 
 
-def export_scene(mode, preview, out_dir):
+def export_scene(mode, preview, out_dir, aniso_colorspace=None):
     """One Anisotropic and one Hair material on a grid; returns the glTF's material sections and all file hashes."""
     bpy.ops.wm.read_homefile(use_empty=True)
     bpy.ops.mesh.primitive_grid_add(x_subdivisions=4, y_subdivisions=4, size=1)
@@ -335,6 +391,8 @@ def export_scene(mode, preview, out_dir):
             setattr(material, ANISO, material.msfs_base_color_texture)
         if not preview:
             ap._remove_preview_nodes(MSFS2024_MaterialPropUpdate.get_material(material))
+        if aniso_colorspace and name != 'Shared':
+            getattr(material, ANISO).colorspace_settings.name = aniso_colorspace
         obj.data.materials.append(material)
     scene = bpy.context.scene
     shutil.rmtree(out_dir, ignore_errors=True)
@@ -369,6 +427,10 @@ def export_scene(mode, preview, out_dir):
         scene.msfs_fss_export_target = 'MSFS2020' if mode == 'fs20' else 'MSFS2024'
         bpy.ops.export_scene.gltf(filepath=str(out_dir / 'belt.gltf'), export_format='GLTF_SEPARATE', use_visible=True,
                                   export_image_format='AUTO')
+    if aniso_colorspace:
+        # Not circular: the export itself must not have switched the image back
+        spaces = {i.colorspace_settings.name for i in bpy.data.images if i.name.startswith('t_aniso_')}
+        check(spaces == {aniso_colorspace}, f'the export ran with {aniso_colorspace} anisotropic images ({spaces})')
     files = {p.name: hashlib.md5(p.read_bytes()).hexdigest() for p in out_dir.iterdir() if p.suffix != '.gltf'}
     gltf = json.loads((out_dir / 'belt.gltf').read_text(encoding='utf8'))
     sections = {k: gltf.get(k) for k in ('materials', 'textures', 'images', 'samplers', 'extensionsUsed', 'extensionsRequired', 'meshes')}
@@ -381,6 +443,10 @@ def test_exports():
         with_preview, with_files = export_scene(mode, True, SCRATCH_DIR / f'{mode}_with')
         check(with_preview == without, f'{label}: same glTF with and without the preview')
         check(with_files == without_files, f'{label}: same files with and without the preview')
+        # The preview sets the anisotropic image to Non-Color: an export from an sRGB image (as before) is the same
+        srgb, srgb_files = export_scene(mode, True, SCRATCH_DIR / f'{mode}_srgb', aniso_colorspace='sRGB')
+        check(srgb == with_preview, f'{label}: same glTF from an sRGB anisotropic image')
+        check(srgb_files == with_files, f'{label}: same files from an sRGB anisotropic image')
         if mode == 'plain':
             check(without['materials'][0].get('normalTexture') is not None, 'plain export: the normal texture is there')
             check('KHR_materials_anisotropy' not in (without.get('extensionsUsed') or []), 'plain export: no KHR anisotropy')

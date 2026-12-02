@@ -40,7 +40,8 @@ import io_scene_gltf2_msfs_fss  # noqa: E402,F401
 addon_utils.enable(ADDON, default_set=True)
 assert Path(sys.modules[ADDON].__file__).resolve().is_relative_to(REPO_ROOT), sys.modules[ADDON].__file__
 
-from io_scene_gltf2_msfs_fss import material_preview as mp  # noqa: E402
+from io_scene_gltf2_msfs_fss import material_preview as mp
+from io_scene_gltf2_msfs_fss.blender.material.msfs_material_properties_update import MSFS2024_MaterialPropUpdate  # noqa: E402
 
 SCRATCH_DIR = REPO_ROOT / 'tests' / '_work' / 'material_preview_scratch'
 PRINCIPLED = 'Principled BSDF Shader'
@@ -167,17 +168,31 @@ def test_clearcoat_tree():
 def test_images():
     print('--- images')
     material = new_material('images', coat=False, coat_normal=False)
-    srgb = image('t_coat_shared', (0.9, 0.2, 0.2, 0.5), 'sRGB')
-    material.msfs_clearcoat_color_roughness_texture = srgb
+    data = image('t_coat_shared', (0.9, 0.2, 0.2, 0.5), 'Non-Color')
+    count = len(bpy.data.images)
+    material.msfs_clearcoat_color_roughness_texture = data
     artist = material.msfs_clearcoat_color_roughness_texture
     node_image = material.node_tree.nodes[P + 'Color Roughness'].image
-    check(node_image is not artist, 'the coat node reads a copy')
-    check(node_image.colorspace_settings.name == 'sRGB' and node_image.alpha_mode == 'CHANNEL_PACKED',
-          'the copy is read as colour with its alpha as data')
-    check(artist.colorspace_settings.name == 'Non-Color', "the artist's image keeps Asobo's slot setting")
-    count = len(bpy.data.images)
+    check(artist is data, "the artist's image stays in the slot")
+    check(node_image is artist, 'the coat node reads the image itself')
+    check(artist.colorspace_settings.name == 'sRGB' and artist.alpha_mode == 'CHANNEL_PACKED',
+          'the image is read as colour with its alpha as data')
+    check(len(bpy.data.images) == count, 'no image is made')
+    material.msfs_clearcoat_color_roughness_texture = None
+    material.msfs_clearcoat_color_roughness_texture = data
+    check(material.msfs_clearcoat_color_roughness_texture is data and len(bpy.data.images) == count,
+          'setting it again keeps the same image, still none made')
     material.msfs_clearcoat_roughness_factor = 0.5
-    check(len(bpy.data.images) == count, 'a rebuild makes no further copy')
+    check(len(bpy.data.images) == count, 'a rebuild makes none either')
+    check(not mp.coat_needs_update(material), 'a material built by the add-on shows no button')
+
+    # A file saved with a copy of the earlier preview: the next rebuild drops it
+    copy = data.copy()
+    copy.name = data.name + '.fss_coat_preview.sRGB'
+    material.node_tree.nodes[P + 'Color Roughness'].image = copy
+    check(copy.users == 1, 'an earlier copy in use, as in a saved file')
+    MSFS2024_MaterialPropUpdate.get_material(material).force_update_nodes()
+    check(not [i for i in bpy.data.images if '.fss_coat_preview' in i.name], 'the rebuild removes the earlier copy')
 
 
 def test_occlusion_strength():
@@ -309,10 +324,22 @@ def test_saved_without_preview():
     bpy.ops.wm.open_mainfile(filepath=str(blend))
     check(len(outputs(bpy.data.materials['old'])) == 3, 'saving and opening again does not add outputs')
 
+    check(not mp.coat_needs_update(bpy.data.materials['old']), 'after opening, the button does not show')
     strip_previews(bpy.data.materials['old'])
+    check(mp.coat_needs_update(bpy.data.materials['old']), 'without the coat branch, the button shows')
     result = bpy.ops.msfs_fss.update_material_nodes()
     check(result == {'FINISHED'}, 'the operator finishes')
     check(coat_nodes(bpy.data.materials['old']), 'the operator adds the coat branch')
+    check(not mp.coat_needs_update(bpy.data.materials['old']), 'and the button is gone')
+    old = bpy.data.materials['old']
+    old.msfs_clearcoat_color_roughness_texture.colorspace_settings.name = 'Non-Color'
+    check(mp.coat_needs_update(old), 'the button shows after the coat image is set to Non-Color by hand')
+    bpy.ops.msfs_fss.update_material_nodes()
+    check(not mp.coat_needs_update(old), 'one click and it is gone')
+    old.node_tree.nodes[P + 'Roughness'].inputs[1].default_value = 0.123
+    check(mp.coat_needs_update(old), 'the button shows when a factor is out of step')
+    bpy.ops.msfs_fss.update_material_nodes()
+    check(not mp.coat_needs_update(old), 'one click and it is gone')
     check_ao_always('the operator')
     check_detail_normal('the operator')
     count = len(bpy.data.materials['old'].node_tree.nodes)
@@ -496,7 +523,7 @@ def test_render_detail_normal():
           'of the base normal (EEVEE, Cycles)')
 
 
-def export_scene(mode, previews, out_dir):
+def export_scene(mode, previews, out_dir, coat_colorspace=None):
     """A Clearcoat and a Standard material on a grid; returns the glTF's material sections and all file hashes."""
     bpy.ops.wm.read_homefile(use_empty=True)
     bpy.ops.mesh.primitive_grid_add(x_subdivisions=4, y_subdivisions=4, size=1)
@@ -512,6 +539,9 @@ def export_scene(mode, previews, out_dir):
     standard.msfs_detail_normal_texture = image('t_detail_norm', (0.6, 0.45, 0.9, 1), 'Non-Color')
     standard.msfs_detail_normal_scale = 0.7
     coat.msfs_detail_normal_texture = image('t_detail_norm', (0.6, 0.45, 0.9, 1), 'Non-Color')  # base and detail
+    if coat_colorspace:  # the coat image as Asobo's slot set it before (Non-Color), alpha as it was loaded
+        coat.msfs_clearcoat_color_roughness_texture.colorspace_settings.name = coat_colorspace
+        coat.msfs_clearcoat_color_roughness_texture.alpha_mode = 'STRAIGHT'
     for material in (coat, standard):
         if not previews:
             strip_previews(material)
@@ -569,6 +599,10 @@ def test_exports():
             check(any('t_detail_norm' in u for u in images), f'{label}: the detail normal texture is exported ({images})')
         check(after == before, f'{label}: same glTF as the tree before these previews')
         check(after_files == before_files, f'{label}: same files as the tree before these previews')
+        old, old_files = export_scene(mode, False, SCRATCH_DIR / f'{mode}_noncolor', coat_colorspace='Non-Color')
+        image_state = {(i.colorspace_settings.name, i.alpha_mode) for i in bpy.data.images if i.name == 't_coat.png'}
+        check(image_state == {('Non-Color', 'STRAIGHT')}, f'{label}: that export ran with the old image settings ({image_state})')
+        check(old == before and old_files == before_files, f'{label}: same glTF and files as from the coat image set as before')
         if mode != 'plain':  # File > Export writes Asobo's coat links as KHR_materials_clearcoat, as before
             check('KHR_materials_clearcoat' not in (after.get('extensionsUsed') or []), f'{label}: no KHR clearcoat')
         if mode == 'fs24':

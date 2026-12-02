@@ -46,7 +46,7 @@ LOBE_OFFSETS = (-1.2, -0.6, 0.0, 0.6, 1.2)
 DIFFUSE_ENERGY = 0.96
 
 NON_COLOR = "Non-Color"
-_IMAGE_COPY_SUFFIX = ".fss_aniso_preview"
+_IMAGE_COPY_SUFFIX = ".fss_aniso_preview"  # copies made by the preview before 20261125, only removed now
 _IMAGE_ATTRIBUTE = MSFS2024_MaterialProperties.ANISODIRECTIONROUGHNESSTEXTURE.attribute_name()
 _MATERIAL_TYPES = (MSFS2024_MaterialTypes.ANISOTROPIC.value, MSFS2024_MaterialTypes.HAIR.value)
 _INPUTS = MSFS2024_PrincipledBSDFInputs
@@ -357,47 +357,90 @@ def _build_preview(owner, required):
     relink_alpha(owner)
 
 
-def _non_color_image(image):
-    """
-    The image for the preview node, read as data.
+def _colour_attributes():
+    return tuple(
+        p.attribute_name() for p in (
+            MSFS2024_MaterialProperties.BASECOLORTEXTURE,
+            MSFS2024_MaterialProperties.DETAILCOLORTEXTURE,
+            MSFS2024_MaterialProperties.BEHINDGLASSCOLORTEXTURE,
+        )
+    )
 
-    The artist's image stays as it is, unlike the other texture slots: the material property is what gets exported,
-    and an image that is also used in another slot with another colour space must not become two images in the glTF.
+
+def _used_as_colour(image):
+    attributes = _colour_attributes()
+    return any(getattr(m, a, None) == image for m in bpy.data.materials for a in attributes)
+
+
+def _read_as_data(image):
     """
-    if image is None or image.colorspace_settings.name == NON_COLOR:
-        return image
-    name = image.name + _IMAGE_COPY_SUFFIX
-    copy = bpy.data.images.get(name)
-    if copy is None:
-        copy = image.copy()
-        copy.name = name
-        copy.colorspace_settings.name = NON_COLOR
-    return copy
+    Set the anisotropic image to Non-Color: it holds a direction and a roughness, not a colour, as a normal map does.
+
+    No copy is made. An image that a colour slot of some material also uses keeps its colour space: switching it would
+    change that slot, and an anisotropic texture used as a colour is an artist's mistake the preview does not repair.
+    """
+    if image is None or image.library or image.colorspace_settings.name == NON_COLOR or _used_as_colour(image):
+        return
+    image.colorspace_settings.name = NON_COLOR
+
+
+def remove_unused_copies():
+    """Remove the Non-Color copies that earlier versions of the preview made (`.fss_aniso_preview`) once unused."""
+    for image in [i for i in bpy.data.images if i.name.endswith(_IMAGE_COPY_SUFFIX) and i.users == 0]:
+        bpy.data.images.remove(image)
+
+
+_REQUIRED = (
+    MSFS2024_AnisotropicNodes.ANISOTROPICTEX.value,
+    MSFS2024_AnisotropicNodes.SEPARATEANISOTROPIC.value,
+    MSFS2024_GroupNodes.OMRGROUP.value,
+    MSFS2024_GroupNodes.APPLYAOGROUP.value,
+    MSFS2024_GroupNodes.EMISSIVEGROUP.value,
+    MSFS2024_GroupNodes.UVGROUP.value,
+    MSFS2024_GroupNodes.NORMALGROUP.value,
+    MSFS2024_GroupNodes.ALPHAGROUP.value,
+    MSFS2024_ShaderNodes.EMISSIVESCALE.value,
+    MSFS2024_ShaderNodes.ROUGHNESSSCALE.value,
+    MSFS2024_ShaderNodes.PRINCIPLEDBSDF.value,
+)
+
+
+def needs_update(material):
+    """
+    Whether a rebuild would change the preview of `material` (Anisotropic or Hair): read only, for the panel.
+
+    False for a tree the rebuild cannot handle (not an MSFS 2024 preview tree), so the button never stays after a click.
+    """
+    tree = material.node_tree
+    if tree is None or any(tree.nodes.get(name) is None for name in _REQUIRED):
+        return False
+    nodes = tree.nodes
+    image = getattr(material, _IMAGE_ATTRIBUTE)
+    if nodes[MSFS2024_AnisotropicNodes.ANISOTROPICTEX.value].image != image:
+        return True
+    if any(_IMAGE_COPY_SUFFIX in i.name for i in bpy.data.images):
+        return True
+    if image is None:
+        return any(n.name.startswith(NODE_PREFIX) for n in nodes)
+    if not image.library and image.colorspace_settings.name != NON_COLOR and not _used_as_colour(image):
+        return True
+    for name, group in (("Cycles", CYCLES_GROUP), ("EEVEE", EEVEE_GROUP)):
+        node = nodes.get(NODE_PREFIX + name)
+        if node is None or node.node_tree is None or node.node_tree.name != group:
+            return True
+    return any(nodes.get(NODE_PREFIX + name) is None for name in ("Cycles BSDF", "Cycles Output", "EEVEE Output"))
 
 
 def sync(owner, image):
     """Set the anisotropic image on the tree of `owner` (an MSFS2024_Material) and rebuild the preview branches."""
-    required = {
-        name: get_node_by_name(owner.nodes, name)
-        for name in (
-            MSFS2024_AnisotropicNodes.ANISOTROPICTEX.value,
-            MSFS2024_AnisotropicNodes.SEPARATEANISOTROPIC.value,
-            MSFS2024_GroupNodes.OMRGROUP.value,
-            MSFS2024_GroupNodes.APPLYAOGROUP.value,
-            MSFS2024_GroupNodes.EMISSIVEGROUP.value,
-            MSFS2024_GroupNodes.UVGROUP.value,
-            MSFS2024_GroupNodes.NORMALGROUP.value,
-            MSFS2024_GroupNodes.ALPHAGROUP.value,
-            MSFS2024_ShaderNodes.EMISSIVESCALE.value,
-            MSFS2024_ShaderNodes.ROUGHNESSSCALE.value,
-            MSFS2024_ShaderNodes.PRINCIPLEDBSDF.value,
-        )
-    }
+    required = {name: get_node_by_name(owner.nodes, name) for name in _REQUIRED}
     if not all(required.values()):
         return  # not an MSFS 2024 preview tree, for instance a legacy MSFS 2020 one
 
     texture = required[MSFS2024_AnisotropicNodes.ANISOTROPICTEX.value]
-    texture.image = _non_color_image(image)
+    _read_as_data(image)
+    texture.image = image
+    remove_unused_copies()
     link(owner.links, required[MSFS2024_GroupNodes.UVGROUP.value].outputs[0], texture.inputs[0])
 
     _remove_preview_nodes(owner)
@@ -463,6 +506,18 @@ class MSFS_FSS_OT_update_material_nodes(bpy.types.Operator):
         return {"FINISHED"}
 
 
-def draw_update_operator(layout, material, always=False):
-    if always or getattr(material, _IMAGE_ATTRIBUTE) is not None:
+def draw_update_operator(layout, material):
+    """The button only when a rebuild would change this material's preview: a file from an older add-on or made
+    without this one, or a preview out of step with its textures."""
+    from . import material_preview
+
+    if material.library or material.node_tree is None:
+        return
+    if material.msfs_material_type in _MATERIAL_TYPES:
+        stale = needs_update(material)
+    elif material.msfs_material_type == MSFS2024_MaterialTypes.CLEARCOAT.value:
+        stale = material_preview.coat_needs_update(material)
+    else:
+        stale = False
+    if stale:
         layout.operator(MSFS_FSS_OT_update_material_nodes.bl_idname)

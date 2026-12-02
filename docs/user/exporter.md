@@ -70,8 +70,9 @@ Do not change the reference of a scene with converted materials unless you mean 
 **Anisotropic** and **Hair** materials with an **Anisotropic Direction (RG), Roughness Y (B)** texture show the effect in **Material Preview** and **Rendered** views: the highlights follow the direction in the texture, for example the woven stripes of a seat belt. It is a preview only; what is exported does not change.
 
 - **Nothing to set up.** Set the texture in the material panel and the effect appears. Clearing the texture returns the material to its plain look.
+- **The texture is set to Non-Color** when you set it and when the file opens, as normal maps are: it holds a direction and a roughness, not a colour. The exported texture is the same.
 - **Existing files:** after updating the add-on, restart Blender and open the file. The preview is added when the file opens.
-- **Update Material Nodes**, in the material panel under that texture, updates every Anisotropic and Hair material of the file. You only need it if the preview is missing, which can happen when another MSFS add-on is enabled next to this one.
+- **Update Material Nodes** appears in the material panel only when the material's preview is missing or out of step with its textures, for example in a file made without this add-on. One click updates every MSFS material of the file and the button goes away. Anisotropic, Hair and Clearcoat materials show it.
 - **Cycles** shows true anisotropy. **Material Preview** and **EEVEE** cannot, so they show an approximation made to match Cycles: the stripes on flat parts are close, on curved parts they are weaker.
 - **MSFS has the final word.** Use the preview to check the direction and placement of the effect, and check the final look in the simulator.
 - A Blender with an older add-on shows these materials without the effect. Their export is the same.
