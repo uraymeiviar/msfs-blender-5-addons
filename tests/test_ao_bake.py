@@ -3771,7 +3771,7 @@ def test_unavailable():
             # a job started anyway fails in the second Blender, the reason in the log and the status
             reports = []
             op = SimpleNamespace(scope='SELECTED', hidden=True, wait=True, test_delay=0.0, tile=0, test_tile_delay=0.0,
-                                 lost_layers='REMOVE', then_apply=False,  # light-occlusion journal decision 48
+                                 then_apply=False,
                                  report=lambda kind, msg: reports.append(msg))
             op._plan = lambda context: ao_bake.FSS_OT_AOBakeStart._plan(op, context)
             op._launch = lambda context, plan: ao_bake.FSS_OT_AOBakeStart._launch(op, context, plan)
@@ -4010,7 +4010,7 @@ def q16(v):
     return int(np.round(np.clip(v, 0.0, 1.0) * 65535.0))
 
 
-def ch_apply(material, groups, target='FILE', layout='ORM', objects=None, ao=False, own=True):
+def ch_apply(material, groups, target='FILE', layout='ORM', objects=None, ao=False, own=True, outdated='APPLY'):
     """Apply of these channels (the scene's apply toggles; ao: the AO too, first) for one texture set; its reports.
     own: the albedo's and emissive's own Target (decision 96) set as the AO's (ORM: in place) at SIZE; False: as they
     are."""
@@ -4025,7 +4025,7 @@ def ch_apply(material, groups, target='FILE', layout='ORM', objects=None, ao=Fal
         a.albedo_target = a.emis_target = 'SLOT' if target == 'ORM' else 'FILE'
         a.albedo_resolution = a.emis_resolution = str(SIZE)
     try:
-        reps = ao_bake_apply.apply(bpy.context, [mat], objects)
+        reps = ao_bake_apply.apply(bpy.context, [mat], objects, outdated=outdated)
     finally:
         s.apply_ao, s.apply_cm = keep
         ch_set(s, 'apply', ())
@@ -4497,19 +4497,56 @@ def test_material_channels():
         found['65 2.1'] = (f"{reps[0]['written_px']} px written (as before the edit), report "
                            f"'{[x for x in lines if 'applied anyway' in x][0].strip()}', against the Apply before the "
                            f"edit max {int(d_mc.max())}/65535, mean {float(d_mc.mean()):.3f}/65535")
+        # light-occlusion journal decision 57: Apply with Keep Texture: the texture's pixels kept, reported
+        sc = bpy.context.scene.fss_ao_bake
+        keep_ac = (sc.apply_ao, sc.apply_cm)
+        sc.apply_ao = sc.apply_cm = False
+        ch_set(sc, 'apply', ['albedo'])
+        listed = ao_bake_apply.outdated_layers(bpy.context, [bpy.data.materials['CH_TEX']])
+        ch_set(sc, 'apply', ())
+        sc.apply_ao, sc.apply_cm = keep_ac
+        assert listed == [('T1', ['Albedo'])], listed
+        reps_k = ch_apply('CH_TEX', ['albedo'], outdated='KEEP')
+        lines_k = ao_bake_apply.report_lines(reps_k[0])
+        assert reps_k[0].get('kept_outdated') == ['T1'] and not reps_k[0]['mesh_changed'], reps_k[0]
+        assert 'mesh changed since its bake, the texture kept: T1' in '\n'.join(lines_k), lines_k
+        out_k = read(out_dir / 'CH_TEX_ALBD_RGB16.png')[0][:, :, :3].astype(np.int64)
+        d_k = np.abs(out_k - out_mc)[np.repeat(mask[:, :, None], 3, axis=2)]
+        assert int(d_k.max()) == 0, int(d_k.max())
+        found['57 keep'] = f"outdated {listed}; Keep Texture: T1's {int(mask.sum())} px kept (max 0), reported"
+        # step 2.4 (decision 57): Albedo alone baked for the edited mesh: a new layout for the albedo; the AO,
+        # curvature, roughness, metal and emissive moved with the old layout into <stem>.o1, graded MESH
         stem_t1 = store._state['by_object']['T1']
+        old_layout = sorted(ch_layout_files('T1').values())
+        log_p = CH_WORK / 'channels.bake' / 'bake.log'
+        log_n = len(log_p.read_text(encoding='utf-8')) if log_p.is_file() else 0
         ch_bake(['T1'], groups=['albedo'])
+        log_new = log_p.read_text(encoding='utf-8')
+        log_new = log_new[log_n:] if len(log_new) >= log_n else log_new
         it = ch_item('T1')
-        assert it['grade'] == 'MISSING' and it['cm_grade'] == 'NEEDS_AO', (it['grade'], it['cm_grade'])
-        assert it['ch_grades'] == {'albedo': 'UP_TO_DATE'}, it['ch_grades']
+        rest = {g: 'MESH' for g in ALL if g != 'albedo'}
+        assert it['grade'] == 'MESH', (it['grade'], it['cm_grade'])
+        assert it['ch_grades'] == dict(rest, albedo='UP_TO_DATE'), it['ch_grades']
+        o1 = core.layout_stem(stem_t1, 'o1')
         assert not os.path.isfile(core.image_paths(folder, stem_t1)[0])
         assert not os.path.isfile(core.image_paths(folder, stem_t1, 'curv')[0])
+        assert os.path.isfile(core.image_paths(folder, o1)[0]) and os.path.isfile(core.image_paths(folder, o1, 'curv')[0])
+        assert all(os.path.isfile(p) for g in rest for p in core.channel_paths(folder, o1, g))
         assert sorted(ch_files('T1')) == sorted(os.path.basename(p) for p in core.channel_paths(folder, stem_t1,
                                                                                                'albedo'))
         assert ch_layout_files('T1') != layout0
+        _i, mp1, npz1 = core.master_paths(folder, o1)
+        assert sorted(file_hash(p) for p in (mp1, npz1)) == old_layout, 'the older layout is not the old one'
         e3, _ = ch_entry('T1')
         assert 'curvature' not in e3 and 'surround_hash' not in e3 and sorted(e3['channels']) == ['albedo'], e3
-        found['2.4'] = f"AO {it['grade']}, CM {it['cm_grade']}, channels {it['ch_grades']}"
+        assert sorted(e3['older']['o1']['groups']) == sorted(['ao', 'curv'] + list(rest)), e3['older']
+        assert 'kept in its older layout' in log_new, log_new[-2000:]
+        # Apply of the roughness reads it from the older layout (applied anyway, reported)
+        reps_r = ch_apply('CH_TEX', ['rough'])
+        assert reps_r[0]['mesh_changed'] == ['T1'] and reps_r[0]['written_px'] > 0, reps_r[0]
+        found['2.4'] = (f"AO {it['grade']}, CM {it['cm_grade']}, channels {it['ch_grades']}; older o1 "
+                        f"{sorted(e3['older']['o1']['groups'])}; roughness applied from it: "
+                        f"{reps_r[0]['written_px']} px")
         # step 2.7: a shared mesh's albedo from the chosen copy (S1 red, S2 blue)
         red, blue = q16(1.0), q16(0.0)
         shared = {}

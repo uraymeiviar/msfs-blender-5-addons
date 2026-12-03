@@ -1401,7 +1401,11 @@ def refresh(context, relink=True, instances=None):
                 continue
             old = match[0]
             entry = orphans.pop(old)
-            for src, dst in zip(core.all_master_files(folder, old), core.all_master_files(folder, stem)):
+            pairs = list(zip(core.all_master_files(folder, old), core.all_master_files(folder, stem)))
+            for aid in entry.get('older') or {}:  # light-occlusion journal decision 57: its older layouts too
+                pairs += zip(core.all_master_files(folder, core.layout_stem(old, aid)),
+                             core.all_master_files(folder, core.layout_stem(stem, aid)))
+            for src, dst in pairs:
                 if os.path.isfile(src):
                     os.replace(src, dst)
             entry.update(key=stem, name=item['name'], object=item['object'], mesh=item['mesh'],
@@ -1432,8 +1436,10 @@ def refresh(context, relink=True, instances=None):
 
 
 def grade(item, entry, folder):
-    if entry is None or not folder or not has_files(folder, item['key']):
+    if entry is None or not folder:
         return 'MISSING'
+    if not has_files(folder, item['key']):  # light-occlusion journal decision 57: the AO in an older layout
+        return 'MESH' if core.layer_source(folder, item['key'], entry, 'ao')[0] else 'MISSING'
     if entry.get('mesh_hash') != item['mesh_hash']:
         return 'MESH'
     if entry.get('surround_hash') != item['surround_hash'] and not vc_overwritten(entry):  # decision 88
@@ -1474,8 +1480,16 @@ def channel_grade(item, entry, folder, group):
     """Decisions 79 and 80: a material channel's grade (UP_TO_DATE, MESH, MISSING): MISSING without its entry or a
     file of it (an image, the layout's .ao.npz or .ao.map), MESH when the mesh it was baked from is not the item's; not
     stale when the material or the surroundings change."""
+    if not folder:
+        return 'MISSING'
+    aid, rec = core.layer_source(folder, item['key'], entry, group)
+    if aid:  # light-occlusion journal decision 57: in an older layout (baked for an older mesh)
+        stem = core.layout_stem(item['key'], aid)
+        _img, mp, npz = core.master_paths(folder, stem)
+        ok = all(os.path.isfile(p) for p in core.channel_paths(folder, stem, group) + [mp, npz])
+        return 'MESH' if ok else 'MISSING'
     c = ((entry or {}).get('channels') or {}).get(group)
-    if not c or not folder:
+    if not c:
         return 'MISSING'
     _img, mp, npz = core.master_paths(folder, item['key'])
     if not all(os.path.isfile(p) for p in core.channel_paths(folder, item['key'], group) + [mp, npz]):
@@ -1487,7 +1501,9 @@ def channel_grade(item, entry, folder, group):
 
 def channel_grades(item, entry, folder):
     """{group: grade} of the material channels the master's entry has (decision 79); the others are missing."""
-    have = ((entry or {}).get('channels') or {})
+    have = set((entry or {}).get('channels') or {})
+    for rec in ((entry or {}).get('older') or {}).values():  # decision 57: those in an older layout
+        have |= set(rec.get('groups') or ())
     return {g: channel_grade(item, entry, folder, g) for g in core.CHANNEL_GROUPS if g in have}
 
 
@@ -1572,32 +1588,6 @@ def bake_auto(stems, want_ao, want_cm, denoise=None, groups=(), channels=None, l
 
 
 LAYER_NAMES = dict(ao='AO', curv='Curvature', **core.CHANNEL_NAMES)
-
-
-def layout_losses(what, channels):
-    """Light-occlusion journal decision 48: what a bake would remove. A master whose mesh changed (its index entry's
-    mesh hash is not the item's, or its .ao.map or .ao.npz is gone) gets a new layout in the bake, which removes what
-    was baked into the old one (decision 81). Returns {stem: [groups]} of the layers on disk ('ao', 'curv', the material
-    channels) that this bake (what: {stem: (ao, cm, dn)}, channels: {stem: [groups]}) does not bake again."""
-    folder = _state.get('folder') or bake_folder()
-    masters = read_index(folder).get('masters', {}) if folder else {}
-    out = {}
-    for stem in sorted(set(what) | set(channels)):
-        item, entry = _state['items'].get(stem), masters.get(stem)
-        if item is None or entry is None:
-            continue
-        _img, mp, npz = core.master_paths(folder, stem)
-        if entry.get('mesh_hash') == item['mesh_hash'] and os.path.isfile(mp) and os.path.isfile(npz):
-            continue  # the layout is kept
-        ao, cm, _dn = what.get(stem, (False, False, False))
-        baked = ({'ao'} if ao else set()) | ({'curv'} if cm else set()) | set(channels.get(stem) or ())
-        have = [g for g in ('ao', 'curv') if any(os.path.isfile(p) for p in core.image_paths(folder, stem, g))]
-        have += [g for g in core.CHANNEL_GROUPS
-                 if any(os.path.isfile(p) for p in core.channel_paths(folder, stem, g))]
-        lost = [g for g in have if g not in baked]
-        if lost:
-            out[stem] = lost
-    return out
 
 
 def regrade():

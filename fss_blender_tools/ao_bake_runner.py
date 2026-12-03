@@ -1021,13 +1021,17 @@ def bake_item(item, coll):
             meta['object_uv'] = m['object_uv']
         # decision 55: an AO bake without CM keeps the old curvature only when the layout is the same
         keep_curv = None if item.get('cm', SET.get('curvature')) else _same_layout_curvature(item['key'], m, tri_src, mh)
+        cm_now = bool(item.get('cm', SET.get('curvature')))
+        older = dict((old_entry or {}).get('older') or {})
+        if not kept:  # light-occlusion journal decision 57: the layers not baked now kept in an older layout
+            older, moved = move_aside(item['key'], old_entry, {'ao'} | ({'curv'} if cm_now or keep_curv else set()))
+            if moved:
+                log(f"  {item['name']}: a new layout (the mesh changed): {', '.join(moved)} kept in its older layout "
+                    f"(Mesh Changed until baked again)")
         ts = time.time()
         files.finish(m, tri_src, meta)
         finished = True
-        if not kept:  # decision 81: a new layout; the material channels of the old one no longer fit
-            gone = _old_layers(item['key'], skip=('ao',) + (('curv',) if item.get('cm', SET.get('curvature')) else ()))
-            if gone:  # light-occlusion journal decision 48: said
-                log(f"  {item['name']}: a new layout (the mesh changed): {', '.join(gone)} of the old one removed")
+        if not kept:  # decision 81: a new layout; what is left of the old one's channels no longer fits
             _remove_files([p for g in core.CHANNEL_GROUPS for p in core.channel_paths(FOLDER, item['key'], g, True)])
         _remove_files([os.path.join(FOLDER, item['key'] + core.THUMB_EXT)])  # decision 31: no thumbnail any more
         t_save = time.time() - ts
@@ -1106,6 +1110,10 @@ def bake_item(item, coll):
         entry['instance'] = item['copies'][0]['object']
     if kept and (old_entry or {}).get('channels'):  # decision 81: the material channels in the kept layout stay
         entry['channels'] = old_entry['channels']
+    # light-occlusion journal decision 57: the AO (and a curvature baked now) leave their older layouts
+    older = prune_older(item['key'], older, {'ao'} | ({'curv'} if cm_now else set()))
+    if older:
+        entry['older'] = older
     update_index(entry)
     res = dict(status='baked', W=int(W), H=int(H), tile=int(tile), n_tiles=int(n), bake_s=round(t_core + t_skirt, 3),
                total_s=round(time.time() - t0, 3), peak_working_set_gb=entry['tiles']['peak_working_set_gb'],
@@ -1137,13 +1145,48 @@ def _same_layout_curvature(key, m, tri_src, mh):
     return c if same else None
 
 
-def _old_layers(key, skip=()):
-    """Light-occlusion journal decision 48: the names of the layers on disk a new layout removes (not those in skip:
-    'ao', 'curv', the material channel groups), for the log."""
-    out = [n for g, n in (('ao', 'AO'), ('curv', 'Curvature')) if g not in skip
-           and any(os.path.isfile(p) for p in core.image_paths(FOLDER, key, g))]
-    return out + [core.CHANNEL_NAMES[g] for g in core.CHANNEL_GROUPS if g not in skip
-                  and any(os.path.isfile(p) for p in core.channel_paths(FOLDER, key, g))]
+def move_aside(key, old, keep):
+    """Light-occlusion journal decision 57: before a new layout replaces the master's current one (the mesh changed),
+    the layers there this bake does not bake (not in keep) moved, with the current layout's .ao.map and .ao.npz, into an
+    older layout <key>.o<N>; their record is the old entry's. Returns (the entry's 'older', the names moved)."""
+    older = dict((old or {}).get('older') or {})
+    if old is None:
+        return older, []
+    moved = [g for g in core.LAYER_GROUPS if g not in keep and core.group_in_main(FOLDER, key, old, g)]
+    if not moved:
+        return older, []
+    aid = f'o{1 + max([core.older_n(a) for a in older] + [0])}'
+    dst = core.layout_stem(key, aid)
+    pairs = list(zip(core.master_paths(FOLDER, key)[1:], core.master_paths(FOLDER, dst)[1:]))
+    pairs += [p for g in moved for p in zip(core.group_files(FOLDER, key, g), core.group_files(FOLDER, dst, g))]
+    for src, to in pairs:
+        if os.path.isfile(src):
+            os.replace(src, to)
+    rec = {k: v for k, v in old.items() if k not in ('older', 'channels', 'lo')}
+    rec.update(channels={g: v for g, v in (old.get('channels') or {}).items() if g in moved}, groups=moved,
+               moved_at=time.strftime('%Y-%m-%d %H:%M:%S'))
+    older[aid] = rec
+    return older, [LAYER_WORDS[g] for g in moved]
+
+
+LAYER_WORDS = dict(ao='AO', curv='Curvature', albedo='Albedo', rough='Roughness', metal='Metal', emis='Emissive')
+
+
+def prune_older(key, older, baked):
+    """Decision 57: the layers baked now into the current layout leave their older layouts (their images removed);
+    an older layout without layers is deleted (its map, npz and images). Returns the entry's 'older'."""
+    out = {}
+    for aid, rec in (older or {}).items():
+        dst = core.layout_stem(key, aid)
+        groups = [g for g in rec.get('groups') or () if g not in baked]
+        _remove_files([p for g in rec.get('groups') or () if g in baked for p in core.group_files(FOLDER, dst, g)])
+        if groups:
+            out[aid] = dict(rec, groups=groups,
+                            channels={g: v for g, v in (rec.get('channels') or {}).items() if g in groups})
+        else:
+            _remove_files(list(core.master_paths(FOLDER, dst)[1:])
+                          + [p for g in core.LAYER_GROUPS for p in core.group_files(FOLDER, dst, g)])
+    return out
 
 
 def _remove_files(paths):
@@ -2157,10 +2200,11 @@ def channel_item(item, coll, ao=False):
                     **core.method_settings())
         if m.get('object_uv'):  # decision 107
             meta['object_uv'] = m['object_uv']
-        if not kept:  # decision 81: a new layout; what was baked into the old one is removed
-            gone = _old_layers(key, skip=tuple(groups))
-            if gone:  # light-occlusion journal decision 48: said
-                log(f"  {item['name']}: a new layout (the mesh changed): {', '.join(gone)} of the old one removed")
+        if not kept:  # light-occlusion journal decision 57: the layers not baked now kept in an older layout
+            older, moved = move_aside(key, old, set(groups))
+            if moved:
+                log(f"  {item['name']}: a new layout (the mesh changed): {', '.join(moved)} kept in its older layout "
+                    f"(Mesh Changed until baked again)")
             _remove_files(list(core.image_paths(FOLDER, key)) + list(core.image_paths(FOLDER, key, 'curv'))
                           + list(core.image_paths(FOLDER, key, 'ao.raw')) + [os.path.join(FOLDER, key + core.THUMB_EXT)]
                           + list(core.image_paths(FOLDER, key, 'ao_vc'))
@@ -2197,6 +2241,8 @@ def channel_item(item, coll, ao=False):
     if kept and differs:
         log(f"  {item['name']}: {differs} px of the stored map differ from this bake's coverage")
     stamp = time.strftime('%Y-%m-%d %H:%M:%S')
+    if kept:
+        older = dict((old or {}).get('older') or {})
     entry = _index_entry(key) if kept else None
     if entry is None:  # a new layout: an entry of the layout and the channels only (AO missing, decision 81)
         entry = dict(key=key, kind=item['kind'], name=item['name'], object=obj.name, mesh=obj.data.name,
@@ -2225,6 +2271,10 @@ def channel_item(item, coll, ao=False):
         ch['emis'].update(combine=combine,
                           copies=[o.name for o, _l in copy_mats] if copy_mats else [src_obj.name])
     entry['channels'] = ch
+    entry.pop('older', None)
+    older = prune_older(key, older, set(groups))  # decision 57: the layers baked now leave their older layouts
+    if older:
+        entry['older'] = older
     update_index(entry)
     for g, names in sorted(skipped.items()):
         notes.append(f"{NAMES[g]} skipped for {', '.join(names)} (no Principled BSDF on the Material "

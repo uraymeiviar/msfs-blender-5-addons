@@ -714,7 +714,7 @@ def narrow_islands(pos_w, ev, tris, uvpx, W, H, width, threads=None):
 
 
 def apply_set_steps(context, material, objects=None, settings=None, band_rows=APPLY_BAND, kind='ao',
-                    ctx_cache=None, target=None, poll=None, only=None):
+                    ctx_cache=None, target=None, poll=None, only=None, outdated='APPLY'):
     """Apply for one texture set; objects: the selected objects (per-object Apply, P47) or None for the whole set.
     settings: the material's fss_ao_apply or an object with the same attributes. A generator (decision 45): it yields
     (phase, done, total, name) between pieces of work (a master, a band of its copy, a strip of the file), so the
@@ -751,7 +751,13 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
 
     only (light-occlusion journal decision 55, the Preview's stored copies): the item stems to copy, as objects
     chooses them (the set's other objects' faces keep their pixels and take no padding); with a PreviewTarget, its
-    `owner` says which master wrote each pixel."""
+    `owner` says which master wrote each pixel.
+
+    Light-occlusion journal decision 57: each layer read from where it is (core.layer_source: the master's current
+    layout or an older one). outdated: what a layer baked for another mesh does (an older layout's, or the current
+    one's mesh hash not the mesh's now): 'APPLY' copies it anyway (reported, decisions 73 and 85); 'KEEP' leaves the
+    target's pixels on its faces (no padding there), reported as kept; with Occlusion an LO kept so is not used (the
+    AO alone there)."""
     t0 = time.time()
     why = core.native_copy().unavailable()  # apply-native-copy decision 6: the DLL and libjxl are required
     if why:
@@ -797,7 +803,7 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
     if occ != 'AO':  # decision 39: the LO at the target's size first, as the Preview copies it
         lo_t = PreviewTarget(material, 'lo', W, H)
         sub = apply_set_steps(context, material, objects, None, band_rows, kind='lo', ctx_cache=ctx_cache,
-                              target=lo_t)
+                              target=lo_t, outdated=outdated)
         try:
             while True:
                 try:
@@ -890,15 +896,23 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
             # gives the AO alone there. Decision 54: White as a bake recorded it
             ops.append(('add', 'faces', int(len(np.unique(ev['poly'][tri_ids])))))
             ops.append(('append_new', 'lo_white', item['name']))
-            job.update(work=True, white=True, stem=stem, ev=ev, in_set=in_set, tri_ids=tri_ids, uvpx_all=uvpx_all,
-                       crop=crop, mine=True, usable=True, baked_w=None, flatten=None)
+            job.update(work=True, white=True, stem=stem, src=stem, ev=ev, in_set=in_set, tri_ids=tri_ids,
+                       uvpx_all=uvpx_all, crop=crop, mine=True, usable=True, baked_w=None, flatten=None)
             return job
+        src = stem  # light-occlusion journal decision 57: the stem of the layout the layer is read from
         if mine and chan:  # decision 82: without an up-to-date master of the channel the faces keep their pixels
             ops.append(('add', 'faces', int(len(np.unique(ev['poly'][tri_ids])))))
             entry = masters.get(stem)
+            if not lo:  # decision 57: a channel in an older layout
+                aid, rec = core.layer_source(folder, stem, entry, kind)
+                if aid:
+                    src, entry = core.layout_stem(stem, aid), rec
             why = (lo_problem(folder, stem, entry, kind, ev) if lo
-                   else channel_problem(folder, stem, entry, kind, material, ev))
-            if why == 'mesh changed':  # decision 85: applied anyway, as the AO (decision 73)
+                   else channel_problem(folder, src, entry, kind, material, ev))
+            if why == 'mesh changed' and outdated == 'KEEP':  # decision 57: the texture's pixels kept
+                ops.append(('append_new', 'kept_outdated', item['name']))
+                mine, why = False, ''
+            elif why == 'mesh changed':  # decision 85: applied anyway, as the AO (decision 73)
                 ops.append(('append', 'mesh_changed', item['name']))
                 why = ''
             usable = not why
@@ -907,18 +921,26 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
         elif mine:
             ops.append(('add', 'faces', int(len(np.unique(ev['poly'][tri_ids])))))
             entry = masters.get(stem)
+            aid, rec = core.layer_source(folder, stem, entry, 'curv' if curv else 'ao')
+            if aid:  # decision 57: in an older layout
+                src, entry = core.layout_stem(stem, aid), rec
             # decision 73: a master whose mesh changed since its bake is applied anyway (reported); white only
             # where there is no master
             # decision 6: a master the C++ code does not read (a PNG image, schema 1) is white, to be baked again
-            unreadable = entry is not None and bool(core.master_unreadable(folder, stem)
-                                                    or (curv and core.master_unreadable(folder, stem, 'curv')))
-            usable = entry is not None and not unreadable and store.has_files(folder, stem)
-            if curv and usable and not os.path.isfile(core.master_paths(folder, stem, 'curv')[0]):
+            unreadable = entry is not None and bool(core.master_unreadable(folder, src)
+                                                    or (curv and core.master_unreadable(folder, src, 'curv')))
+            there = (all(os.path.isfile(p) for p in core.master_paths(folder, src, 'curv')) if curv and aid
+                     else store.has_files(folder, src))
+            usable = entry is not None and not unreadable and there
+            if curv and usable and not os.path.isfile(core.master_paths(folder, src, 'curv')[0]):
                 usable = False
             if not usable:
-                why = (core.REBAKE if unreadable else 'missing' if entry is None or not store.has_files(folder, stem)
+                why = (core.REBAKE if unreadable else 'missing' if entry is None or not there
                        else 'no curvature baked')
                 ops.append(('append', 'white', (item['name'], why, int(len(np.unique(ev['poly'][tri_ids]))))))
+            elif entry.get('mesh_hash') != core.mesh_hash(ev) and outdated == 'KEEP' and not in_memory:
+                ops.append(('append_new', 'kept_outdated', item['name']))  # decision 57: the texture's pixels kept
+                mine = False
             elif entry.get('mesh_hash') != core.mesh_hash(ev):
                 ops.append(('append', 'mesh_changed', item['name']))
         flatten = None
@@ -933,8 +955,8 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
                                                   f"{curv_width * 1000:g} mm (re-bake)"))
             if kind == 'lo':  # light-occlusion journal decision 24: a moving object's LO as its mean
                 flatten = item.get('lo_flat') == 'MEAN'  # decision 54: as the last bake recorded it
-        job.update(work=True, stem=stem, ev=ev, in_set=in_set, tri_ids=tri_ids, uvpx_all=uvpx_all, crop=crop,
-                   mine=mine, usable=usable, baked_w=baked_w, flatten=flatten)
+        job.update(work=True, stem=stem, src=src, ev=ev, in_set=in_set, tri_ids=tri_ids, uvpx_all=uvpx_all,
+                   crop=crop, mine=mine, usable=usable, baked_w=baked_w, flatten=flatten)
         return job
 
     def work(job, stop, prog):
@@ -989,10 +1011,10 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
         why = 'missing'
         try:
             if chan:  # decision 82: the channel's components open at once, each with its own map page
-                cmasters = _chan_open(folder, job['stem'], kind, calls(), extra=alpha)
+                cmasters = _chan_open(folder, job['src'], kind, calls(), extra=alpha)
                 master = cmasters[0] if cmasters else None
             else:
-                master = core.open_master(folder, job['stem'], kind=kind, threads=calls())
+                master = core.open_master(folder, job['src'], kind=kind, threads=calls())
                 cmasters = [master]
         except core.MasterUnreadable:  # replaced by one the C++ code does not read since Refresh (decision 6)
             master, why = None, core.REBAKE
@@ -1017,7 +1039,7 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
             uvpx = np.where(sel[:, None, None], uvpx, -1e6)
             tisl = np.zeros(len(tris), np.int64)
             # decision 82: one copy_context for a set's channels at this size (per layout: LO has its own)
-            ck = (mat_name, job['stem'], W, H) + (('lo',) if lo else ())
+            ck = (mat_name, job['src'], W, H) + (('lo',) if lo else ())
             ctx = ctx_cache.get(ck) if ctx_cache is not None and chan else None
             if ctx is None:
                 ctx = core.copy_context(pos_w, tris, uvpx, master, core.K_MIN, core.K_MAX)
@@ -1350,26 +1372,71 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
     return report
 
 
-def apply(context, materials, objects=None):
+def apply_kinds(scene):
+    """The kinds Apply writes, from the panel's ticks (decisions 54, 55, 82)."""
+    s = scene.fss_ao_bake
+    kinds = (['ao'] if s.apply_ao else []) + (['curv'] if s.apply_cm else [])
+    return kinds + [g for g in core.CHANNEL_GROUPS if getattr(s, f'apply_{g}', False)]
+
+
+LAYER_WORDS = dict(ao='AO', curv='Curvature', lo='LO', **core.CHANNEL_NAMES)
+
+
+def outdated_layers(context, materials, objects=None):
+    """Light-occlusion journal decision 57: [(object name, [layer names])] of the layers this Apply would copy that
+    were baked for another mesh (in an older layout, or the current one's mesh hash not the item's of the last
+    Refresh); the LO too with Apply Occlusion on."""
+    folder = store.bake_folder()
+    masters = store.read_index(folder).get('masters', {}) if folder else {}
+    kinds = apply_kinds(context.scene)
+    occ = scene_occlusion(context.scene) != 'AO' and 'ao' in kinds
+    want = set(store.items_for_objects(objects)) if objects is not None else None
+    out = {}
+    for material in materials:
+        row = store._state['sets'].get(material.name) or {}
+        for stem in row.get('items', ()):
+            item = store._state['items'].get(stem)
+            if item is None or (want is not None and stem not in want):
+                continue
+            entry = masters.get(stem)
+            got = []
+            for g in kinds:
+                if g in ('ao', 'curv') and row.get('channels_only'):
+                    continue
+                aid, rec = core.layer_source(folder, stem, entry, g)
+                if rec is None:
+                    continue
+                mh = ((rec.get('channels') or {}).get(g) or {}).get('mesh_hash') if g in core.CHANNEL_GROUPS else (
+                    rec.get('mesh_hash'))
+                if aid or mh != item['mesh_hash']:
+                    got.append(g)
+            lay = (((entry or {}).get('lo') or {}).get('layers') or {}).get('lo')
+            if occ and lay and lay.get('mesh_hash') != item['mesh_hash']:
+                got.append('lo')
+            if got:
+                have = out.setdefault(item['name'], [])
+                have += [LAYER_WORDS[g] for g in got if LAYER_WORDS[g] not in have]
+    return sorted(out.items())
+
+
+def apply(context, materials, objects=None, outdated='APPLY'):
     """Apply in one go (apply_steps run to its end). Returns the reports."""
-    return _finish(apply_steps(context, materials, objects))
+    return _finish(apply_steps(context, materials, objects, outdated))
 
 
-def apply_steps(context, materials, objects=None):
+def apply_steps(context, materials, objects=None, outdated='APPLY'):
     """Apply for several texture sets as a generator (decision 45): yields (set index, number of sets, material name,
     fraction of this set done, what is being done); returns the reports. A set's error becomes its report."""
     reports = []
     n = len(materials)
-    s = context.scene.fss_ao_bake
-    kinds = (['ao'] if s.apply_ao else []) + (['curv'] if s.apply_cm else [])  # decisions 54, 55
-    kinds += [g for g in core.CHANNEL_GROUPS if getattr(s, f'apply_{g}', False)]  # decision 82
+    kinds = apply_kinds(context.scene)
     # decision 110: a set of Skip-AO-Bake objects only (decision 112) takes the material channels alone
     jobs = [(m, k) for m in materials for k in kinds
             if not (k in ('ao', 'curv') and (store._state['sets'].get(m.name) or {}).get('channels_only'))]
     n = len(jobs)
     ctx_cache = {}  # decision 82: a master's copy_context once for a texture set's channels
     for i, (material, kind) in enumerate(jobs):
-        gen = apply_set_steps(context, material, objects, kind=kind, ctx_cache=ctx_cache)
+        gen = apply_set_steps(context, material, objects, kind=kind, ctx_cache=ctx_cache, outdated=outdated)
         try:
             while True:
                 try:
@@ -1417,6 +1484,8 @@ def report_lines(rep):
                      + ', '.join(f'{n} ({why})' for n, why, _f in rep['white']))
     if rep.get('mesh_changed'):
         lines.append('  mesh changed since its bake, applied anyway: ' + ', '.join(rep['mesh_changed']))
+    if rep.get('kept_outdated'):  # light-occlusion journal decision 57
+        lines.append('  mesh changed since its bake, the texture kept: ' + ', '.join(rep['kept_outdated']))
     if rep['outdated']:
         lines.append('  surroundings changed, re-bake recommended: ' + ', '.join(rep['outdated']))
     for name, k, n, share, need in rep.get('narrow', ()):
@@ -1622,8 +1691,10 @@ def fetch_vertex_color(context, objects, what, read='SECOND'):
         cols = cols.reshape(-1, 4)
         got_any = np.zeros(len(me.loops), bool)
         fb = 0
+        entry = (store.read_index(folder).get('masters') or {}).get(stem)
         for g in groups:
-            vals, tri_src, fallbacks = corner_values(folder, stem, g)
+            aid, _rec = store.core.layer_source(folder, stem, entry, g)  # decision 57: an older layout's
+            vals, tri_src, fallbacks = corner_values(folder, store.core.layout_stem(stem, aid), g)
             if vals is None:
                 notes.append(f"{store.core.CHANNEL_NAMES.get(g, 'AO')} skipped (its master files are missing)")
                 continue

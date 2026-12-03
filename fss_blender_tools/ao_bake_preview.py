@@ -489,6 +489,16 @@ def _master_files(folder, stem, kind):
     return list(core.master_paths(folder, stem, kind))
 
 
+def _source_stem(stem, kind, folder):
+    """Light-occlusion journal decision 57: the stem of the layout the copy reads this item's layer from."""
+    core = apply_mod.core
+    if kind in core.LO_KINDS:
+        return stem
+    entry = store.read_index(folder).get('masters', {}).get(stem)
+    aid, _rec = core.layer_source(folder, stem, entry, kind)
+    return core.layout_stem(stem, aid)
+
+
 def stem_sig(stem, kind, folder):
     """Decision 55: what a copy of this item's pixels is made from, as a short hash: its master's files (name, size,
     time), the item's object, users, UV map, mesh hash and Flatten LO of the last Refresh, its object's own mesh
@@ -501,7 +511,7 @@ def stem_sig(stem, kind, folder):
     if kind in apply_mod.core.CHANNEL_KINDS:
         parts['grade'] = (item.get('ch_grades') or {}).get(kind)
     files = []
-    for path in (_master_files(folder, stem, kind) if folder else ()):
+    for path in (_master_files(folder, _source_stem(stem, kind, folder), kind) if folder else ()):
         try:
             st = os.stat(path)
         except OSError:

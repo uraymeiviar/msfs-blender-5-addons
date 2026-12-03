@@ -2589,6 +2589,57 @@ def master_paths(folder, stem, kind='ao'):
     return image, base + f'.{lay}.map', base + f'.{lay}.npz'
 
 
+# Light-occlusion journal decision 57: each layer of a master independent of the others' layout. A bake that makes a
+# new layout (the mesh changed) moves the layers it does not bake, with the old layout, aside into an older layout:
+# the same file names with <stem>.o<N> as the stem (<stem>.o1.ao.map, <stem>.o1.albedo_r.jxl), recorded in the entry's
+# 'older' {id: the old entry's record with 'groups', the layers it holds}. A layer baked again into the current layout
+# leaves its older one; an older layout without layers is deleted. Grades call such a layer Mesh Changed; Apply asks
+# whether to keep the texture's pixels there or copy it from its older layout.
+LAYER_GROUPS = ('ao', 'curv') + ('albedo', 'rough', 'metal', 'emis')
+GROUP_KINDS = {'ao': ('ao', 'ao.raw', 'ao_vc'), 'curv': ('curv',)}  # a group's images (the AO's raw bake and product)
+
+
+def layout_stem(stem, aid=None):
+    """Decision 57: the stem of a master's older layout aid (its files' names), or the stem itself."""
+    return f'{stem}.{aid}' if aid else stem
+
+
+def older_n(aid):
+    try:
+        return int(str(aid)[1:])
+    except ValueError:
+        return 0
+
+
+def group_files(folder, stem, group):
+    """Decision 57: the image files a layer group of a master can have (both names of the AO's and the curvature's)."""
+    if group in CHANNEL_GROUPS:
+        return channel_paths(folder, stem, group, True)
+    return [p for k in GROUP_KINDS[group] for p in image_paths(folder, stem, k)]
+
+
+def group_in_main(folder, stem, entry, group):
+    """Decision 57: the layer is in the master's current layout (its image there; a channel also in the entry)."""
+    if group in CHANNEL_GROUPS:
+        return bool(((entry or {}).get('channels') or {}).get(group)) and all(
+            os.path.isfile(p) for p in channel_paths(folder, stem, group))
+    return any(os.path.isfile(p) for p in image_paths(folder, stem, group))
+
+
+def layer_source(folder, stem, entry, group):
+    """Decision 57: (older layout id or None, its record) of where a layer of the master is: (None, entry) in its
+    current layout, (id, the older layout's record) in the newest older layout that holds it, (None, None) nowhere."""
+    if entry is None:
+        return None, None
+    if group_in_main(folder, stem, entry, group):
+        return None, entry
+    for aid in sorted(entry.get('older') or {}, key=older_n, reverse=True):
+        rec = entry['older'][aid]
+        if group in (rec.get('groups') or ()):
+            return aid, rec
+    return None, None
+
+
 def all_master_files(folder, stem):
     """Every file a master can have (for a rename): the AO's, and its material channels' (decision 79), its LO and
     GI (light-occlusion journal decision 16)."""

@@ -1376,8 +1376,8 @@ def finish_bake():
         done()
 
 
-_run_next = dict(objects=None)
-_start_plan = {}  # light-occlusion journal decision 48: the bake planned by invoke, while its dialog is open  # decision 75: the objects Run applies once its bake has finished (names)
+_run_next = dict(objects=None)  # decision 75: the objects Run applies once its bake has finished (names)
+_apply_plan = {}  # light-occlusion journal decision 57: the Apply invoke planned, while its dialog is open
 
 
 def _start_queued_apply():
@@ -1499,11 +1499,8 @@ class FSS_OT_AORun(bpy.types.Operator):
             return {'CANCELLED'}
         names = [o.name for o in context.selected_objects]
         _run_next['objects'] = None
-        if bake:  # light-occlusion journal decision 48: invoked, so a new layout's losses are asked about first
-            mode = 'INVOKE_DEFAULT' if context.window is not None and not self.wait else 'EXEC_DEFAULT'
-            got = bpy.ops.fss.ao_bake_start(mode, scope='AUTO', hidden=self.hidden, wait=self.wait, then_apply=apply)
-            if got == {'RUNNING_MODAL'}:
-                return {'FINISHED'}  # the dialog: the bake (and the apply after it) when it is confirmed
+        if bake:
+            got = bpy.ops.fss.ao_bake_start(scope='AUTO', hidden=self.hidden, wait=self.wait, then_apply=apply)
             if got == {'FINISHED'} and (store.running() or self.wait):
                 return {'FINISHED'}  # the apply starts when the bake has finished
         if apply:  # no bake, or nothing to bake
@@ -1558,13 +1555,6 @@ class FSS_OT_AOBakeStart(bpy.types.Operator):
     test_delay: bpy.props.FloatProperty(default=0.0, options={'HIDDEN', 'SKIP_SAVE'})  # tests: pause per object
     test_tile_delay: bpy.props.FloatProperty(default=0.0, options={'HIDDEN', 'SKIP_SAVE'})  # tests: pause per tile
     tile: bpy.props.IntProperty(default=0, min=0, options={'HIDDEN', 'SKIP_SAVE'})  # tests: force the tile size
-    # light-occlusion journal decision 48: what a master whose mesh changed loses to its new layout. The dialog's
-    # default is Bake Them Too; a script or a background Blender keeps decision 81's Remove
-    lost_layers: bpy.props.EnumProperty(name="Layers of the Old Layout", default='REMOVE', options={'SKIP_SAVE'},
-                                        items=[('BAKE', "Bake Them Too", "Bake those layers again in this bake, in "
-                                                "the new layout, so the masters keep them (the bake takes longer)"),
-                                               ('REMOVE', "Remove Them", "Bake only what is ticked; the layers "
-                                                "baked for the old mesh are removed")])
     then_apply: bpy.props.BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})  # Run: its Apply after the bake
 
     @classmethod
@@ -1575,45 +1565,18 @@ class FSS_OT_AOBakeStart(bpy.types.Operator):
                 and _apply_run['gen'] is None)
 
     def invoke(self, context, event):
-        """Light-occlusion journal decision 48: when a master whose mesh changed would lose layers to its new layout,
-        a dialog names them first (Bake Them Too, Remove Them, Cancel); otherwise the bake starts at once."""
+        """The bake starts at once. Light-occlusion journal decision 57: a new layout loses no layer (decision 48's
+        dialog is gone): the layers not baked stay in an older layout."""
+        return self.execute(context)
+
+    def execute(self, context):
         plan = self._plan(context)
         if isinstance(plan, set):
             return plan
-        if plan['losses'] and context.window is not None and not self.wait:
-            _start_plan['plan'] = plan
-            self.lost_layers = 'BAKE'
-            return context.window_manager.invoke_props_dialog(self, width=520, title='Bake: Layers a New Layout '
-                                                              'Removes', confirm_text='Bake')
-        return self._launch(context, plan)
-
-    def draw(self, context):
-        plan = _start_plan.get('plan') or {}
-        losses = plan.get('losses') or {}
-        items = store._state['items']
-        col = self.layout.column(align=True)
-        col.label(text='The mesh of these objects changed: their masters get a new layout, which removes',
-                  icon='ERROR')
-        col.label(text='what was baked for the old mesh and is not ticked now:', icon='BLANK1')
-        for stem, groups in sorted(losses.items(), key=lambda kv: items[kv[0]]['name'])[:8]:
-            col.label(text=f"{items[stem]['name']}: " + ', '.join(store.LAYER_NAMES[g] for g in groups), icon='DOT')
-        if len(losses) > 8:
-            col.label(text=f"and {len(losses) - 8} more (the bake's report lists them)", icon='BLANK1')
-        self.layout.prop(self, 'lost_layers', expand=True)
-
-    def cancel(self, context):
-        _start_plan.pop('plan', None)
-
-    def execute(self, context):
-        plan = _start_plan.pop('plan', None)  # from invoke's dialog; else (a script, Run) planned here
-        if plan is None:
-            plan = self._plan(context)
-            if isinstance(plan, set):
-                return plan
         return self._launch(context, plan)
 
     def _plan(self, context):
-        """The Refresh and the choice of what to bake: dict(what, channels, lo, losses), or the operator's result
+        """The Refresh and the choice of what to bake: dict(what, channels, lo), or the operator's result
         when there is nothing to bake."""
         preview.cancel_copy('a bake started')  # light-occlusion journal Session 40: the masters change
         kept = preview.before_refresh()
@@ -1644,7 +1607,6 @@ class FSS_OT_AOBakeStart(bpy.types.Operator):
         for stem in channels:  # a master whose material channels alone are baked
             what.setdefault(stem, (False, False, False))
         stems = list(what)
-        losses = store.layout_losses(what, channels)  # light-occlusion journal decision 48
         if needs_ao:
             self.report({'WARNING'}, f'AO Bake: {len(needs_ao)} object(s) need an AO bake before their curvature '
                         f'(no AO master, or its mesh changed): ' + ', '.join(needs_ao[:5])
@@ -1653,26 +1615,12 @@ class FSS_OT_AOBakeStart(bpy.types.Operator):
             if not needs_ao:
                 self.report({'INFO'}, 'AO Bake: nothing to bake')
             return {'CANCELLED'}
-        return dict(what=what, channels=channels, lo=lo, losses=losses)
+        return dict(what=what, channels=channels, lo=lo)
 
     def _launch(self, context, plan):
-        """The bake of the plan started (decision 48: with the old layout's layers baked again when chosen)."""
+        """The bake of the plan started."""
         s = context.scene.fss_ao_bake
-        what, channels, lo, losses = plan['what'], plan['channels'], plan['lo'], plan['losses']
-        items = store._state['items']
-        said = '; '.join(f"{items[k]['name']}: " + ', '.join(store.LAYER_NAMES[g] for g in v)
-                         for k, v in sorted(losses.items(), key=lambda kv: items[kv[0]]['name']))
-        if losses and self.lost_layers == 'BAKE':
-            for stem, groups in losses.items():
-                ao, cm, dn = what.get(stem, (False, False, False))
-                what[stem] = (ao or 'ao' in groups, cm or 'curv' in groups, dn)
-                have = list(channels.get(stem) or ())
-                extra = [g for g in groups if g in store.core.CHANNEL_GROUPS and g not in have]
-                if extra:
-                    channels[stem] = have + extra
-            print("AO Bake: the old layout's layers baked again: " + said)
-        elif losses:
-            self.report({'WARNING'}, 'AO Bake: a new layout removes ' + said)
+        what, channels, lo = plan['what'], plan['channels'], plan['lo']
         stems = list(what)
         if self.then_apply:  # Run (decision 75): its Apply once this bake has finished
             _run_next['objects'] = [o.name for o in context.selected_objects]
@@ -2386,6 +2334,12 @@ class FSS_OT_AOApply(bpy.types.Operator):
     scope: bpy.props.EnumProperty(items=[('SET', 'Texture Set', ''), ('ALL', 'All', ''),
                                          ('SELECTED', 'Selected', '')], default='SET')
     material: bpy.props.StringProperty(options={'SKIP_SAVE'})
+    # light-occlusion journal decision 57: what a layer baked for another mesh does; the dialog asks when there is one
+    outdated: bpy.props.EnumProperty(
+        name="Baked for an Older Mesh", default='KEEP', options={'SKIP_SAVE'},
+        items=[('KEEP', "Keep Texture", "Those objects' faces keep the texture's pixels for those layers"),
+               ('APPLY', "Apply Anyway", "Copy those layers as they were baked: where the mesh changed, values can "
+                "land in the wrong place")])
 
     @classmethod
     def poll(cls, context):
@@ -2441,27 +2395,58 @@ class FSS_OT_AOApply(bpy.types.Operator):
                     f'AO Apply: {len(reports)} texture set(s)' + (f'; {extra}' if extra else ''))
 
     def execute(self, context):
-        """In one go (scripts and tests)."""
+        """In one go (scripts and tests; a layer baked for another mesh as `outdated` says, Keep Texture by default);
+        after the dialog of decision 57, in steps."""
+        got = _apply_plan.pop('got', None)
+        if got is not None and context.window is not None:
+            return self._start(context, got)
         preview.cancel_copy('an Apply started')  # light-occlusion journal Session 40: one copy at a time
         got = self._materials(context)
         if got is None:
             return {'CANCELLED'}
-        self._done(context, apply_mod.apply(context, *got))
+        self._done(context, apply_mod.apply(context, *got, outdated=self.outdated))
         return {'FINISHED'}
 
     def invoke(self, context, event):
-        """From the panel: in steps on a timer, with progress and Cancel (decision 45)."""
+        """From the panel: in steps on a timer, with progress and Cancel (decision 45). Light-occlusion journal
+        decision 57: when a layer it would copy was baked for another mesh, a dialog names them first (Keep Texture,
+        Apply Anyway, Cancel)."""
         if context.window is None:
             return self.execute(context)
         preview.cancel_copy('an Apply started')  # light-occlusion journal Session 40: one copy at a time
         got = self._materials(context)
         if got is None:
             return {'CANCELLED'}
+        listed = apply_mod.outdated_layers(context, *got)
+        if listed:
+            _apply_plan.update(got=got, listed=listed)
+            self.outdated = 'KEEP'
+            return context.window_manager.invoke_props_dialog(self, width=520, title='Apply: Layers Baked for an '
+                                                              'Older Mesh', confirm_text='Apply')
+        return self._start(context, got)
+
+    def draw(self, context):
+        listed = _apply_plan.get('listed') or []
+        col = self.layout.column(align=True)
+        col.label(text='These layers were baked before the mesh changed (Mesh Changed):', icon='ERROR')
+        for name, layers in listed[:8]:
+            col.label(text=f"{name}: {', '.join(layers)}", icon='DOT')
+        if len(listed) > 8:
+            col.label(text=f'and {len(listed) - 8} more (the report lists them)', icon='BLANK1')
+        self.layout.prop(self, 'outdated', expand=True)
+
+    def cancel(self, context):
+        _apply_plan.clear()
+
+    def _start(self, context, got):
+        """The Apply in steps on a timer (decision 45)."""
+        _apply_plan.clear()
         st = _state(context)
         st.applying, st.apply_set, st.apply_sets, st.apply_factor = True, 0, len(got[0]), 0.0
         st.apply_material, st.apply_what, st.apply_elapsed = got[0][0].name, 'Starting', 0.0
         # bpy.context, not the invoke's context, which is not valid after invoke returns
-        _apply_run.update(gen=apply_mod.apply_steps(bpy.context, *got), cancel=False, t0=time.time())
+        _apply_run.update(gen=apply_mod.apply_steps(bpy.context, *got, outdated=self.outdated), cancel=False,
+                          t0=time.time())
         wm = context.window_manager
         self._timer = wm.event_timer_add(0.02, window=context.window)
         wm.modal_handler_add(self)

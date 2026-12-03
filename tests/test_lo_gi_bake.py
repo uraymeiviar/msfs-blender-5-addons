@@ -38,8 +38,8 @@ repository's enabled). The light comes in through objects tagged Light Portal (t
 15. decision 42 (test_bake_keeps_copies): an LO and GI bake drops only the baked sets' LO and GI copies and makes
    the Preview's copies as its last step, before it reports done and before Run's Apply.
 16. decision 47 (test_lo_poses): the LO's own pose count (LO Poses), apart from the AO's, and its grade.
-17. decision 48 (test_new_layout): what a new layout removes, predicted; Bake Them Too keeps it, Remove Them removes
-   it and the log names it.
+17. decision 57 (test_new_layout): each layer its own layout: a bake for a changed mesh moves the layers it does
+   not bake into an older layout (Mesh Changed, applied from there); baking them again deletes it.
 12. decision 37 (test_preview_kept): Preview Off keeps the copies in memory, so showing again copies nothing; a
    setting the copy uses, a mesh edit, a Refresh, a bake and Update copy again.
 11. decision 36 (test_loss_scale): Loss Scale 50 % brightens the LO and bakes as the colours whose loss is halved with
@@ -1744,9 +1744,9 @@ def test_lo_poses():
 
 
 def test_new_layout():
-    """Decision 48: a bake that gives a master whose mesh changed a new layout. The losses predicted (the layers on
-    disk the bake does not bake again); Bake Them Too keeps every layer, in the new layout; Remove Them (a script's
-    default, decision 81) removes them and the log names them."""
+    """Decision 57: each layer keeps its own layout. A bake of Albedo alone for a changed mesh gives the albedo a new
+    layout; the AO and curvature move with the old layout into <stem>.o1, graded Mesh Changed, and Apply finds them
+    there (Apply's question lists them); baking them again brings them into the current layout and deletes o1."""
     t0 = time.time()
     blend = new_scene('new_layout')
     grey = material('GREY_M', (0.5, 0.5, 0.5))
@@ -1759,43 +1759,55 @@ def test_new_layout():
     bake(['P'])
     folder = store.bake_folder()
     stem = store._state['by_object']['P']
+    o1 = core.layout_stem(stem, 'o1')
 
-    def have():
-        out = [g for g in ('ao', 'curv') if Path(core.image_paths(folder, stem, g)[0]).is_file()]
+    def have(key):
+        out = [g for g in ('ao', 'curv') if Path(core.image_paths(folder, key, g)[0]).is_file()]
         return out + [g for g in core.CHANNEL_GROUPS if all(Path(q).is_file() for q in core.channel_paths(folder,
-                                                                                                          stem, g))]
-    assert have() == ['ao', 'curv'], have()
+                                                                                                          key, g))]
+    assert have(stem) == ['ao', 'curv'], have(stem)
+    old_map = core.master_paths(folder, stem)[1]
+    old_bytes = Path(old_map).read_bytes()
     s.bake_ao, s.curvature, s.bake_albedo = False, False, True
-    tb.refresh()
-    assert store.layout_losses({stem: (False, False, False)}, {stem: ['albedo']}) == {}, 'the same mesh: no loss'
     p.data.vertices[0].co.z += 0.02
     p.data.update()
     tb.refresh()
-    losses = store.layout_losses({stem: (False, False, False)}, {stem: ['albedo']})
-    assert losses == {stem: ['ao', 'curv']}, losses
-    assert store.layout_losses({stem: (True, True, False)}, {stem: ['albedo']}) == {}, 'everything baked: no loss'
     tb.select(['P'])
-    res = bpy.ops.fss.ao_bake_start(scope='SELECTED', hidden=True, wait=True, lost_layers='BAKE')
+    res = bpy.ops.fss.ao_bake_start(scope='SELECTED', hidden=True, wait=True)  # no question at the bake
     assert res == {'FINISHED'}, res
     tb.refresh()
-    kept = have()
+    main, older = have(stem), have(o1)
     entry = entry_of('P')[0]
-    assert kept == ['ao', 'curv', 'albedo'] and entry['mesh_hash'] == store._state['items'][stem]['mesh_hash'], (
-        kept, log_tail())
-    p.data.vertices[0].co.z += 0.02
-    p.data.update()
-    tb.refresh()
+    item = store._state['items'][stem]
+    said = [ln for ln in log_tail(60).splitlines() if 'kept in its older layout' in ln]
+    assert main == ['albedo'] and older == ['ao', 'curv'], (main, older, log_tail())
+    assert Path(core.master_paths(folder, o1)[1]).read_bytes() == old_bytes, 'o1 is not the old layout'
+    assert sorted(entry['older']['o1']['groups']) == ['ao', 'curv'], entry.get('older')
+    assert item['grade'] == 'MESH' and item['ch_grades'] == {'albedo': 'UP_TO_DATE'}, (item['grade'],
+                                                                                        item['ch_grades'])
+    assert said and 'AO, Curvature kept in its older layout' in said[-1], said
+    s.apply_ao, s.apply_cm = True, True
+    try:
+        listed = apply_mod.outdated_layers(bpy.context, [grey])
+    finally:
+        s.apply_ao = s.apply_cm = False
+    assert listed == [('P', ['AO', 'Curvature'])], listed
+    # the AO and curvature baked again: into the current layout, o1 deleted
+    s.bake_ao, s.curvature, s.bake_albedo = True, True, False
     tb.select(['P'])
-    res = bpy.ops.fss.ao_bake_start(scope='SELECTED', hidden=True, wait=True)  # a script: Remove Them
+    res = bpy.ops.fss.ao_bake_start(scope='SELECTED', hidden=True, wait=True)
     assert res == {'FINISHED'}, res
     tb.refresh()
-    removed = have()
-    said = [ln for ln in log_tail(60).splitlines() if 'a new layout (the mesh changed)' in ln]
-    assert removed == ['albedo'] and said and 'AO, Curvature of the old one removed' in said[-1], (removed, said)
-    s.bake_albedo = False
+    main2, older2 = have(stem), have(o1)
+    entry = entry_of('P')[0]
+    item = store._state['items'][stem]
+    left = [q for q in os.listdir(folder) if q.startswith(o1 + '.')]
+    assert main2 == ['ao', 'curv', 'albedo'] and older2 == [] and not left, (main2, older2, left)
+    assert 'older' not in entry and item['grade'] == 'UP_TO_DATE', (entry.get('older'), item['grade'])
     s.bake_lo = s.bake_gi = True
-    FOUND['17'] = (f"mesh changed, Albedo alone: AO and Curvature would be lost; Bake Them Too: {', '.join(kept)} "
-                   f"in the new layout; Remove Them: {', '.join(removed)} left, the log: '{said[-1].strip()}'")
+    FOUND['17'] = (f"mesh changed, Albedo alone: {', '.join(main)} in the new layout, {', '.join(older)} kept in o1 "
+                   f"(grade MESH, the log '{said[-1].strip()}'), Apply's question lists {listed}; AO and "
+                   f"curvature baked again: {', '.join(main2)} in the current layout, o1 deleted")
     print(f"PASS: test_new_layout ({time.time() - t0:.1f} s; {FOUND['17']})")
 
 
