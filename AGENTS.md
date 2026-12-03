@@ -133,7 +133,7 @@ tools\deploy.bat -Addons fss_blender_tools
 | Portable Blender 5.2 for tests | `G:\e-jets-e2\tools\blender\blender.exe` (E2) or `F:\new-fss-aircraft-ejet\tools\blender\blender.exe` (E1) | background test runs; it holds a deployed add-on copy, so tests purge it |
 | Markdown linter | `F:\new-fss-aircraft-ejet\tools\mdlint.exe <file>` | every changed `.md` passes with 0 errors before a commit |
 | MSFS Authoring Guide | `F:\new-fss-aircraft-ejet\doc\msfs-authoring\` (E1) | the MSFS rules the artist guide refers to (draw calls, LOD, materials, textures) |
-| MSFS SDK documentation | `F:\new-fss-aircraft-ejet\doc\msfs-sdk\` | SDK facts (texture sizes, LOD selection) |
+| MSFS SDK documentation | `G:\e-jets-e2\doc\msfs-sdk\` (E2, MSFS 2024 SDK 1.8.2; E1's copy is older) | SDK facts (texture sizes, LOD selection) |
 | Native DLLs of the add-on | `native/ao_copy/build.cmd` (`fss_ao_copy.dll`), `native/uv_pack/build.cmd` (`fss_uv_pack.dll`), into `fss_blender_tools/lib/` | required by Bake and UV Auto Packing; build only under the CPU rule of the maintainer's global instructions (`cpucap.exe 50`, at most 12 compiler threads) |
 | FSS OptiX baker | built in `F:\glider` (`src/modules/ao-baker`), copied into `fss_blender_tools/lib/ao_baker/` by `tools/update-ao-baker.ps1`, binaries in Git LFS | the optional GPU AO baker (OptiX baker journal) |
 | Production test scene | `G:\e-jets-e2\assets\visual\cockpit\COCKPIT.blend` (E2 cockpit, read-only) | real-data checks on copies in `tests/_work/` (git-ignored); how to rebuild them: Session 102 of the UV journal |
