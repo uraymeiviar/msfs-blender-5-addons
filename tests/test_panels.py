@@ -1399,7 +1399,7 @@ def test_ao_preview_rows():
         store._state.update(refreshed=None, items={})
         assert preview.available_layers() == [] and [i[0] for i in preview.layer_items(s, bpy.context)] == ['NONE']
         ops, props, labels = draw()
-        assert ops == ['fss.ao_preview', 'fss.ao_preview_off'], ops  # Session 16: no Update button
+        assert ops == ['fss.ao_preview', 'fss.ao_preview_all', 'fss.ao_preview_off'], ops  # no Update; decision 56
         assert props[:2] == ['preview_layer', 'preview_resolution'], props
         assert not any(t and t.startswith('AO, ') for t in labels), labels
         seen['off'] = ops + props[:2]
@@ -1410,16 +1410,17 @@ def test_ao_preview_rows():
         assert offered == ['AO', 'ALBEDO', 'EMIS'], offered
         seen['offered'] = offered
         preview._state.update(on=True, layer='AO', size=1024, sets={'SET_X': {}, 'SET_Y': {}},
-                              notes=['SET_X: 12 px of faces without a AO master (magenta)'], suspended='')
+                              notes=['SET_X: 12 px of faces without a AO master (magenta)'], suspended='',
+                              need=None)  # decision 56: Preview All
         before = {k: (dict(v) if isinstance(v, dict) else list(v) if isinstance(v, list) else v)
                   for k, v in preview._state.items()}
         ops, props, labels = draw()
-        assert ops == ['fss.ao_preview', 'fss.ao_preview_off'], ops  # Session 16: no Update button
-        assert 'AO, 1024 px: SET_X, SET_Y' in labels, labels
+        assert ops == ['fss.ao_preview', 'fss.ao_preview_all', 'fss.ao_preview_off'], ops  # no Update; decision 56
+        assert 'AO, 1024 px, all objects: SET_X, SET_Y' in labels, labels
         assert 'SET_X: 12 px of faces without a AO master (magenta)' in labels, labels
         assert {k: (dict(v) if isinstance(v, dict) else list(v) if isinstance(v, list) else v)
                 for k, v in preview._state.items()} == before, 'drawing changed the preview state'
-        seen['on'] = 'AO, 1024 px: SET_X, SET_Y'
+        seen['on'] = 'AO, 1024 px, all objects: SET_X, SET_Y'
         # Sessions 37 and 40: a copy running (in steps): its progress and Cancel in place of the two buttons
         preview._job.update(gen=object(), done=0.4, what='SET_X: master 3 of 9')
         ops, props, labels = draw()

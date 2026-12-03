@@ -886,7 +886,8 @@ def test_preview():
     s.preview_resolution = str(RES)
     colour = (0.6, 0.4, 0.3)
     group, ao_value = fake_apply_ao(bpy.data.materials['PV_M'], colour)  # Session 15: for Full Material
-    work_files = {str(p.relative_to(WORK)): tb.file_hash(p) for p in sorted(WORK.glob('preview*/**/*')) if p.is_file()}
+    work_files = {str(p.relative_to(WORK)): tb.file_hash(p) for p in sorted(WORK.glob('preview*/**/*'))
+                  if p.is_file() and not (p.parent.name == 'preview' and p.parent.parent.name.endswith('.bake'))}
     sig0 = {m.name: tb.pv_signature(m) for m in bpy.data.materials if m.node_tree}
     counts0 = tb.datablocks()
     imgs = {}
@@ -1026,7 +1027,8 @@ def test_preview():
     assert {m_.name: tb.pv_signature(m_) for m_ in bpy.data.materials if m_.node_tree} == sig0
     counts1 = tb.datablocks()
     assert counts1 == counts0, {k_: (counts0.get(k_), v) for k_, v in counts1.items() if counts0.get(k_) != v}
-    files = {str(p.relative_to(WORK)): tb.file_hash(p) for p in sorted(WORK.glob('preview*/**/*')) if p.is_file()}
+    files = {str(p.relative_to(WORK)): tb.file_hash(p) for p in sorted(WORK.glob('preview*/**/*'))
+                  if p.is_file() and not (p.parent.name == 'preview' and p.parent.parent.name.endswith('.bake'))}
     assert files == work_files
     s.bake_ao, s.bake_albedo, s.lo_samples = False, False, 1024
     FOUND['8'] = (f"layers offered {layers}; {len(yy)} texel centres on master pixel centres within {frac:.1e} px; "
@@ -1142,8 +1144,8 @@ def test_preview_kept():
     save(blend)
     s = bpy.context.scene.fss_ao_bake
     s.bake_ao, s.lo_samples = True, 64
+    s.preview_resolution = str(RES)  # decision 55: the bake's last step stores its LO copy at this size
     bake(['KP'])
-    s.preview_resolution = str(RES)
     calls = []
     real = apply_mod.apply_set_steps
 
@@ -1167,7 +1169,7 @@ def test_preview_kept():
 
     try:
         got, first = on('AO_LO_MIX')
-        assert sorted(got) == ['ao', 'lo'], got
+        assert sorted(got) == ['ao'], got  # decision 55: the LO the bake's last step stored is read, not copied
         off()
         assert {k[1] for k in preview._copies} == {'ao', 'lo'}, preview._copies.keys()
         got, again = on()
@@ -1289,6 +1291,9 @@ def test_bake_keeps_copies():
     tb.ao_bake._start_queued_apply = queued_apply
     seen = []
     try:
+        # decision 55: the copies the bake's last step stored removed, so the first preview copies all four
+        shutil.rmtree(os.path.join(store.bake_folder(), 'preview'), ignore_errors=True)
+        preview.invalidate()
         s.preview_layer = 'AO_BASE_LOM'
         tb.select(['KB1', 'KB2'])
         assert bpy.ops.fss.ao_preview() == {'FINISHED'}

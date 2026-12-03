@@ -561,7 +561,10 @@ def test_bake_all():
     assert res == {'FINISHED'}, res
     status = store.read_status(str(FOLDER))
     m = len(state['items'])
-    assert status['state'] == 'done' and status['n_done'] == status['n_total'] == m, status
+    # light-occlusion journal decision 54: the mover M's Flatten LO White recorded without rays, a job item of its own
+    flat = [r['name'] for r in status['results'] if r.get('flatten_only')]
+    assert flat == ['M'], flat
+    assert status['state'] == 'done' and status['n_done'] == status['n_total'] == m + len(flat), status
     assert all(r['status'] == 'baked' for r in status['results']), status['results']
     after = snapshot()
     assert file_hash(BLEND) == before_hash
@@ -598,7 +601,7 @@ def test_bake_all():
     assert mins['C'] < 0.9, mins
     assert mins['S1'] < 0.9, mins  # decision 47: the shared mesh's copies in their surroundings (plane D under them)
     assert mins['O1'] < 0.9 and mins['M'] < 0.9, mins  # an own-mesh cube is darkened by its plane
-    times = {r['name']: r['bake_s'] for r in status['results']}
+    times = {r['name']: r['bake_s'] for r in status['results'] if not r.get('flatten_only')}
     print(f"PASS: test_bake_all ({m} masters in {time.time() - t:.1f} s, m of m; .blend hash, datablocks, matrices, "
           f"materials, images unchanged; no master for K; F's 4 decal/glass triangles not in its master; N's 8 "
           f"triangles without a material not in its master ({len(n_master['tri_src'])} kept); NM excluded and "
@@ -5186,7 +5189,8 @@ def pv_files():
     """SHA-256 of every file of the channel scene's folder but the .blend files: the textures in the sets' slots, the
     separate files Apply wrote, the masters."""
     return {str(p.relative_to(CH_WORK)): file_hash(p) for p in sorted(CH_WORK.rglob('*'))
-            if p.is_file() and not p.suffix.startswith('.blend')}
+            if p.is_file() and not p.suffix.startswith('.blend')
+            and not (p.parent.name == 'preview' and p.parent.parent.name.endswith('.bake'))}  # decision 55
 
 
 def pv_image(material_name, res):
@@ -5284,13 +5288,14 @@ def test_preview():
     """Light-occlusion journal decision 15, Session 7's finish lines 1 to 5, in the channel scene: K1 (with an
     occluder cube) and T1 baked (AO, curvature, albedo, roughness), K2 (in K1's set CH_CONST) not; an EEVEE-only and a
     Cycles-only output added to CH_TEX after the bake (as the coat and anisotropy previews add them). Preview Selected
-    of K1 and T1 at 512 px, AO Strength 0.8 and Soften on:
+    of K1, K2 and T1 (decision 56: every object of both sets) at 512 px, AO Strength 0.8 and Soften on:
     1. the preview image of each set equals Apply's new separate file at 512 px within one 16-bit step at every pixel
        but K2's, which are magenta (exactly its faces); for the AO, the curvature, the albedo and the roughness;
     2. both sets' EEVEE and CYCLES outputs are the preview's (over CH_TEX's own ones too), the All output unchanged; a
        Cycles EMIT bake of K1 and of T1 into a scratch 8-bit sRGB image equals the preview image at their faces'
        pixels within 1/255;
-    3. on, Update (at 1024 px) and off leave every file of the scene's folder byte for byte (SHA-256) and add none;
+    3. on, Update (at 1024 px) and off leave every file of the scene's folder byte for byte (SHA-256) and add none
+       (the bake folder's stored previews aside, decision 55);
        after Off every material's tree equals its tree before (names, types, links, active and target outputs, the
        active node, the tree's properties), no preview node, image or record is left, the datablock counts are back;
     5. with the preview on, the multi-exporter and File > Export give the glTF of the preview off (harness
@@ -5334,7 +5339,7 @@ def test_preview():
             k2 = faces_mask('K2', RES, RES)
             for layer in ('AO', 'CURV', 'ALBEDO', 'ROUGH'):
                 s.preview_layer = layer
-                select(['K1', 'T1'])
+                select(['K1', 'K2', 'T1'])
                 assert bpy.ops.fss.ao_preview() == {'FINISHED'}
                 assert preview._state['on'] and sorted(preview._state['sets']) == list(sets), preview._state['sets']
                 for m in sets:
@@ -5459,6 +5464,193 @@ def test_preview():
             sc_ = bpy.context.scene.fss_ao_bake
             sc_.ao_strength, sc_.soften_edges = keep
     print(f"PASS: test_preview ({time.time() - t0:.1f} s; " + '; '.join(f'{k}: {v}' for k, v in found.items()) + ')')
+    return found
+
+
+def test_preview_stored():
+    """Light-occlusion journal decisions 55 and 56, in the channel scene as test_preview leaves it (K1 and T1 baked;
+    K2, in K1's set CH_CONST, not), the AO at 512 px:
+    1. Preview All shows CH_CONST and CH_TEX, every object (no alpha mask), and stores each set's copy: .png (its
+       values equal the kept copy's), .own.png and .json (the set's items in order, a record of each);
+    2. the kept copies and the meshes' fingerprints dropped (as after a restart): Preview All again copies nothing, the
+       images equal 1's;
+    3. K1's master file touched (as a bake rewrites it): only K1 copied again (Apply's per-object copy), the image equal
+       to Update's whole copy at every pixel;
+    4. K1's UV map moved: the depsgraph drops its fingerprint, only K1 copied again, its old pixels cleared, the image
+       equal to Update's whole copy at every pixel;
+    5. AO Strength changed: both sets copied whole (by the automatic update), Preview All then copies nothing;
+    6. Preview Selected of K1: CH_CONST only, nothing copied; the alpha 1 at K1's faces and 0 at K2's; a Mix Shader
+       per engine between the material's own shader and the preview; a Cycles EMIT bake of K2 equals K2's with the
+       preview off within 1/255, of K1 the preview image;
+    7. Preview Selected of K2 (no master): magenta at its faces, the alpha 0 at K1's;
+    8. a record of zeros, then an .own.png of zeros (as a crash leaves them): the set copied whole and stored anew;
+    9. Update removes the stored copy and writes it anew; Preview Off leaves the stored files."""
+    from fss_blender_tools import ao_bake_preview as preview
+    from fss_blender_tools import ao_bake_preview_files as pfiles
+    t0 = time.time()
+    RES = 512
+    found = {}
+    s = bpy.context.scene.fss_ao_bake
+    if Path(bpy.data.filepath or '.') != CH_BLEND:  # run alone (-- only=test_preview_stored): test_preview's file
+        bpy.ops.wm.open_mainfile(filepath=str(CH_BLEND))
+        s = bpy.context.scene.fss_ao_bake
+    keep_strength = s.ao_strength
+    with rule_unrecorded():  # added after the scene rule reference was recorded
+        refresh()
+    sets = ['CH_CONST', 'CH_TEX']
+    pdir = Path(store.bake_folder()) / pfiles.FOLDER
+    if pdir.exists():
+        shutil.rmtree(pdir)
+    calls = []
+    real = ao_bake_apply.apply_set_steps
+
+    def spy(context, material, *a, **kw):
+        if kw.get('target') is not None and getattr(kw['target'], 'kind', '') == 'PREVIEW':
+            only = kw.get('only')
+            calls.append((material.name, kw.get('kind'), None if only is None else sorted(
+                store._state['items'][x]['name'] for x in only)))
+        return real(context, material, *a, **kw)
+
+    def images():
+        return {m: pv_image(m, RES).copy() for m in sets if preview.PREFIX + m in bpy.data.images}
+
+    def restart():
+        preview.invalidate()
+        preview._print_cache.clear()
+
+    def base(m):
+        return pfiles.base_path(store.bake_folder(), m, 'ao', RES)
+
+    ao_bake_apply.apply_set_steps = spy
+    try:
+        s.preview_resolution = str(RES)
+        s.preview_layer = 'AO'
+        assert preview.sets_with_layer('AO') == sets, preview.sets_with_layer('AO')
+        # 1
+        assert bpy.ops.fss.ao_preview_all() == {'FINISHED'}
+        assert sorted(preview._state['sets']) == sets and preview._state['need'] is None
+        assert all(preview._state['sets'][m]['alpha'] is None for m in sets)
+        assert sorted(calls) == [('CH_CONST', 'ao', None), ('CH_TEX', 'ao', None)], calls
+        first = images()
+        for m in sets:
+            png, own, rec = pfiles.paths(base(m))
+            assert all(os.path.isfile(f) for f in (png, own, rec)), m
+            record = json.loads(Path(rec).read_text(encoding='utf-8'))
+            stems = store._state['sets'][m]['items']
+            assert record['stems'] == stems and sorted(record['sigs']) == sorted(stems), (m, record)
+            vals = read(png)[0]
+            kept = preview._copies[(m, 'ao', RES)]['rows']
+            assert vals.shape == (RES, RES, 1) and np.array_equal(vals[..., 0], kept[..., 0]), m
+        found['1'] = f"{len(list(pdir.iterdir()))} files stored, {sum(f.stat().st_size for f in pdir.iterdir())} bytes"
+        # 2
+        restart()
+        calls.clear()
+        assert bpy.ops.fss.ao_preview_all() == {'FINISHED'}
+        assert calls == [], calls
+        assert all(np.array_equal(first[m], v) for m, v in images().items())
+        found['2'] = 'no copy, the images equal'
+
+        def whole(label):
+            """Update's whole copy against the image shown now: the largest difference in 16-bit steps."""
+            now = images()
+            calls.clear()
+            assert bpy.ops.fss.ao_preview_update() == {'FINISHED'}
+            assert sorted(calls) == [('CH_CONST', 'ao', None), ('CH_TEX', 'ao', None)], (label, calls)
+            again = images()
+            worst = max(int(np.abs(np.rint((now[m] - again[m]) * 65535.0)).max()) for m in sets)
+            assert worst == 0, (label, worst)
+            return worst
+        # 3
+        restart()
+        jx = Path(core.master_paths(store.bake_folder(), store._state['by_object']['K1'])[0])
+        st_ = jx.stat()
+        os.utime(jx, ns=(st_.st_atime_ns, st_.st_mtime_ns + 10 ** 9))
+        calls.clear()
+        assert bpy.ops.fss.ao_preview_all() == {'FINISHED'}
+        assert calls == [('CH_CONST', 'ao', ['K1'])], calls
+        found['3'] = f"only K1 copied; against the whole copy {whole('3')} steps"
+        # 4
+        me = bpy.data.objects['K1'].data
+        uv = np.empty(len(me.loops) * 2, np.float32)
+        me.uv_layers['UVMap'].data.foreach_get('uv', uv)
+        assert me.name_full in preview._print_cache
+        uv[0::2] += 0.03
+        me.uv_layers['UVMap'].data.foreach_set('uv', uv)
+        me.update()
+        bpy.context.view_layer.update()
+        assert me.name_full not in preview._print_cache, 'the fingerprint kept after the mesh changed'
+        before = images()['CH_CONST']
+        calls.clear()
+        assert bpy.ops.fss.ao_preview_all() == {'FINISHED'}
+        assert calls == [('CH_CONST', 'ao', ['K1'])], calls
+        moved = int((np.abs(images()['CH_CONST'] - before).max(axis=2) > 0).sum())
+        found['4'] = f"only K1 copied, {moved} px changed; against the whole copy {whole('4')} steps"
+        # 5
+        calls.clear()
+        s.ao_strength = 0.7  # the automatic update (at once in a background Blender)
+        assert sorted(calls) == [('CH_CONST', 'ao', None), ('CH_TEX', 'ao', None)], calls
+        calls.clear()
+        assert bpy.ops.fss.ao_preview_all() == {'FINISHED'} and calls == [], calls
+        found['5'] = 'AO Strength: both copied whole by the automatic update'
+        # 6
+        k1, k2 = faces_mask('K1', RES, RES), faces_mask('K2', RES, RES)
+        assert bpy.ops.fss.ao_preview_off() == {'FINISHED'}
+        emit_off = pv_emit_bake('K2', 'CH_CONST', RES)
+        select(['K1'])
+        calls.clear()
+        assert bpy.ops.fss.ao_preview() == {'FINISHED'}
+        assert calls == [] and sorted(preview._state['sets']) == ['CH_CONST'], (calls, preview._state['sets'])
+        assert preview._state['need'] == {'CH_CONST': [store._state['by_object']['K1']]}, preview._state['need']
+        img = pv_image('CH_CONST', RES)
+        assert (img[..., 3][k1] == 1.0).all() and (img[..., 3][k2] == 0.0).all(), 'the alpha mask'
+        nt = bpy.data.materials['CH_CONST'].node_tree
+        for target in PV_OUTPUTS:
+            out = nt.get_output_node(target)
+            mix = out.inputs['Surface'].links[0].from_node
+            assert mix.bl_idname == 'ShaderNodeMixShader' and mix.inputs[0].links[0].from_socket.name == 'Alpha', target
+            assert mix.inputs[1].is_linked and not mix.inputs[1].links[0].from_node.get(preview.TAG), target
+        emit_on = pv_emit_bake('K2', 'CH_CONST', RES)
+        d2 = float(np.abs(emit_on[..., :3] - emit_off[..., :3])[k2].max())
+        assert d2 <= 1.0 / 255.0 + 1e-6, d2 * 255.0
+        emit_k1 = pv_emit_bake('K1', 'CH_CONST', RES)
+        d1 = float(np.abs(emit_k1[..., :3] - pv_image('CH_CONST', RES)[..., :3])[k1].max())
+        assert d1 <= 1.0 / 255.0 + 1e-6, d1 * 255.0
+        found['6'] = f'K2 as its material {d2 * 255:.3f}/255, K1 the preview {d1 * 255:.3f}/255'
+        # 7
+        select(['K2'])
+        calls.clear()
+        assert bpy.ops.fss.ao_preview() == {'FINISHED'} and calls == [], calls
+        img = pv_image('CH_CONST', RES)
+        mag = (np.rint(img[..., :3] * 65535.0) == np.array(preview.MAGENTA)).all(axis=2)
+        assert np.array_equal(mag & (img[..., 3] == 1.0), k2) and (img[..., 3][k1] == 0.0).all()
+        found['7'] = f'K2 magenta at its {int(k2.sum())} px, K1 not shown'
+        # 8
+        for which in ('record', 'owner'):
+            png, own, rec = pfiles.paths(base('CH_CONST'))
+            f = Path(rec if which == 'record' else own)
+            f.write_bytes(bytes(f.stat().st_size))
+            restart()
+            calls.clear()
+            assert bpy.ops.fss.ao_preview() == {'FINISHED'}
+            assert calls == [('CH_CONST', 'ao', ['K2'])], (which, calls)
+            assert pfiles.read_record(base('CH_CONST')) is not None, which
+        found['8'] = 'a zeroed record and a zeroed owner image: copied anew, stored again'
+        # 9
+        mt = Path(pfiles.paths(base('CH_CONST'))[0]).stat().st_mtime_ns
+        calls.clear()
+        assert bpy.ops.fss.ao_preview_update() == {'FINISHED'}
+        assert calls == [('CH_CONST', 'ao', ['K2'])], calls
+        assert Path(pfiles.paths(base('CH_CONST'))[0]).stat().st_mtime_ns != mt
+        assert bpy.ops.fss.ao_preview_off() == {'FINISHED'}
+        assert not any(pv_leftovers().values()), pv_leftovers()
+        assert all(os.path.isfile(f) for m in sets for f in pfiles.paths(base(m)))
+        found['9'] = 'Update stored anew; Off kept the files'
+    finally:
+        ao_bake_apply.apply_set_steps = real
+        s.ao_strength = keep_strength
+        preview.invalidate()
+    print(f"PASS: test_preview_stored ({time.time() - t0:.1f} s; " + '; '.join(f'{k}: {v}' for k, v in found.items())
+          + ')')
     return found
 
 
@@ -5883,6 +6075,7 @@ elif __name__ == '__main__':
     test_layout_kept()  # decision 114, in the channel scene built again
     test_cycles_output()  # a second Material Output for Cycles, in the channel scene built again
     test_preview()  # light-occlusion journal decision 15, in the channel scene built again
+    test_preview_stored()  # light-occlusion journal decisions 55 and 56, in test_preview's scene
     test_vertex_color_channels()  # decisions 88 to 90, in a scene of its own
     test_custom_value_channels()  # decision 99, in the vertex colour test's scene
     test_skip_sets_and_alpha()  # decisions 110 and 111, in the vertex colour test's scene built again

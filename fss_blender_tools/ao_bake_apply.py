@@ -437,11 +437,13 @@ class PreviewTarget:
     a channel as its new separate file (albedo and emissive RGB, without the albedo's alpha; roughness and metal one
     grey channel). `missing`: the pixels of faces without a master of the layer, `written`: the pixels given a value
     (both set by apply_set_steps). height: the rows when they differ from size (Apply's Occlusion: the LO at an AO
-    target's size)."""
+    target's size). base (light-occlusion journal decision 55): the rows to copy into (uint16 (H, W, C), the bottom
+    row first, C as `blank` gives), a stored preview's; None: a new file's. `owner`: per pixel 1 + the index in the
+    set's items of the master that wrote it or marked it missing, 0 for none (set by apply_set_steps)."""
 
     in_memory = True
 
-    def __init__(self, material, kind, size, height=None):
+    def __init__(self, material, kind, size, height=None, base=None):
         self.material, self.channel = material, kind
         self.W = int(size)
         self.H = int(size if height is None else height)
@@ -451,6 +453,7 @@ class PreviewTarget:
         self.fresh, self.alpha = True, False
         self.rows, self.missing, self.written = None, None, None
         self.white = None  # light-occlusion journal decision 49: Flatten LO White's texels and their padding
+        self.owner = None  # decision 55
         if kind in core.CHANNEL_KINDS:
             grey = kind in CH_GREY
             self.layout = kind
@@ -464,6 +467,17 @@ class PreviewTarget:
         else:
             self.layout = 'GREY'
             self.base = None  # white (the curvature flat), made a band at a time, as a new greyscale file
+        if base is not None:  # decision 55: a stored preview's rows
+            if base.shape[:2] != (self.H, self.W) or base.shape[2] != self.blank().shape[2]:
+                raise ValueError(f'a stored preview of {base.shape} for a target of {self.blank().shape}')
+            self.base = base
+
+    def blank(self):
+        """The rows of a new file (uint16 (H, W, C), the bottom row first): the AO white and the curvature flat in
+        R, G and B; a channel, LO and GI as the base of a new file."""
+        if self.layout == 'GREY':
+            return np.full((self.H, self.W, 3), core.CURV_FLAT if self.channel == 'curv' else 65535, np.uint16)
+        return np.full_like(self.base, 65535 if self.channel in core.LO_KINDS else CH_NEW[self.channel])
 
     def keep(self, vals, top):
         """Rows (from the top) into `rows`."""
@@ -700,7 +714,7 @@ def narrow_islands(pos_w, ev, tris, uvpx, W, H, width, threads=None):
 
 
 def apply_set_steps(context, material, objects=None, settings=None, band_rows=APPLY_BAND, kind='ao',
-                    ctx_cache=None, target=None, poll=None):
+                    ctx_cache=None, target=None, poll=None, only=None):
     """Apply for one texture set; objects: the selected objects (per-object Apply, P47) or None for the whole set.
     settings: the material's fss_ao_apply or an object with the same attributes. A generator (decision 45): it yields
     (phase, done, total, name) between pieces of work (a master, a band of its copy, a strip of the file), so the
@@ -733,7 +747,11 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
     Apply Occlusion a combination: the LO copied first at the target's size (kind 'lo' into a PreviewTarget, the
     Preview's way, with Flatten LO and its padding), then the AO as always, then at every texel with an AO value and
     an LO value the combination (ao_bake_copy.occlusion, C++) with the Preview's M (Level, Contrast, Pivot) and B;
-    texels with an AO value and no LO value keep the AO, texels without an AO value their pixels."""
+    texels with an AO value and no LO value keep the AO, texels without an AO value their pixels.
+
+    only (light-occlusion journal decision 55, the Preview's stored copies): the item stems to copy, as objects
+    chooses them (the set's other objects' faces keep their pixels and take no padding); with a PreviewTarget, its
+    `owner` says which master wrote each pixel."""
     t0 = time.time()
     why = core.native_copy().unavailable()  # apply-native-copy decision 6: the DLL and libjxl are required
     if why:
@@ -766,7 +784,9 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
         return dict(material=material.name, error='not in the last Refresh (press Refresh)')
     stems = row['items']
     chosen = stems if objects is None else [s for s in store.items_for_objects(objects) if s in stems]
-    if objects is not None and not chosen:
+    if only is not None:  # decision 55: these stems only
+        chosen = [s for s in stems if s in set(only) and s in chosen]
+    if (objects is not None or only is not None) and not chosen:
         return dict(material=material.name, error='no selected object in this texture set')
     if target is None:
         target = (ChannelTarget(scene, material, settings, folder, kind) if chan
@@ -800,10 +820,11 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
                   png=None, object_uv=[])
     copies = {}  # the copy's threads (apply-native-copy journal: C++)
     opens = {}  # who opened the masters (apply-native-copy journal, Session 4): 'C++ (n threads)'
-    pending = []  # padding (flat index, values per component, step), written once every face of the set is known
+    pending = []  # padding ((flat index, values per component, step), k), written once every face of the set is known
     written = np.zeros((H, W), bool)
     missing = np.zeros((H, W), bool) if in_memory else None  # the Preview: faces without a master
     white_m = np.zeros((H, W), bool) if kind == 'lo' else None  # light-occlusion journal decision 49
+    owner = np.zeros((H, W), np.uint16) if in_memory and len(stems) < 65535 else None  # decision 55
     cover = np.zeros((H, W), bool)
     pad_step = np.full((H, W), 1 << 30, np.int32)
     alpha = chan and target.alpha  # decision 111: the albedo's alpha too, where a master has it
@@ -824,7 +845,7 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
     # Session 54: with the selection applied, the other objects of the set matter only where the applied objects'
     # padding can go, inside the applied objects' crops: their faces are rasterized there only
     near = None
-    if objects is not None:
+    if objects is not None or only is not None:
         near = []
         for stem in chosen:
             _o, ev_c, uv_c, in_c = _set_tris(store._state['items'][stem], material, depsgraph)
@@ -1102,8 +1123,9 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
         prog[k] = 1.0
         return ops
 
-    def merge(ops):
-        """A master's ops into the target, its masks and the report (this thread, in the masters' order)."""
+    def merge(ops, k):
+        """A master's ops (the k-th of the set's items) into the target, its masks and the report (this thread, in the
+        masters' order)."""
         for op in ops:
             what = op[0]
             if what == 'append':
@@ -1120,6 +1142,8 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
                 _w, yb, yb1, xa, ww, inside, is_cover, is_missing, is_fill = op
                 if is_cover:
                     cover[yb:yb1, xa:xa + ww] |= inside
+                if owner is not None and (is_missing or is_fill):  # decision 55
+                    owner[yb:yb1, xa:xa + ww][inside] = k + 1
                 if is_missing and missing is not None:
                     missing[yb:yb1, xa:xa + ww] |= inside
                 if is_fill:
@@ -1135,12 +1159,14 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
                 for q_, v_ in zip(Qs, vals):
                     q_[yb:yb1, x0:x0 + w][inside] = v_
                 written[yb:yb1, x0:x0 + w] |= inside
+                if owner is not None:  # decision 55
+                    owner[yb:yb1, x0:x0 + w][inside] = k + 1
                 if aoval is not None:
                     aoval[yb:yb1, x0:x0 + w] |= inside
                 if alpha and has_all:  # decision 111: this master has the alpha
                     written_a[yb:yb1, x0:x0 + w] |= inside
                 if pend is not None:
-                    pending.append(pend)
+                    pending.append((pend, k))
 
     n_workers = max(1, min(copy_workers(threads), len(stems)))
     stop = threading.Event()
@@ -1156,9 +1182,9 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
                 if isinstance(got, Exception):  # raised in the masters' order, as one after another would
                     raise got
                 if got is None or got.done():
-                    merge(job['ops'])
+                    merge(job['ops'], merged)
                     if got is not None:
-                        merge(got.result())  # a worker's error raised here, in the masters' order
+                        merge(got.result(), merged)  # a worker's error raised here, in the masters' order
                     jobs[merged] = None  # its arrays freed
                     prog.pop(merged, None)
                     merged += 1
@@ -1190,8 +1216,11 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
     flat_qs = [q_.ravel() for q_ in Qs]
     flat_wa = written_a.ravel() if alpha else None
     flat_av = aoval.ravel() if aoval is not None else None
-    for idx, vals_, st in pending:
+    flat_own = owner.ravel() if owner is not None else None
+    for (idx, vals_, st), k_ in pending:
         take = ~flat_cover[idx] & (st < flat_step[idx])
+        if flat_own is not None:  # decision 55
+            flat_own[idx[take]] = k_ + 1
         for fq, val in zip(flat_qs, vals_):
             fq[idx[take]] = val[take]
         flat_step[idx[take]] = st[take]
@@ -1202,16 +1231,20 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
             flat_wa[idx[take]] = len(vals_) == len(Qs)
     if white_m is not None and white_m.any() and pad > 0:
         # light-occlusion journal decision 49: Flatten LO White's padding, LO 1, as a master's (the nearest island)
-        own, st = core.dilate_ids(np.where(white_m, 0, -1).astype(np.int32), pad, threads=threads)
+        ids = np.where(white_m, np.maximum(owner.astype(np.int32) - 1, 0) if owner is not None else 0, -1).astype(
+            np.int32)
+        own, st = core.dilate_ids(ids, pad, threads=threads)
         take = (own >= 0) & ~white_m & ~cover & (st > 0) & (st < pad_step)
         for q_ in Qs:
             q_[take] = fill
         written |= take
         white_m |= take
+        if owner is not None:  # decision 55: the padding's owner the nearest White master's
+            owner[take] = (own[take] + 1).astype(np.uint16)
         del own, st, take
     pending = cover = pad_step = None  # freed (merge, which writes them, has run for every master)
     if in_memory:
-        target.missing, target.written = missing, written
+        target.missing, target.written, target.owner = missing, written, owner
         if white_m is not None and white_m.any():  # decision 49: White's texels and their padding
             target.white = white_m
             report['white_mask'] = white_m
