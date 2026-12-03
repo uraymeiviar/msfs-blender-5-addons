@@ -746,6 +746,13 @@ def _np():
 CORE = None  # ao_bake_core, set by a loader that imports this file by its path (the runner)
 
 
+def _replace_flushed(tmp, path):
+    """Light-occlusion journal decision 50: tmp's data forced to disk, then swapped in as path."""
+    with open(tmp, 'r+b') as f:
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
 def _core():
     """ao_bake_core of the add-on this file belongs to (the part below runs in Blender only): CORE when a loader set it,
     else the package's."""
@@ -995,7 +1002,7 @@ class Baker:
             raise
         finally:
             self.ch.release_curvature(1)
-        os.replace(path + '.tmp', path)
+        _replace_flushed(path + '.tmp', path)
         try:
             os.remove(other)
         except OSError:
@@ -1066,7 +1073,7 @@ class Baker:
                 raise
             finally:
                 self.ch.release_denoise(1)
-            os.replace(dst + '.tmp', dst)
+            _replace_flushed(dst + '.tmp', dst)
             try:
                 os.remove(other)
             except OSError:

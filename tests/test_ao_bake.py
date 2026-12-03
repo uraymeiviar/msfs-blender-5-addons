@@ -3652,6 +3652,77 @@ def md5_file(path):
     return hashlib.md5(Path(path).read_bytes()).hexdigest()
 
 
+def test_index_crash():
+    """Light-occlusion journal decision 50 (a crash left index.json all zeros): every write of index.json keeps the one
+    it replaces as index.json.bak; a zeroed index.json is read from the backup (the problem in the Masters box); with
+    both unreadable, Refresh shows no masters, nothing writes over them (write_index refuses) and a bake job fails at
+    its start with the reason, the index left as it was."""
+    t0 = time.time()
+    tmp = WORK / 'index_crash'
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(parents=True)
+    folder = str(tmp)
+    path = tmp / 'index.json'
+    idx = [dict(schema=core.SCHEMA, settings={}, masters={f'M{k}': dict(key=f'M{k}', n=k)}) for k in range(3)]
+    store.write_index(folder, idx[0])
+    assert not (tmp / 'index.json.bak').exists()
+    store.write_index(folder, idx[1])
+    store.write_index(folder, idx[2])
+    assert json.loads((tmp / 'index.json.bak').read_text(encoding='utf-8')) == idx[1]
+    assert store.read_index(folder, use_cache=False) == idx[2] and folder not in store.index_problems
+
+    def zero(f):
+        n = f.stat().st_size
+        f.write_bytes(bytes(n))
+    zero(path)  # as the crash left it
+    got = store.read_index(folder)
+    assert got['masters'] == idx[1]['masters'], got
+    assert 'index.json unreadable' in store.index_problems[folder] and 'index.json.bak' in store.index_problems[folder]
+    store.write_index(folder, dict(got, masters=dict(got['masters'], M9=dict(key='M9'))))  # from the backup: allowed
+    assert json.loads((tmp / 'index.json.bak').read_text(encoding='utf-8')) == idx[1], 'the zeros backed up'
+    assert set(store.read_index(folder, use_cache=False)['masters']) == {'M1', 'M9'}
+    zero(path)
+    zero(tmp / 'index.json.bak')
+    assert store.read_index(folder, use_cache=False)['masters'] == {}
+    assert 'nothing is written over it' in store.index_problems[folder], store.index_problems[folder]
+    assert core.read_index_file(folder)[0] is None
+    try:
+        store.write_index(folder, idx[0])
+        raise AssertionError('written over an unreadable index')
+    except RuntimeError as exc:
+        assert 'unreadable' in str(exc), exc
+    assert path.read_bytes().count(0) == path.stat().st_size, 'the damaged index changed'
+    # the suite's own folder: the index zeroed, no backup; the Masters box says so, a bake fails at its start
+    with rule_unrecorded():  # Refreshes added after the scene rule reference was recorded
+        real = FOLDER / 'index.json'
+        keep = {f: f.read_bytes() for f in (real, FOLDER / 'index.json.bak') if f.exists()}
+        try:
+            zero(real)
+            (FOLDER / 'index.json.bak').unlink(missing_ok=True)
+            refresh()
+            problem = store.index_problems.get(str(FOLDER))
+            assert problem and 'nothing is written over it' in problem, problem
+            calls = []
+            bpy.types.FSS_PT_ao_bake.draw(SimpleNamespace(layout=_Layout(calls)), bpy.context)
+            labels = [(kw.get('text'), kw.get('icon')) for name, _a, kw in calls if name == 'label']
+            assert (problem, 'ERROR') in labels, labels[:6]
+            select(['A'])
+            res = bpy.ops.fss.ao_bake_start(scope='SELECTED', hidden=True, wait=True)
+            status = store.read_status(str(FOLDER))
+            assert status['state'] == 'failed' and 'nothing is written over it' in status['reason'], (res, status)
+            assert real.read_bytes().count(0) == real.stat().st_size, 'the bake wrote over the damaged index'
+        finally:
+            for f, b in keep.items():
+                f.write_bytes(b)
+            if FOLDER / 'index.json.bak' not in keep:
+                (FOLDER / 'index.json.bak').unlink(missing_ok=True)
+            store._index_cache.clear()
+            refresh()
+    assert str(FOLDER) not in store.index_problems
+    print(f'PASS: test_index_crash ({time.time() - t0:.1f} s)')
+
+
 def test_unavailable():
     """Apply-native-copy decision 6: fss_ao_copy.dll and libjxl are required. With the DLL moved away, and with
     libjxl's jxl.dll moved away (each put back and its md5 checked): the panel's first line says why (icon ERROR), the
@@ -5796,6 +5867,7 @@ elif __name__ == '__main__':
     test_native_png()
     test_native_compose()  # bake-post-native journal: the composition in C++
     test_unavailable()  # apply-native-copy decision 6: the DLL and libjxl required
+    test_index_crash()  # light-occlusion journal decision 50: index.json safe against a crash
     test_corner_rule()
     test_denoise()
     test_denoise_oidn()

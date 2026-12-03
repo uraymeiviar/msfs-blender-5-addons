@@ -641,14 +641,34 @@ def lo_layout(key, mh, tri_src, pos, tris, cnm, D):
     return core.build_master(pos, tris, cnm, D, **kw), False
 
 
+FLATTEN_WORDS = {'WHITE': 'White', 'MEAN': 'Mean', None: 'Off (as baked)'}  # decision 54, for the log
+
+
+def record_flatten(item, obj, flat):
+    """Light-occlusion journal decision 54: the Flatten LO the bake was asked for recorded in the master's entry, no
+    rays (White; or an LO up to date whose use alone changed). Preview and Apply use what is recorded."""
+    entry = R._index_entry(item['key'])
+    if entry is None:  # no master yet (a moving part never baked): an entry of the record alone
+        entry = dict(key=item['key'], kind=item['kind'], name=item['name'], object=obj.name, mesh=obj.data.name,
+                     uv=item['uv'], schema=core.SCHEMA, baked_at=time.strftime('%Y-%m-%d %H:%M:%S'))
+    entry['lo'] = dict(entry.get('lo') or {}, flatten=flat)
+    R.update_index(entry)
+    R.log(f"  {item['name']}: Flatten LO {FLATTEN_WORDS.get(flat, flat)} recorded (no rays)")
+    return dict(status='baked', flatten_only=True, flatten=flat, layers=[])
+
+
 def lo_item(item):
-    """Bakes an LO item's groups (item['lo']: 'lo', 'gi'); a generator like the runner's bake_item."""
+    """Bakes an LO item's groups (item['lo']: 'lo', 'gi'); a generator like the runner's bake_item. Decision 54: and
+    records item['flatten']; with no group to trace, only that."""
     t0 = time.time()
     st = lo_set()
     groups = [g for g in core.LO_GROUPS if g in (item.get('lo') or ())]
     obj = bpy.data.objects.get(item['object'])
     if obj is None or obj.type != 'MESH':
         return dict(status='skipped', reason='object not in the baked file')
+    flat = item.get('flatten')
+    if not groups:  # decision 54: White, or the use alone changed
+        return record_flatten(item, obj, flat)
     key = item['key']
     dg = bpy.context.evaluated_depsgraph_get()
     uv_name = item['uv']
@@ -1020,7 +1040,8 @@ def lo_item(item):
                                   compose_s=round(t_compose, 3), denoise_split_s=round(times['denoise_split'], 3),
                                   scene_s=round(S.get('seconds', 0.0), 3), total_s=round(time.time() - t0, 3)),
                        calls=int(calls[0]), tile=int(tile), n_tiles=int(n),
-                       peak_working_set_gb=round(peak / gb, 3) if peak else None)
+                       peak_working_set_gb=round(peak / gb, 3) if peak else None,
+                       flatten=flat)  # decision 54: the Flatten LO this bake recorded
     R.update_index(entry)
     if kept and differs:
         R.log(f"  {item['name']}: {differs} px of the stored LO map differ from this bake's coverage")

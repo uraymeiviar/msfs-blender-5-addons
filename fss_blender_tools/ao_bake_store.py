@@ -63,7 +63,8 @@ CURV_GRADES = ('UP_TO_DATE', 'WIDTH', 'MISSING', 'NEEDS_AO')
 DN_GRADES = ('UP_TO_DATE', 'STALE', 'NEEDS_AO')
 GRADE_TEXT = {'UP_TO_DATE': 'up to date', 'SURROUNDINGS': 'surroundings changed', 'MESH': 'mesh changed',
               'MISSING': 'missing', 'SETTINGS': 'settings changed',
-              'WHITE': 'white (the AO alone)'}  # light-occlusion journal decision 49: Flatten LO White
+              'WHITE': 'white (the AO alone)',  # light-occlusion journal decision 49: Flatten LO White
+              'FLATTEN': 'Flatten LO changed: a bake records it'}  # decision 54: set, not yet baked
 
 # the last refresh (computed by refresh(), read by the panel and Apply)
 _state = dict(items={}, by_object={}, excluded={}, sets={}, refreshed=None, folder=None)
@@ -84,8 +85,12 @@ def bake_folder(blend_path=None):
     return str(p.with_name(p.stem + '.bake'))
 
 
+index_problems = {}  # light-occlusion journal decision 50: {folder: why its index.json was not read}
+
+
 def read_index(folder, use_cache=True):
-    """index.json of a bake folder ({'schema', 'settings', 'masters': {stem: entry}}), cached by modification time."""
+    """index.json of a bake folder ({'schema', 'settings', 'masters': {stem: entry}}), cached by modification time.
+    Decision 50: an unreadable index.json is read from index.json.bak (index_problems says so)."""
     empty = dict(schema=core.SCHEMA, settings={}, masters={})
     if not folder:
         return empty
@@ -93,28 +98,35 @@ def read_index(folder, use_cache=True):
     try:
         mtime = os.stat(path).st_mtime_ns
     except OSError:
-        return empty
+        mtime = None
     cached = _index_cache.get(path)
-    if use_cache and cached is not None and cached[0] == mtime:
+    if use_cache and mtime is not None and cached is not None and cached[0] == mtime:
         return cached[1]
-    try:
-        with open(path, encoding='utf-8') as f:
-            index = json.load(f)
-    except (OSError, ValueError):
+    index, problem = core.read_index_file(folder)
+    if problem:
+        index_problems[folder] = problem
+    else:
+        index_problems.pop(folder, None)
+    if index is None:
         return empty
+    if problem or mtime is None:  # read from the backup (or nothing there): not cached
+        index.setdefault('masters', {})
+        return index
     index.setdefault('masters', {})
     _index_cache[path] = (mtime, index)
     return index
 
 
 def write_index(folder, index):
+    """Decision 50: never over an index that cannot be read (its backup neither); the one replaced kept as .bak."""
     os.makedirs(folder, exist_ok=True)
     path = os.path.join(folder, 'index.json')
-    tmp = path + '.tmp'
-    with open(tmp, 'w', encoding='utf-8') as f:
-        json.dump(index, f, indent=1)
-    os.replace(tmp, path)
+    have, problem = core.read_index_file(folder)
+    if have is None:
+        raise RuntimeError(f'{problem} ({folder})')
+    core.write_json(path, index, backup=True)
     _index_cache.pop(path, None)
+    index_problems.pop(folder, None)
 
 
 def master_files(folder, stem):
@@ -382,9 +394,15 @@ def lo_flatten(obj, scene, item=None):
 
 
 def lo_white(item, scene=None):
-    """Decision 49: the item's LO is White (no LO or GI master needed)."""
-    scene = scene if scene is not None else bpy.context.scene
-    return lo_flatten(bpy.data.objects.get(item.get('object') or ''), scene, item) == 'WHITE'
+    """Decision 49: the item's LO is used as White. Decision 54: as the last bake recorded it (item['lo_flat'], set by
+    lo_grades), not as Flatten LO is set now."""
+    return item.get('lo_flat') == 'WHITE'
+
+
+def lo_recorded(entry):
+    """Light-occlusion journal decision 54: the Flatten LO a bake recorded for the master ('WHITE', 'MEAN' or None, as
+    baked); None for a master baked before it."""
+    return ((entry or {}).get('lo') or {}).get('flatten')
 
 
 def pose_combine(obj, scene):
@@ -788,7 +806,9 @@ def custom_values(obj):
 # LO and GI (light-occlusion journal, decision 16; Session 10's P15 to P18)
 # ---------------------------------------------------------------------------------------------------------------------
 
-LO_GRADES = ('UP_TO_DATE', 'SETTINGS', 'MESH', 'MISSING', 'WHITE')  # decision 49: WHITE, Flatten LO White
+# decision 49: WHITE, Flatten LO White (recorded by a bake, decision 54); decision 54: FLATTEN, Flatten LO set to
+# another use than the last bake recorded (a bake records it, without rays when the LO is up to date)
+LO_GRADES = ('UP_TO_DATE', 'SETTINGS', 'MESH', 'MISSING', 'WHITE', 'FLATTEN')
 
 
 def lo_settings(scene):
@@ -836,24 +856,42 @@ def lo_grade(item, entry, folder, group, want):
 
 
 def lo_grades(item, entry, folder, want):
-    """{group: grade} of LO and GI for an item that can have them (not the material channels alone), else {}."""
+    """{group: grade} of LO and GI for an item that can have them (not the material channels alone), else {}.
+    Decision 54: Flatten LO is a bake setting. item['lo_flat'] is what the last bake recorded (what Preview and Apply
+    use), item['lo_base'] the grades of the baked LO itself (MISSING: no master). Set to White: WHITE once a bake
+    recorded it, else FLATTEN; set otherwise: the LO's grades, an up-to-date one FLATTEN while the recorded use
+    differs."""
+    item['lo_flat'] = lo_recorded(entry)
     if item.get('channels_only'):  # auto-bake decision 110: no AO, so no LO either
+        item['lo_base'] = {}
         return {}
-    if lo_white(item):  # decision 49: the LO taken as 1, nothing to bake
-        return {g: 'WHITE' for g in core.LO_GROUPS}
-    return {g: lo_grade(item, entry, folder, g, want) for g in core.LO_GROUPS}
+    base = {g: lo_grade(item, entry, folder, g, want) for g in core.LO_GROUPS}
+    item['lo_base'] = base
+    want_flat = lo_flatten(bpy.data.objects.get(item.get('object') or ''), bpy.context.scene, item)
+    if want_flat == 'WHITE':  # decision 49: the LO taken as 1, nothing to trace
+        return {g: 'WHITE' if item['lo_flat'] == 'WHITE' else 'FLATTEN' for g in core.LO_GROUPS}
+    if item['lo_flat'] != want_flat:
+        return {g: 'FLATTEN' if gr == 'UP_TO_DATE' else gr for g, gr in base.items()}
+    return base
 
 
 def lo_choice(stems, groups, selected):
-    """{stem: [groups]} a bake bakes of LO and GI (as channel_choice): selected, every chosen group; else those not up
-    to date."""
+    """{stem: [groups]} a bake traces of LO and GI (as channel_choice): selected, every chosen group; else those not
+    up to date. Decision 54: a master whose Flatten LO the bake records is in it too, with the groups to trace
+    (none for White, or for an up-to-date LO whose use alone changed)."""
     out = {}
     for stem in stems:
-        have = _state['items'][stem].get('lo_grades') or {}
-        if not have or 'WHITE' in have.values():  # decision 49: Flatten LO White bakes no LO or GI
+        item = _state['items'][stem]
+        have = item.get('lo_grades') or {}
+        if not have:
             continue
-        got = [g for g in core.LO_GROUPS if g in groups and (selected or have.get(g, 'MISSING') != 'UP_TO_DATE')]
-        if got:
+        if lo_flatten(bpy.data.objects.get(item.get('object') or ''), bpy.context.scene, item) == 'WHITE':
+            if 'FLATTEN' in have.values():  # set to White, not yet recorded: the bake records it, no rays
+                out[stem] = []
+            continue  # decision 49: White, recorded: nothing to do
+        base = item.get('lo_base') or have
+        got = [g for g in core.LO_GROUPS if g in groups and (selected or base.get(g, 'MISSING') != 'UP_TO_DATE')]
+        if got or any(have.get(g) == 'FLATTEN' for g in groups):
             out[stem] = got
     return out
 
@@ -879,14 +917,17 @@ def lo_scene_names(scene, meshes, sampled=None):
     """The objects of an LO and GI bake's scene (decisions 16, 18 and 34), by name: the blockers at any distance, the
     Light Portals, the decals; and the movers left out (decision 34: a moving blocker or decal shades nothing else in
     LO and GI, since its shade would stay where it stood). A moving Light Portal stays (its light, where it stands).
-    Hidden objects are not among the visible meshes. sampled: as lo_moves."""
+    Decision 52: every shown Light Portal, whatever its export tags (No Export, Invisible): a bake helper such as a
+    cylinder around the windows need not be exported. Hidden objects are not among the visible meshes. sampled: as
+    lo_moves."""
     portals, decals, movers = [], [], []
     for o in meshes:
+        if tags.is_light_portal(o, scene):  # decision 52: before the export tags
+            portals.append(o.name)
+            continue
         if tags.is_marked_invisible(o, scene) or tags.is_no_export(o, scene):
             continue
-        if tags.is_light_portal(o, scene):
-            portals.append(o.name)
-        elif tags.is_decal(o, scene):
+        if tags.is_decal(o, scene):
             (movers if lo_moves(o, scene, sampled) else decals).append(o.name)
     blockers = []
     for o in meshes:
@@ -928,7 +969,8 @@ def lo_job_items(context, lo):
                         mesh_hash=item['mesh_hash'], occluder_mode=mode, occluders=occ,
                         poses=item.get('lo_poses') if item.get('mover') else None,  # decision 47: LO Poses
                         portals=list(names.get('portals') or ()), decals=list(names.get('decals') or ()),
-                        lo_movers=len(names.get('movers') or ()))
+                        lo_movers=len(names.get('movers') or ()),
+                        flatten=lo_flatten(obj, scene, item))  # decision 54: what the bake records
         if item.get('copies'):  # auto-bake decision 47: each copy in its own placement, poses and occluders
             job_item['combine'] = item['combine']
             copies = []
@@ -1683,8 +1725,7 @@ def make_job(context, stems, test_delay_s=0.0, tile_px=0, test_tile_delay_s=0.0,
                items=items, created=time.strftime('%Y-%m-%d %H:%M:%S'), test_delay_s=float(test_delay_s),
                tile_px=int(tile_px), test_tile_delay_s=float(test_tile_delay_s), baker_window=bool(baker_window))
     path = os.path.join(folder, 'job.json')
-    with open(path, 'w', encoding='utf-8') as f:
-        json.dump(job, f, indent=1)
+    core.write_json(path, job)  # light-occlusion journal decision 50: safe against a crash
     return path
 
 

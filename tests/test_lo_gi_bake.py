@@ -415,6 +415,32 @@ def test_box():
     FOUND['2 portal'] = (f"Bounces 0: the floor under the slab that cannot see the portal ({got['raw'][2]} texels) "
                          f"max {got['raw'][0]} raw, {got['denoised'][0]:.2e} denoised; the walls above the slab "
                          f"({got['raw'][3]} texels) min {got['raw'][1]:.4f} raw, {got['denoised'][1]:.4f} denoised")
+    # decision 52: the portal tagged No Export and Invisible lights as before; hidden (off in renders) it does not
+    scene = bpy.context.scene
+    marks = {prop: tags.get_mark_tags(scene, prop) for prop in (tags.NO_EXPORT_PROP, tags.INVISIBLE_PROP)}
+    raw = {'FSS_LO_BAKE_NO_DENOISE': '1'}
+    try:
+        for prop in marks:
+            tags.set_mark_tags(scene, prop, ['portal'])
+        bake(['BOX'], env=raw)
+        assert store._state['lo_scene']['portals'] == ['PORTAL'], store._state['lo_scene']
+        r = lo_read('BOX')
+        P, ins, lo = r['P'], r['inside'], r['lo']
+        walls_up = ins & (np.abs(P[..., 2] + 0.5) > 1e-4) & (P[..., 2] > -0.15) & (P[..., 2] < 0.45)
+        tagged = float(lo[walls_up].min())
+        assert abs(tagged - got['raw'][1]) < 1e-4, (tagged, got['raw'])
+        bpy.data.objects['PORTAL'].hide_render = True
+        bake(['BOX'], env=raw)
+        assert store._state['lo_scene']['portals'] == [], store._state['lo_scene']
+        r = lo_read('BOX')
+        hidden = float(r['lo'][r['inside']].max())
+        assert hidden == 0.0, hidden
+    finally:
+        for prop, v in marks.items():
+            tags.set_mark_tags(scene, prop, v)
+        bpy.data.objects['PORTAL'].hide_render = False
+    FOUND['2 portal'] += (f"; the portal tagged No Export and Invisible: walls min {tagged:.4f} raw (untagged "
+                          f"{got['raw'][1]:.4f}); off in renders: LO max {hidden}")
     # 3: Grey mode, Bounces 0 < 2 < 8 and grey 0.21 < 0.5
     s.lo_bounce = 'GREY'
     means = {}
@@ -1324,10 +1350,11 @@ def test_bake_keeps_copies():
 
 
 def test_flatten():
-    """Decisions 24 and 49: how a moving object's LO is used. Flatten LO Auto: the moving plate White (no LO or GI
-    bake for it; LO 1 in the Preview, red 2 marking it; the AO alone in Apply's Occlusion), the static floor as baked;
-    Mean: the plate's master's mean on every texel; Off: as baked; Mean on the floor flattens it, each copied again at
-    once (no Update). A floor and a plate moving over it, a cube shading part of both, one texture set."""
+    """Decisions 24, 49 and 54: how a moving object's LO is used. Flatten LO Auto: the moving plate White (a bake
+    records it without rays; LO 1 in the Preview, red 2 marking it; the AO alone in Apply's Occlusion), the static
+    floor as baked; Mean: the plate's master's mean on every texel. Decision 54: a changed Flatten LO is used only
+    after a bake has recorded it (Flatten LO Changed until then); a recorded change needs no rays. A floor and a plate
+    moving over it, a cube shading part of both, one texture set."""
     t0 = time.time()
     RES = 512
     blend = new_scene('flatten')
@@ -1361,7 +1388,10 @@ def test_flatten():
         entry, stem = entry_of('FL_PLATE')
         assert not os.path.isfile(core.lo_paths(store.bake_folder(), stem, 'lo')[0]), 'an LO master for White'
         assert not (entry or {}).get('layers', {}).get('lo'), entry
-        found['bake'] = 'Auto: the moving plate White, no LO master baked for it, the floor baked'
+        assert entry['lo'].get('flatten') == 'WHITE' and not entry['lo'].get('layers'), entry['lo']  # decision 54
+        assert items[stem]['lo_flat'] == 'WHITE', items[stem].get('lo_flat')
+        assert 'FL_PLATE: Flatten LO White recorded (no rays)' in log_tail(), log_tail()
+        found['bake'] = 'Auto: the moving plate White, recorded by the bake without rays, the floor baked'
         dg = bpy.context.evaluated_depsgraph_get()
 
         def texels(obj):
@@ -1391,6 +1421,43 @@ def test_flatten():
         d_mix = float(np.abs(mix[t_plate] - inp[..., 1][t_plate]).max())
         assert d_mix <= 2e-3 and inp[..., 1][t_plate].min() < 0.95, (d_mix, inp[..., 1][t_plate].min())
         found['preview'] += f"; B x AO + (1 - B) x LO*M: the plate's AO alone (within {d_mix:.1e})"
+        s.preview_layer = 'LO'
+        # decision 54: White chosen on the floor is not used until a bake records it
+        f_stem = store._state['by_object']['FL_FLOOR']
+        lo_file = core.lo_paths(store.bake_folder(), f_stem, 'lo')[0]
+        floor.fss_ao_bake.lo_flatten = 'WHITE'
+        g = items[f_stem]['lo_grades']
+        assert g == {'lo': 'FLATTEN', 'gi': 'FLATTEN'} and items[f_stem]['lo_flat'] is None, g
+        f_wait, _p = shown()  # the Preview kept: its copy is not redone on a switch
+        assert np.array_equal(f_wait, f_auto), 'the floor changed before a bake'
+        assert bpy.ops.fss.ao_preview() == {'FINISHED'}
+        f_wait, _p = shown()  # made again: still the floor as baked
+        assert np.array_equal(f_wait, f_auto), 'the floor changed before a bake'
+        mtime = os.stat(lo_file).st_mtime_ns
+        bake(['FL_FLOOR'], scope='AUTO')  # the panel's Bake Selected: only the record, no rays
+        assert 'FL_FLOOR: Flatten LO White recorded (no rays)' in log_tail(), log_tail()
+        assert entry_of('FL_FLOOR')[0]['lo']['flatten'] == 'WHITE'
+        assert os.stat(lo_file).st_mtime_ns == mtime, 'the floor LO master written again'
+        items = store._state['items']
+        assert items[f_stem]['lo_grades'] == {'lo': 'WHITE', 'gi': 'WHITE'}, items[f_stem]['lo_grades']
+        assert bpy.ops.fss.ao_preview() == {'FINISHED'}
+        f_white, _p = shown()
+        assert np.all(f_white == 2.0 * 65535.0), (f_white.min(), f_white.max())
+        # back to Auto (as baked): Flatten LO Changed, the floor White until a bake records it, again without rays
+        floor.fss_ao_bake.lo_flatten = 'AUTO'
+        assert items[f_stem]['lo_grades'] == {'lo': 'FLATTEN', 'gi': 'FLATTEN'}, items[f_stem]['lo_grades']
+        assert bpy.ops.fss.ao_preview() == {'FINISHED'}
+        assert np.array_equal(shown()[0], f_white), 'the floor changed before a bake'
+        bake(['FL_FLOOR'], scope='AUTO')
+        assert 'FL_FLOOR: Flatten LO Off (as baked) recorded (no rays)' in log_tail(), log_tail()
+        assert os.stat(lo_file).st_mtime_ns == mtime, 'the floor LO master written again'
+        items = store._state['items']
+        assert items[f_stem]['lo_grades']['lo'] == 'UP_TO_DATE', items[f_stem]['lo_grades']
+        assert bpy.ops.fss.ao_preview() == {'FINISHED'}
+        assert np.array_equal(shown()[0], f_auto), 'the floor not as baked again'
+        found['record'] = ("decision 54: White on the floor Flatten LO Changed, the Preview as baked until Bake "
+                           "Selected recorded it (no rays, its LO master untouched), then White; Auto again the same "
+                           "way back")
         assert bpy.ops.fss.ao_preview_off() == {'FINISHED'}
 
         def applied(formula, name):
@@ -1420,15 +1487,19 @@ def test_flatten():
         mean = apply_mod.lo_mean(store.bake_folder(), store._state['by_object']['FL_PLATE']) * 65535.0
         assert np.ptp(p_mean) <= 1.0 and abs(float(p_mean.mean()) - mean) <= 1.0, (np.ptp(p_mean), p_mean.mean(),
                                                                                    mean)
-        plate.fss_ao_bake.lo_flatten = 'OFF'  # copied again at once
+        plate.fss_ao_bake.lo_flatten = 'OFF'  # decision 54: Mean kept until a bake
+        p_stem = store._state['by_object']['FL_PLATE']
+        assert store._state['items'][p_stem]['lo_grades']['lo'] == 'FLATTEN'
+        assert bpy.ops.fss.ao_preview() == {'FINISHED'}
+        assert np.ptp(shown()[1]) <= 1.0, 'Off used before a bake'
+        bake(['FL_PLATE'], scope='AUTO')
+        assert 'FL_PLATE: Flatten LO Off (as baked) recorded (no rays)' in log_tail(), log_tail()
+        assert bpy.ops.fss.ao_preview() == {'FINISHED'}
         _f, p_off = shown()
         assert np.ptp(p_off) > 1000, np.ptp(p_off)
-        floor.fss_ao_bake.lo_flatten = 'ON'
-        f_on, _p = shown()
-        assert np.ptp(f_on) <= 1.0, np.ptp(f_on)
         assert bpy.ops.fss.ao_preview_off() == {'FINISHED'}
-        found['mean'] = (f"Mean: the plate flat at its mean LO {mean / 65535.0:.4f}; Off: its spread "
-                         f"{np.ptp(p_off):.0f}; Mean on the floor: its spread {np.ptp(f_on):.0f}; each copied at once")
+        found['mean'] = (f"Mean: the plate flat at its mean LO {mean / 65535.0:.4f}; Off: Mean kept until a bake "
+                         f"recorded Off (no rays), then its spread {np.ptp(p_off):.0f}")
     finally:
         plate.fss_ao_bake.lo_flatten = floor.fss_ao_bake.lo_flatten = 'AUTO'
         for k, v in keep.items():

@@ -136,6 +136,14 @@ def _set_emis_resolution(self, value):
     self['emis_resolution'] = value
 
 
+def _on_flatten():
+    """Light-occlusion journal decision 54: a Flatten LO change grades the masters again (Flatten LO changed until a
+    bake records it); Preview and Apply keep what the last bake recorded, so nothing is copied again."""
+    if store._state.get('refreshed') is not None:
+        store.regrade()
+    _redraw(sidebar_only=True)
+
+
 def _redraw(sidebar_only=False):
     """The 3D views redrawn; sidebar_only: only their sidebar (the panel's progress while a bake or an Apply runs: a
     whole 3D view of a large scene takes long to draw, and Apply drew it after every 0.1 s of work)."""
@@ -896,11 +904,13 @@ class FSS_AOObjectSettings(bpy.types.PropertyGroup):
     # light-occlusion journal decisions 24 and 49: a moving object's LO not as baked (its shading is wrong in its
     # other positions): White (the AO alone, no LO bake), or its mean
     lo_flatten: bpy.props.EnumProperty(
-        name="Flatten LO", default='AUTO', update=preview.on_copy_setting,
-        description="How this object's LO is used. A part that moves would keep shading baked for one position",
+        name="Flatten LO", default='AUTO', update=lambda self, context: _on_flatten(),
+        description="How this object's LO is used, once a bake has recorded the choice (until then, as last baked). "
+                    "A part that moves would keep shading baked for one position",
         items=[('AUTO', "Auto", "White when the object moves (animated itself or through a parent, or tagged "
                 "Animated), else as baked"),
-               ('WHITE', "White", "LO 1: the AO alone decides the occlusion. No LO or GI is baked for it"),
+               ('WHITE', "White", "LO 1: the AO alone decides the occlusion. A bake records it without tracing; no "
+                "LO or GI is baked for it"),
                ('ON', "Mean", "One value, the mean of its baked LO, on every texel"),
                ('OFF', "Off", "Always as baked")])
     custom: bpy.props.CollectionProperty(type=FSS_AOOccluderRef)
@@ -2862,8 +2872,12 @@ def _draw_object(layout, context):
         row = box.row(align=True)
         row.prop(o, 'lo_flatten')
         flat = store.lo_flatten(obj, scene, item)  # decision 49
-        word = {'WHITE': 'white', 'MEAN': 'mean'}.get(flat, 'as baked')
-        row.label(text=f'{word} (moves)' if flat and o.lo_flatten == 'AUTO' else word)
+        words = {'WHITE': 'white', 'MEAN': 'mean'}
+        word = words.get(flat, 'as baked')
+        text = f'{word} (moves)' if flat and o.lo_flatten == 'AUTO' else word
+        if item is not None and flat != item.get('lo_flat'):  # decision 54: in use only once a bake records it
+            text += f"; used: {words.get(item.get('lo_flat'), 'as baked')} until a bake"
+        row.label(text=text)
     if scene.fss_ao_bake.auto_distance:  # decision 51: shown only when it is the object's own, under Max Distance
         first = sorted(copies, key=lambda u: u.name)[0] if len(copies) > 1 else obj
         d = store.item_distance(first, scene)
@@ -3025,8 +3039,8 @@ class FSS_PT_AORun(bpy.types.Panel):
                       for g in store.core.CHANNEL_GROUPS}  # decision 85: a channel's mesh changed since its bake
         ao_changed = {k for k, it in sel_items if it.get('grade') == 'MESH' and not it.get('channels_only')}
         # light-occlusion journal decision 39: the Occlusion offered when a selected object has an LO master
-        lo_selected = any((it.get('lo_grades') or {}).get('lo', 'MISSING') not in ('MISSING', 'WHITE')
-                          for _k, it in sel_items)
+        lo_selected = any((it.get('lo_base') or it.get('lo_grades') or {}).get('lo', 'MISSING')
+                          not in ('MISSING', 'WHITE') for _k, it in sel_items)  # decision 54: a master baked
         # decision 84: one grid, a row per AO, CM and material channel, Bake Selected left and Apply right
         grid = layout.grid_flow(row_major=True, columns=2, even_columns=True, align=True)
         rows = [('AO', 'bake_ao', 'apply_ao', ao_changed), ('CM', 'curvature', 'apply_cm', ao_changed)]
@@ -3183,6 +3197,9 @@ def _draw_masters(layout, context, s, st):
     box.label(text='Masters', icon='FILE_REFRESH')
     if not bpy.data.filepath:
         box.label(text='Save the file once: the masters are kept beside it', icon='ERROR')
+    problem = store.index_problems.get(store.bake_folder()) if bpy.data.filepath else None
+    if problem:  # light-occlusion journal decision 50: index.json damaged (read from its backup, or not at all)
+        box.label(text=problem, icon='ERROR')
     box.operator('fss.ao_bake_refresh', icon='FILE_REFRESH')
     if st.refreshed:
         grid = box.column(align=True)

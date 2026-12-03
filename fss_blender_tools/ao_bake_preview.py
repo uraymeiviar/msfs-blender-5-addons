@@ -164,8 +164,9 @@ def available_layers():
         for g, grade in (it.get('ch_grades') or {}).items():
             if grade != 'MISSING' and g in LAYER_OF_GROUP:
                 have.add(LAYER_OF_GROUP[g])
-        for g, grade in (it.get('lo_grades') or {}).items():  # light-occlusion journal decision 16
-            if grade not in ('MISSING', 'WHITE') and g in LAYER_OF_GROUP:  # decision 49: White has no master
+        # light-occlusion journal decision 16; decision 54: the baked LO's own grades (MISSING: no master)
+        for g, grade in (it.get('lo_base') or it.get('lo_grades') or {}).items():
+            if grade not in ('MISSING', 'WHITE') and g in LAYER_OF_GROUP:
                 have.add(LAYER_OF_GROUP[g])
         if len(have) == len(LAYERS) - len(COMPOSITES):
             break

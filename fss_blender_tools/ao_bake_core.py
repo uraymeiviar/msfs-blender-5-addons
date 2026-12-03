@@ -1287,7 +1287,7 @@ def write_curvature(folder, stem, m, pos, tris, cn, width, threads=None, rows=25
     except BaseException:
         w.abort()
         raise
-    os.replace(path + '.tmp', path)
+    replace_file(path + '.tmp', path)
     try:
         os.remove(other)
     except OSError:
@@ -1547,7 +1547,7 @@ def denoise_master(folder, stem, pos, tris, cn, opts, threads=None, band=DN_BAND
         except BaseException:
             w.abort()
             raise
-        os.replace(dst + '.tmp', dst)
+        replace_file(dst + '.tmp', dst)
         try:
             os.remove(other)
         except OSError:
@@ -1869,7 +1869,7 @@ def denoise_master_oidn(folder, stem, pos, tris, cn, opts, device='GPU', on_band
         except BaseException:
             w.abort()
             raise
-        os.replace(dst + '.tmp', dst)
+        replace_file(dst + '.tmp', dst)
         try:
             os.remove(other)
         except OSError:
@@ -2493,6 +2493,91 @@ def image_paths(folder, stem, kind='ao'):
     return base + f'.{kind}.jxl', base + f'.{kind}.png'
 
 
+# Light-occlusion journal decision 50 (after a crash left index.json and status.json all zeros): the bake folder's JSON
+# files are written so that a crash leaves the old file or the new one, never a part; the index keeps the file it
+# replaces as index.json.bak, and an unreadable index is never written over.
+INDEX = 'index.json'
+BACKUP = '.bak'
+
+
+def json_whole(path):
+    """The file at path starts with { and ends with } (a crash while it was written leaves zeros)."""
+    try:
+        with open(path, 'rb') as f:
+            head = f.read(64).lstrip()
+            f.seek(0, 2)
+            n = f.tell()
+            f.seek(max(0, n - 64))
+            tail = f.read().rstrip()
+    except OSError:
+        return False
+    return head[:1] == b'{' and tail[-1:] == b'}'
+
+
+def flush_file(path):
+    """The file's data forced from the system's cache to the disk (a file a C++ writer or numpy wrote and closed)."""
+    with open(path, 'r+b') as f:
+        os.fsync(f.fileno())
+
+
+def replace_file(tmp, path, tries=100, flush=True):
+    """tmp swapped in as path, safe against a crash (decision 50): its data forced to disk first (flush), then
+    os.replace, retried while another process has the file open for reading (Windows refuses the replace)."""
+    if flush:
+        flush_file(tmp)
+    for k in range(tries):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if k == tries - 1:
+                raise
+            time.sleep(0.01)
+
+
+def write_json(path, data, backup=False):
+    """data as JSON at path, safe against a crash: written to path.tmp and forced to disk, then swapped in. backup: the
+    file there before (when whole) is kept as path.bak first, also forced to disk."""
+    tmp = path + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(data, f, indent=1)
+        f.flush()
+        os.fsync(f.fileno())
+    if backup and os.path.isfile(path) and json_whole(path):
+        btmp = path + BACKUP + '.tmp'
+        with open(path, 'rb') as src, open(btmp, 'wb') as dst:
+            dst.write(src.read())
+            dst.flush()
+            os.fsync(dst.fileno())
+        replace_file(btmp, path + BACKUP, flush=False)
+    replace_file(tmp, path, flush=False)
+
+
+def read_index_file(folder):
+    """The bake folder's index: (index, problem). index.json when it reads; else index.json.bak, with the problem
+    saying so; (None, problem) when neither reads; an empty index and no problem for a folder without either."""
+    path = os.path.join(folder, INDEX)
+    bak = path + BACKUP
+    why = None
+    if os.path.isfile(path):
+        try:
+            with open(path, encoding='utf-8') as f:
+                return json.load(f), None
+        except (OSError, ValueError) as exc:
+            why = f'{INDEX} unreadable ({type(exc).__name__})'
+    if os.path.isfile(bak):
+        try:
+            with open(bak, encoding='utf-8') as f:
+                index = json.load(f)
+            when = time.strftime('%Y-%m-%d %H:%M', time.localtime(os.stat(bak).st_mtime))
+            return index, f'{why or INDEX + " missing"}: the masters read from {INDEX}{BACKUP} of {when}'
+        except (OSError, ValueError):
+            pass
+    if why:
+        return None, f'{why} and no readable {INDEX}{BACKUP}: nothing is written over it'
+    return dict(schema=SCHEMA, settings={}, masters={}), None
+
+
 def master_paths(folder, stem, kind='ao'):
     """(image, map, npz) of a master; image is its .ao.jxl, or its .ao.png when only that exists (a master of 0.55, or
     one baked without the JPEG XL library); kind 'curv': the curvature image of the same layout (decision 54). A kind
@@ -2654,9 +2739,9 @@ class ChannelWriter:
     def commit(self, m=None, tri_src=None, meta=None):
         if self.map_mode == 'write':
             write_layout(self.npz + '.tmp', m, tri_src, meta)
-            os.replace(self.map_path + '.tmp', self.map_path)
-            os.replace(self.npz + '.tmp', self.npz)
-        os.replace(self.image + '.tmp', self.image)
+            replace_file(self.map_path + '.tmp', self.map_path)
+            replace_file(self.npz + '.tmp', self.npz)
+        replace_file(self.image + '.tmp', self.image)
         self.stats['bytes'] = os.path.getsize(self.image)
 
     def abort(self):
@@ -2831,9 +2916,9 @@ class MasterWriter:
             np.savez_compressed(f, muv=m['muv'], island=m['island'], density=m['density'], W=m['W'], H=m['H'],
                                 rects=m['rects'], gutter=m['gutter'], degenerate=m['degenerate'],
                                 tri_src=np.asarray(tri_src, dtype=np.int64), meta=json.dumps(meta))
-        os.replace(image + '.tmp', image)
-        os.replace(mp + '.tmp', mp)
-        os.replace(npz + '.tmp', npz)
+        replace_file(image + '.tmp', image)
+        replace_file(mp + '.tmp', mp)
+        replace_file(npz + '.tmp', npz)
         try:
             os.remove(self.other)  # a re-bake replaces a master of the other format (a 0.55 PNG by a JPEG XL)
         except OSError:

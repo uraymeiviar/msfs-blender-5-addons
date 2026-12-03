@@ -140,18 +140,6 @@ state = dict(state='running', n_done=0, n_total=len(ITEMS), current='', tile=0, 
              elapsed_s=0.0, left_s=None, results=[], pid=os.getpid(), job=os.path.basename(JOB_PATH))
 
 
-def _replace(tmp, path, tries=100):
-    """os.replace, retried while the artist's Blender has the file open for reading (Windows refuses the replace)."""
-    for k in range(tries):
-        try:
-            os.replace(tmp, path)
-            return
-        except PermissionError:
-            if k == tries - 1:
-                raise
-            time.sleep(0.01)
-
-
 def write_status():
     state['elapsed_s'] = round(time.time() - state['started'], 2)
     # done: the objects finished plus the current one's share (its tiles, and its poses or views inside a tile)
@@ -162,21 +150,18 @@ def write_status():
     state['progress'] = round(done / max(state['n_total'], 1), 4)  # the panel's bar moves with tiles and views
     if done > 0:
         state['left_s'] = round(state['elapsed_s'] / done * (state['n_total'] - done), 1)
-    tmp = STATUS + '.tmp'
-    with open(tmp, 'w', encoding='utf-8') as f:
-        json.dump(state, f, indent=1)
-    _replace(tmp, STATUS)
+    core.write_json(STATUS, state)  # light-occlusion journal decision 50: safe against a crash
 
 
 def update_index(entry):
+    """The entry into index.json. Light-occlusion journal decision 50: an unreadable index.json is taken from its
+    backup; when neither reads, nothing is written (the master is not recorded, no other entry is lost)."""
     path = os.path.join(FOLDER, 'index.json')
-    index = dict(schema=core.SCHEMA, masters={})
-    if os.path.isfile(path):
-        try:
-            with open(path, encoding='utf-8') as f:
-                index = json.load(f)
-        except (OSError, ValueError):
-            log('index.json unreadable, written anew')
+    index, problem = core.read_index_file(FOLDER)
+    if index is None:
+        raise RuntimeError(problem)
+    if problem:
+        log(problem)
     index['schema'] = core.SCHEMA
     index['settings'] = dict(ao_distance=SET['ao_distance'], samples=SET['samples'], baker=BAKER,
                              optix_samples=OPTIX_SAMPLES, **core.method_settings())
@@ -184,10 +169,7 @@ def update_index(entry):
     if old and old.get('lo') and 'lo' not in entry:  # light-occlusion journal: an AO or channel bake keeps the LO
         entry['lo'] = old['lo']
     index['masters'][entry['key']] = entry
-    tmp = path + '.tmp'
-    with open(tmp, 'w', encoding='utf-8') as f:
-        json.dump(index, f, indent=1)
-    _replace(tmp, path)
+    core.write_json(path, index, backup=True)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1135,11 +1117,8 @@ def bake_item(item, coll):
 
 
 def _index_entry(key):
-    try:
-        with open(os.path.join(FOLDER, 'index.json'), encoding='utf-8') as f:
-            return json.load(f).get('masters', {}).get(key)
-    except (OSError, ValueError):
-        return None
+    index, _problem = core.read_index_file(FOLDER)  # decision 50: from the backup when index.json is unreadable
+    return (index or {}).get('masters', {}).get(key)
 
 
 def _same_layout_curvature(key, m, tri_src, mh):
@@ -2328,7 +2307,8 @@ def _record(item, res):
     state['peak_working_set_gb'] = round(peak / 2 ** 30, 3) if peak else None
     log(f"{i + 1}/{len(ITEMS)} {item['name']}: {res['status']}"
         + (f" by {res.get('baker')}, {res.get('W')}x{res.get('H')} px in {res.get('n_tiles')} tile(s) of "
-           f"{res.get('tile')} px, bake {res.get('bake_s')} s" if res['status'] == 'baked' else '')
+           f"{res.get('tile')} px, bake {res.get('bake_s')} s"
+           if res['status'] == 'baked' and not res.get('flatten_only') else '')  # decision 54: a record has no rays
         + (f", {res['n_poses']} poses" if (res.get('n_poses') or 1) > 1 else '')
         + (f" ({res['reason']})" if res.get('reason') else '') + f", {res['seconds']} s"
         + (f", peak working set {state['peak_working_set_gb']} GB" if peak else ''))
@@ -2467,6 +2447,9 @@ def main():
            f' ({BUDGET_SOURCE})'))
     state.update(budget_gb=round(BUDGET / gb, 2), budget_source=BUDGET_SOURCE)
     why = core.native_copy().unavailable()  # apply-native-copy decision 6: fss_ao_copy.dll and libjxl are required
+    if not why:  # light-occlusion journal decision 50: no bake over an index that cannot be read
+        _index, problem = core.read_index_file(FOLDER)
+        why = None if _index is not None else problem
     if why:
         reason = f'AO Bake not available: {why}'
         log(reason)

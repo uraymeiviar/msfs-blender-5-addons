@@ -426,7 +426,7 @@ class ChannelTarget:
         except BaseException:
             writer.abort()
             raise
-        os.replace(tmp, self.path)
+        core.replace_file(tmp, self.path)  # light-occlusion journal decision 50: forced to disk, then swapped in
         return writer.by
 
 
@@ -584,9 +584,19 @@ class StopCopy(Exception):
     """A worker of apply_set_steps stopped because the copy was closed (Cancel)."""
 
 
+def call_threads(threads):
+    """Light-occlusion journal decision 51: a worker's C++ threads, fixed: COPY_CALL_MIN (fewer when the Threads
+    setting is smaller)."""
+    return int(COPY_CALL_THREADS) or max(1, min(COPY_CALL_MIN, core.native_copy().threads_of(threads)))
+
+
 def copy_workers(threads):
-    """Session 39: the masters copied at once."""
-    return int(COPY_WORKERS) if COPY_WORKERS > 0 else core.native_copy().threads_of(threads)
+    """Session 39: the masters copied at once. Light-occlusion journal decision 51: workers x call_threads never
+    above the Threads setting (12 workers of at least 4 threads each kept all 24 logical processors busy, and the
+    maintainer's PC went down)."""
+    if COPY_WORKERS > 0:
+        return int(COPY_WORKERS)
+    return max(1, core.native_copy().threads_of(threads) // call_threads(threads))
 
 
 def _share(v):
@@ -856,7 +866,7 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
         usable, entry = False, None
         if mine and kind == 'lo' and store.lo_white(item, scene):
             # light-occlusion journal decision 49: Flatten LO White: LO 1 on its faces, no master read; the Occlusion
-            # gives the AO alone there
+            # gives the AO alone there. Decision 54: White as a bake recorded it
             ops.append(('add', 'faces', int(len(np.unique(ev['poly'][tri_ids])))))
             ops.append(('append_new', 'lo_white', item['name']))
             job.update(work=True, white=True, stem=stem, ev=ev, in_set=in_set, tri_ids=tri_ids, uvpx_all=uvpx_all,
@@ -901,7 +911,7 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
                                                   f"{entry['curvature']['width'] * 1000:g} mm, the setting is "
                                                   f"{curv_width * 1000:g} mm (re-bake)"))
             if kind == 'lo':  # light-occlusion journal decision 24: a moving object's LO as its mean
-                flatten = store.lo_flatten(bpy.data.objects.get(item.get('object') or ''), scene, item) == 'MEAN'
+                flatten = item.get('lo_flat') == 'MEAN'  # decision 54: as the last bake recorded it
         job.update(work=True, stem=stem, ev=ev, in_set=in_set, tri_ids=tri_ids, uvpx_all=uvpx_all, crop=crop,
                    mine=mine, usable=usable, baked_w=baked_w, flatten=flatten)
         return job
@@ -917,10 +927,12 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
             with lock:
                 running[0] -= 1
 
+    per_call = call_threads(threads)
+
     def calls():
-        """A worker's C++ threads now: the Threads setting's shared by the masters being copied, at least
-        COPY_CALL_MIN (the result does not depend on them)."""
-        return COPY_CALL_THREADS or max(min(COPY_CALL_MIN, T_all), T_all // max(1, int(running[0])))
+        """A worker's C++ threads, fixed (decision 51: the workers' threads together within the Threads setting; the
+        result does not depend on them)."""
+        return per_call
 
     def _work(job, stop, prog):
         ops = []
@@ -1023,7 +1035,7 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
                                    flat=float('nan') if flat is None else float(flat), strength=float(strength),
                                    n_q=len(Qs), stop=stop_flag.ctypes.data, progress=done_.ctypes.data,
                                    running=running.ctypes.data, threads_all=T_all,
-                                   threads_min=int(COPY_CALL_MIN), threads_fixed=int(COPY_CALL_THREADS))
+                                   threads_min=int(COPY_CALL_MIN), threads_fixed=int(per_call))
                 try:
                     inside, vals, pidx, pstep, pvals, counts = nat.run(
                         preps, ctx['tri_normal'], core.SURFACE_COS, [cm_.get('face_map') is not None for cm_ in cmasters],
@@ -1293,7 +1305,7 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
     except BaseException:
         writer.abort()
         raise
-    os.replace(tmp, target.path)
+    core.replace_file(tmp, target.path)  # light-occlusion journal decision 50
     for image in bpy.data.images:
         if image.source == 'FILE' and image_path(image) == os.path.normpath(target.path) and not image.is_dirty:
             image.reload()
