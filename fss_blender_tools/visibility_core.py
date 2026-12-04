@@ -1414,9 +1414,14 @@ def _stale_mesh_names(meta, scene_meshes):
     saved_counts = meta.get('mesh_face_counts', {})
     if is_old_visibility_file(meta):
         return list(saved_counts)
+    # by name once: bpy.data.meshes.get scans the list on each call (the panel draws this); the first of a name wins, as
+    # with get
+    by_name = {}
+    for me in scene_meshes.values() if isinstance(scene_meshes, dict) else scene_meshes:
+        by_name.setdefault(me.name, me)
     stale_meshes = []
     for m_name, saved_n_faces in saved_counts.items():
-        me = scene_meshes.get(m_name)
+        me = by_name.get(m_name)
         if me is None or len(me.polygons) != saved_n_faces:
             stale_meshes.append(m_name)
     return stale_meshes
