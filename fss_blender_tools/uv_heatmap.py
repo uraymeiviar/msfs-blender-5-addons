@@ -680,19 +680,24 @@ def _invalidate_changed(depsgraph):
             objects.add(idd.name)
         elif isinstance(idd, bpy.types.Mesh):
             meshes.add(idd.name)
+    if not objects and not meshes:  # no geometry changed (a selection, a transform): nothing is stale
+        return False
+    by_name = {}  # bpy.data.objects.get scans the list on each call; the first of a name kept, as get() finds it
+    for obj in bpy.data.objects:
+        by_name.setdefault(obj.name, obj)
     stale = [name for name in _cache
-             if name in objects or ((obj := bpy.data.objects.get(name)) is not None and obj.data is not None
+             if name in objects or ((obj := by_name.get(name)) is not None and obj.data is not None
                                     and obj.data.name in meshes)]
     materials = set()
     for name in stale:
-        obj = bpy.data.objects.get(name)
+        obj = by_name.get(name)
         if obj is not None:
             materials |= {slot.material.name for slot in obj.material_slots if slot.material is not None}
     for mat in materials:
         _ref_cache.pop(mat, None)
     # a changed texture set reference changes the density of every cached object using that material
     for name in list(_cache):
-        obj = bpy.data.objects.get(name)
+        obj = by_name.get(name)
         if name in stale or (obj is not None and any(s.material is not None and s.material.name in materials
                                                      for s in obj.material_slots)):
             del _cache[name]
