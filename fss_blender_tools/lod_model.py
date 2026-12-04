@@ -316,7 +316,7 @@ def estimate_scene_stats(context, plan=None):
         obj_kept_verts = {}
         loose_hints = []
 
-        for name in decision.present:
+        for name in sorted(decision.present):  # in name order: a shared mesh's vertices counted for its first user
             if name not in mesh_data:
                 continue
             n_comps, piece_sizes, piece_gltf_verts, _piece_blender_verts, can_drop = mesh_data[name]
@@ -372,7 +372,7 @@ def estimate_scene_stats(context, plan=None):
             )
             upper_bound = max(cutoff * 2.5, next_cutoff)
             candidates = {}
-            for name in decision.present:
+            for name in sorted(decision.present):
                 part = parts_by_name[name]
                 if part.hide_from or part.show_from or part.keep or name in protected:
                     continue
@@ -388,11 +388,13 @@ def estimate_scene_stats(context, plan=None):
 
         contributors = [
             (owner, v, owner.startswith(merge.PREFIX))
-            for owner, v in sorted(contributor_verts.items(), key=lambda item: -item[1])
+            for owner, v in sorted(contributor_verts.items(), key=lambda item: (-item[1], item[0]))
             if v > 0
         ][:10]
-        loose_hints.sort(key=lambda item: (-item[2], -item[1]))
-        near_hints.sort(key=lambda item: (-item[2], item[1]))
+        # ties by name: decision.present is a set, whose order differs from one Blender session to the next, so equal
+        # values were listed (and cut at 10) in another order after each restart
+        loose_hints.sort(key=lambda item: (-item[2], -item[1], item[0]))
+        near_hints.sort(key=lambda item: (-item[2], item[1], item[0]))
 
         required = (lod_rules.lowest_screen_size_from_vcount(total_vertices)
                     if plan['target'] == 'fs24' else 0.0)
