@@ -24,7 +24,7 @@ decisions 12 to 18, 21 and 27; P32 to P35).
   their animation, and averaged (one pose: the current frame). Near means within the AO distance (decisions 15 and
   64 and 65): the world boxes' gap first, then the gap of the objects' own boxes as placed (rotated with the
   object): at the current frame for one pose, else at each sampled frame, near when near at any of them. A mover whose motion cannot be sampled (a driver only,
-  or the Animated tag without keys that move it) casts no AO, as before. A shared mesh gets its self-shading only.
+  a driver only) casts no AO, as before. A shared mesh gets its self-shading only.
 - Options (decisions 34 and 35; a scene default and a per-object override, `fss_ao_bake` on the object): an object
   with something moving against it is baked in N poses spread over that motion's frames and averaged (N = 1: the
   current frame, decision 59); the occluders are the
@@ -230,9 +230,8 @@ def _has_animation(idb):
 
 
 def is_mover(obj, scene):
-    """Animated (an action, NLA strip or driver on the object or a parent) or tagged Animated."""
-    if tags.is_marked_animated(obj, scene):
-        return True
+    """Animated: an action, NLA strip or driver on the object or a parent (light-occlusion journal decision 63: the
+    Animated tag mark is removed)."""
     o = obj
     while o is not None:
         if _has_animation(o):
@@ -262,7 +261,7 @@ def _anim_range(idb):
 
 def mover_range(obj):
     """Decision 34: the frame range of a mover's own animation, from the actions and NLA strips of the object and its
-    animated parents; None when there is none (a driver only, or the Animated tag without keys)."""
+    animated parents; None when there is none (a driver only)."""
     lo, hi = float('inf'), float('-inf')
     o = obj
     while o is not None:
@@ -385,8 +384,8 @@ def lo_pose_key(item):
 def lo_flatten(obj, scene, item=None):
     """Light-occlusion journal decisions 24 and 49: how the object's LO is used: 'WHITE' (LO 1, so the AO alone in
     the Occlusion; no LO or GI bake), 'MEAN' (its master's mean on every texel) or None (as baked). Its Flatten LO
-    override; Auto: White when it moves (animated itself or through a parent, tagged Animated, or seen moving by the
-    last Refresh, item['mover']), else as baked."""
+    override; Auto: White when it moves (animated itself or through a parent, or seen moving by the last Refresh,
+    item['mover']), else as baked."""
     mode = getattr(getattr(obj, 'fss_ao_bake', None), 'lo_flatten', 'AUTO') or 'AUTO'
     if mode != 'AUTO':
         return {'WHITE': 'WHITE', 'ON': 'MEAN'}.get(mode)
@@ -422,7 +421,7 @@ def pose_frames(obj, scene, n=None):
         return None, ''
     r = mover_range(obj)
     if r is None:
-        return None, 'no animation range (a driver only, or the Animated tag without keys): baked in the current frame'
+        return None, 'no animation range (a driver only): baked in the current frame'
     lo, hi = r
     if hi <= lo:
         return None, f'its animation range is one frame ({lo:g}): baked in the current frame'
@@ -930,23 +929,26 @@ def lo_choice(stems, groups, selected):
 def is_lo_blocker(obj, scene):
     """Light-occlusion journal decision 18: could block light in LO and GI, independent of the AO's rule (the AO looks
     at close range, the light at the whole scene): every shown mesh, except a Light Portal, a decal, and an object
-    with the Non-AO-Occluder or Invisible tag (light passes it); decision 59: a No Export object blocks as any other.
-    Decision 34: lo_scene_names leaves the moving ones out (lo_moves)."""
-    return (tags.is_ao_occluder(obj, scene) and not tags.is_marked_invisible(obj, scene)
+    with the Non-AO-Occluder, Non-Light-Occluder or Invisible tag (light passes it); decision 59: a No Export object
+    blocks as any other. Decision 63: a moving one blocks where it stands at the bake's frame (decision 34 left it
+    out); the Non-Light-Occluder mark leaves out the parts whose shadow would stay behind."""
+    return (tags.is_ao_occluder(obj, scene) and tags.is_light_occluder(obj, scene)
+            and not tags.is_marked_invisible(obj, scene)
             and not tags.is_light_portal(obj, scene) and not tags.is_decal(obj, scene))
 
 
 def lo_moves(obj, scene, sampled=None):
     """Light-occlusion journal decision 34: the object moves as Flatten LO's Auto sees it (decision 24): animated
-    itself or through a parent (muted tracks are no animation, decision 17), tagged Animated, or seen moving by
-    Refresh's motion sampling (sampled: name -> bool, for a constraint following a mover)."""
+    itself or through a parent (muted tracks are no animation, decision 17), or seen moving by Refresh's motion
+    sampling (sampled: name -> bool, for a constraint following a mover)."""
     return is_mover(obj, scene) or bool(sampled is not None and sampled(obj.name))
 
 
 def lo_scene_names(scene, meshes, sampled=None):
     """The objects of an LO and GI bake's scene (decisions 16, 18 and 34), by name: the blockers at any distance, the
-    Light Portals, the decals; and the movers left out (decision 34: a moving blocker or decal shades nothing else in
-    LO and GI, since its shade would stay where it stood). A moving Light Portal stays (its light, where it stands).
+    Light Portals, the decals; and the movers among the blockers and decals (decision 63: they block where they stand
+    at the bake's frame, for the log; decision 34 left them out). A moving Light Portal stays (its light, where it
+    stands).
     Decision 52: every shown Light Portal, whatever its export tags (No Export, Invisible): a bake helper such as a
     cylinder around the windows need not be exported. Hidden objects are not among the visible meshes. sampled: as
     lo_moves."""
@@ -958,16 +960,20 @@ def lo_scene_names(scene, meshes, sampled=None):
         if tags.is_marked_invisible(o, scene):  # decision 59: No Export does not keep a decal out
             continue
         if tags.is_decal(o, scene):
-            (movers if lo_moves(o, scene, sampled) else decals).append(o.name)
+            decals.append(o.name)
+            if lo_moves(o, scene, sampled):
+                movers.append(o.name)
     blockers = []
     for o in meshes:
         if is_lo_blocker(o, scene):
-            (movers if lo_moves(o, scene, sampled) else blockers).append(o.name)
+            blockers.append(o.name)
+            if lo_moves(o, scene, sampled):
+                movers.append(o.name)
     return dict(occluders=sorted(blockers), portals=sorted(portals), decals=sorted(decals), movers=sorted(movers))
 
 
 def lo_occluders(obj, scene, view_layer):
-    """Decisions 18, 34 and 35: an object's blockers in LO and GI: the scene's (is_lo_blocker, not moving), whatever
+    """Decisions 18, 35 and 63: an object's blockers in LO and GI: the scene's (is_lo_blocker, moving ones too), whatever
     its AO's occluder mode (Self Only and Custom are short-range settings of the AO), with its Light Occluders: an
     added object blocks where it stands (even moving), an ignored one never; a Light Portal or a decal is not added
     (each has its own part in the scene)."""
@@ -984,9 +990,9 @@ def lo_job_items(context, lo):
     """The job items of the LO and GI bakes (decision 16), after every other item: per master its groups (lo: {stem:
     [groups]}), its occluders, poses and shared-mesh copies as its AO's (the copies combined as the AO's setting says,
     the poses always Most Lit), the Light Portals and the decals. Decision 34: poses only for an object that moves
-    itself (the AO's poses of a static object place the movers against it, which block no light in LO); decision 47:
+    itself (a static object's LO sees the movers where they stand at the bake's frame, decision 63); decision 47:
     its LO Poses over its own animation, not the AO's; lo_movers,
-    the count of moving objects left out, for the log."""
+    the count of moving objects that block where they stand, for the log."""
     scene, view_layer = context.scene, context.view_layer
     names = _state.get('lo_scene') or {}
     out = []
@@ -1081,9 +1087,8 @@ def _rule_tools(scene, view_layer, meshes, baked):
         return bool(mo['moving'][mo['index'][o.name]])
 
     def unknown(o):
-        """A mover whose motion is not sampled: tagged Animated, or animated without a range (a driver only)."""
-        return (not moving(o) and is_mover(o, scene)
-                and (tags.is_marked_animated(o, scene) or mover_range(o) is None))
+        """A mover whose motion is not sampled: animated without a range (a driver only)."""
+        return not moving(o) and is_mover(o, scene) and mover_range(o) is None
     occluders = [o for o in candidates if is_occluder(o, scene) and not unknown(o)]
     by_name = {o.name: o for o in candidates}  # bpy.data.objects[name] scans the whole list: looked up here instead
 
@@ -1291,7 +1296,7 @@ def refresh(context, relink=True, instances=None):
 
     def lo_frames(obj, mover):
         """Light-occlusion journal decision 47: the LO's pose frames of an object that moves, over its own animation
-        (the objects moving against it block no light in LO), n = its LO Poses; None for one pose."""
+        (the objects moving with it are placed at each pose's frame), n = its LO Poses; None for one pose."""
         if not mover:
             return None
         return motion_frames(obj, scene, [obj], mo['frames'], n=lo_pose_count(obj, scene))[0]
@@ -1314,6 +1319,8 @@ def refresh(context, relink=True, instances=None):
             involved = ([obj] if moving(obj) else []) + [obj_of(n) for n in against if moving(obj_of(n))]
             frames, pose_note, rng = motion_frames(obj, scene, involved, mo['frames'])
         elif unknown(obj) and mode != 'SELF':
+            # the text is in the scene rule reference's locked digest: kept as recorded (no Animated tag since
+            # light-occlusion journal decision 63)
             pose_note = 'moves without keys (a driver or the Animated tag): baked in the current frame'
         one_pose = (bool(against) or unknown(obj)) and not frames  # its current frame matters
         key = dict(base, ao_distance=distance, matrix=core.matrix_key(obj.matrix_world), mover=mover,
@@ -1464,7 +1471,7 @@ def refresh(context, relink=True, instances=None):
     width = round(float(scene.fss_ao_bake.curv_width), 6)
     dn_want = denoise_opts(scene)
     lo_want = lo_settings(scene)  # light-occlusion journal decision 16
-    # decision 34: the movers as Flatten LO sees them, Refresh's motion sampling included
+    # decision 63: the movers as Flatten LO sees them, Refresh's motion sampling included (they block, for the log)
     _state['lo_scene'] = lo_scene_names(
         scene, meshes, sampled=lambda n: n in mo['index'] and bool(mo['moving'][mo['index'][n]]))
     _state['lo_want'] = lo_want

@@ -217,16 +217,17 @@ def test_tags_panel():
     known = bpy.types.UILayout.bl_rna.functions['operator'].parameters['icon'].enum_items
     assert 'PINNED' in known and 'UNPINNED' in known
 
-    # Per row: rename before the name; merge, Keep, the two AO toggles, Invisible, Animated, Whole, No Texture, No
-    # Export, Light Portal, Decal, a gap, delete
+    # Per row: rename before the name; merge, Keep, Non-AO-Occluder, Non-Light-Occluder (light-occlusion journal
+    # decision 63), Skip-AO-Bake, Invisible, Whole, No Texture, No Export, Light Portal, Decal, a gap, delete
     order = [args[0] if name == 'operator' else name for name, args, _kwargs in calls
              if name in ('operator', 'separator', 'split')]
     row = order[len(order) - order[::-1].index('split'):]
     assert row == [tags.FSS_OT_TagRemove.bl_idname, tags.FSS_OT_TagAdd.bl_idname, tags.FSS_OT_TagRename.bl_idname,
                    tags.FSS_OT_TagSelect.bl_idname, tags.FSS_OT_TagToggleSkipMerge.bl_idname,
                    tags.FSS_OT_TagToggleKeep.bl_idname, tags.FSS_OT_TagToggleAONoOccluder.bl_idname,
+                   tags.FSS_OT_TagToggleNonLightOccluder.bl_idname,
                    tags.FSS_OT_TagToggleAOSkipBake.bl_idname, tags.FSS_OT_TagToggleInvisible.bl_idname,
-                   tags.FSS_OT_TagToggleAnimated.bl_idname, tags.FSS_OT_TagToggleWhole.bl_idname,
+                   tags.FSS_OT_TagToggleWhole.bl_idname,
                    tags.FSS_OT_TagToggleNoTexture.bl_idname,
                    tags.FSS_OT_TagToggleNoExport.bl_idname, tags.FSS_OT_TagToggleLightPortal.bl_idname,
                    tags.FSS_OT_TagToggleDecal.bl_idname, 'separator', tags.FSS_OT_TagDelete.bl_idname], row
@@ -277,14 +278,19 @@ def test_tags_panel():
     assert [(kwargs['icon'], kwargs['depress']) for kwargs in
             operators(calls, tags.FSS_OT_TagToggleInvisible.bl_idname)] == [('HIDE_OFF', False), ('HIDE_ON', True)]
 
-    # The Animated mark, the same way, with one icon and the highlight
-    assert not tags.is_marked_animated(carrier, scene)
-    assert 'ACTION' in known
-    bpy.ops.fss.tag_toggle_animated(tag="LIT")
-    assert tags.is_marked_animated(carrier, scene) and not tags.is_marked_animated(other, scene)
+    # Non-Light-Occluder (light-occlusion journal decision 63), the same way, with one icon and the highlight; the AO
+    # does not read it. The Animated mark is gone
+    assert tags.is_light_occluder(carrier, scene)
+    assert 'OUTLINER_OB_LIGHT' in known
+    assert not hasattr(tags, 'FSS_OT_TagToggleAnimated') and not hasattr(scene, 'fss_animated_tags')
+    ao_before = tags.is_ao_occluder(carrier, scene)
+    bpy.ops.fss.tag_toggle_non_light_occluder(tag="LIT")
+    assert not tags.is_light_occluder(carrier, scene) and tags.is_light_occluder(other, scene)
+    assert tags.is_ao_occluder(carrier, scene) == ao_before
     calls = draw(True)
     assert [(kwargs['icon'], kwargs['depress']) for kwargs in
-            operators(calls, tags.FSS_OT_TagToggleAnimated.bl_idname)] == [('ACTION', False), ('ACTION', True)]
+            operators(calls, tags.FSS_OT_TagToggleNonLightOccluder.bl_idname)] == [('OUTLINER_OB_LIGHT', False),
+                                                                                    ('OUTLINER_OB_LIGHT', True)]
 
     # The Whole setting, the same way
     assert not tags.is_whole(carrier, scene)
@@ -319,14 +325,14 @@ def test_tags_panel():
     assert tags.has_tag(carrier, "LAMP")
     assert scene.fss_ao_no_occluder_tags == "LAMP" and scene.fss_ao_skip_bake_tags == "LAMP"
     assert scene.fss_invisible_tags == "LAMP" and tags.is_marked_invisible(carrier, scene)
-    assert scene.fss_animated_tags == "LAMP" and tags.is_marked_animated(carrier, scene)
+    assert scene.fss_non_light_occluder_tags == "LAMP" and not tags.is_light_occluder(carrier, scene)
     assert scene.fss_whole_tags == "LAMP" and tags.is_whole(carrier, scene)
     assert scene.fss_no_texture_tags == "LAMP" and tags.needs_no_texture(carrier, scene)
     assert not tags.is_ao_occluder(carrier, scene) and not tags.is_ao_baked(carrier, scene)
     bpy.ops.fss.tag_delete(tag="LAMP")
     assert scene.fss_ao_no_occluder_tags == "" and scene.fss_ao_skip_bake_tags == ""
     assert scene.fss_invisible_tags == "" and not tags.is_marked_invisible(carrier, scene)
-    assert scene.fss_animated_tags == "" and not tags.is_marked_animated(carrier, scene)
+    assert scene.fss_non_light_occluder_tags == "" and tags.is_light_occluder(carrier, scene)
     assert scene.fss_whole_tags == "" and not tags.is_whole(carrier, scene)
     assert scene.fss_no_texture_tags == "" and not tags.needs_no_texture(carrier, scene)
     assert tags.is_ao_occluder(carrier, scene) and tags.is_ao_baked(carrier, scene)
@@ -655,7 +661,7 @@ def test_gltf_leak():
         bpy.context.scene.fss_ao_no_occluder_tags = 'LEAK_PROBE'
         bpy.context.scene.fss_ao_skip_bake_tags = 'LEAK_PROBE'
         bpy.context.scene.fss_invisible_tags = 'LEAK_PROBE'
-        bpy.context.scene.fss_animated_tags = 'LEAK_PROBE'
+        bpy.context.scene.fss_non_light_occluder_tags = 'LEAK_PROBE'
         bpy.context.scene.fss_whole_tags = 'LEAK_PROBE'
         bpy.context.scene.fss_no_texture_tags = 'LEAK_PROBE'
         path = SCRATCH_DIR / f"zones_extras_{int(extras)}.gltf"
@@ -702,7 +708,8 @@ def test_stray():
     pivot.keyframe_insert("location", frame=1)
     new_cube("GRAND", new_cube("DIRECT", pivot))
     new_cube("PART_UNDER", new_empty("@MERGE_UNDER", pivot))  # merges
-    # Moves through the model XML only: stray until a tag marks it, a mesh or an empty
+    # Moves through the model XML only: stray (light-occlusion journal decision 63 removed the Animated mark that
+    # took them out of the list), a mesh or an empty
     new_cube("XML_GRAND", new_cube("XML_CHILD", new_cube("XML_PART", zone)))
     tags.set_tags(bpy.data.objects["XML_PART"], ["XML"])
     xml_empty = new_empty("XML_EMPTY", zone)
@@ -735,16 +742,16 @@ def test_stray():
                                             "OUTSIDE", "XML_CHILD", "XML_DIRECT", "XML_GRAND",
                                             "XML_PART"], selected_names()
 
-    # The marks: the marked mesh, and the child of the marked empty, leave the list; the count waits for a Refresh
+    # The Invisible mark: the marked mesh leaves the list; the count waits for a Refresh
     bpy.ops.fss.tag_toggle_invisible(tag="INVIS")
-    bpy.ops.fss.tag_toggle_animated(tag="XML")
-    assert press(False)[1] == ["GRAND", "LOOSE", "OUTSIDE", "XML_CHILD", "XML_GRAND"], selected_names()
+    assert press(False)[1] == ["GRAND", "LOOSE", "OUTSIDE", "XML_CHILD", "XML_DIRECT", "XML_GRAND",
+                               "XML_PART"], selected_names()
     assert settings.stray_count == 8
     bpy.ops.fss.merge_refresh()
     counts = (settings.stray_count, settings.stray_below_count)
-    assert counts == (5, 3), counts
+    assert counts == (7, 3), counts
 
-    # The merge does not read the Animated mark: a marked part still merges
+    # A tagged part merges as any other
     tags.set_tags(bpy.data.objects["MEMBER"], ["XML"])
     assert bpy.data.objects["MEMBER"] in {obj for group in merge.plan(
         scene, lambda obj: obj.visible_get(), {"SCREEN"}) for obj in group.members}
@@ -754,13 +761,13 @@ def test_stray():
     merge.FSS_PT_Merge.draw(SimpleNamespace(layout=_Layout(calls)), bpy.context)
     texts = [kwargs.get('text') for name, args, kwargs in calls if name == 'operator'
              and args[0] == merge.FSS_OT_MergeSelectStray.bl_idname]
-    assert texts == ["Stray: 5", "Below @NOMERGE_: 3"], texts
+    assert texts == ["Stray: 7", "Below @NOMERGE_: 3"], texts
     tips = {merge.FSS_OT_MergeSelectStray.description(bpy.context, SimpleNamespace(below=below))
             for below in (False, True)}
     assert len(tips) == 2, tips
 
     # Nothing left to select leaves the selection alone
-    names = ["GRAND", "LOOSE", "OUTSIDE", "XML_CHILD", "XML_GRAND"]
+    names = ["GRAND", "LOOSE", "OUTSIDE", "XML_CHILD", "XML_DIRECT", "XML_GRAND", "XML_PART"]
     press(False)
     for name in names:
         tags.set_tags(bpy.data.objects[name], ["INVIS"])

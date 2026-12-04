@@ -13,7 +13,7 @@ lo_optix_input.py and lo_optix_colour.py), made from the Cycles path's own scene
   BSDF's own default colour and alpha (listed in the log).
 - A master, per LO item (target_args): its core and skirt pieces in the LO scene's space as the job's frame places
   them, each naming the triangle of the view's source object it lies on; each view (views_of: a copy, a pose) with the
-  transform that places the pieces, the source, the objects it shows (movers left out, the Light Occluders as the
+  transform that places the pieces, the source, the objects it shows (movers where they stand, the Light Occluders as the
   item's) at their placements of the view's frame, the copy and Most Lit; the combine, the paths and the seed.
 
 The baker's settings: the job's bounces (Cycles' max and diffuse bounces), 64 transparent bounces (lo_scene's),

@@ -1080,13 +1080,15 @@ def test_preview():
 
 
 def test_own_blockers():
-    """Decisions 18 and 34: LO and GI take their own blockers, not the AO's, and a moving object blocks no light in
-    them. A plane over the floor: an ordinary blocker (the floor darker than without it, beyond the noise of two
-    seeds); under a rig moved by a driver alone (a mover; the AO's rule leaves it out too: auto-bake decision 59),
-    with the floor's AO set to Self Only: left out of the LO scene, among its movers, and the floor's LO the same as
-    without the plane; under a rig whose action sits on a muted NLA track (no animation, decision 17): a blocker
-    again, the floor's LO as with the ordinary blocker. The AO's lists are unchanged (the plane is not among the
-    floor's AO occluders)."""
+    """Decisions 18 and 63: LO and GI take their own blockers, not the AO's, and a moving object blocks light where
+    it stands (decision 34 left it out). A plane over the floor: an ordinary blocker (the floor darker than without
+    it, beyond the noise of two seeds); under a rig moved by a driver alone (a mover; the AO's rule leaves it out:
+    auto-bake decision 59), with the floor's AO set to Self Only: in the LO scene's blockers and among its movers, the
+    floor's LO as with the ordinary blocker; its tag marked Non-Light-Occluder: out of the LO scene, the floor's LO
+    as without the plane, the AO's rule unchanged (still an AO occluder by its tags); the floor's Light Occluders add
+    it back (decision 35: an added object blocks); under a rig whose action sits on a muted NLA track (no animation,
+    decision 17): a blocker, not a mover. The AO's lists are unchanged (the plane is not among the floor's AO
+    occluders)."""
     t0 = time.time()
     blend = new_scene('ownblockers')
     grey = material('GREY_M', (0.2, 0.2, 0.2))
@@ -1119,20 +1121,32 @@ def test_own_blockers():
     ao_occ = store._state['items'][by['FLOOR']]['occluders']
     assert store.is_mover(over, bpy.context.scene) and 'OVER' not in ao_occ, ao_occ  # the AO's rule as before
     mode, lo_occ = store.lo_occluders(floor, bpy.context.scene, bpy.context.view_layer)
-    assert mode == 'SCENE' and 'OVER' not in lo_occ, (mode, lo_occ)  # decision 34: a mover blocks no light
-    assert 'OVER' in store._state['lo_scene']['movers'], store._state['lo_scene']
+    assert mode == 'SCENE' and 'OVER' in lo_occ, (mode, lo_occ)  # decision 63: a mover blocks where it stands
+    lo_scene = store._state['lo_scene']
+    assert 'OVER' in lo_scene['movers'] and 'OVER' in lo_scene['occluders'], lo_scene
     m_drv = floor_mean()
     assert m_none - m_plain > 10 * max(noise, 1e-6), (m_none, m_plain, noise)
-    assert abs(m_drv - m_none) <= 3 * max(noise, 1e-6), (m_drv, m_none, noise)
-    # decision 35: the floor's Light Occluders add the moving plane, blocking where it stands
+    assert abs(m_drv - m_plain) <= 3 * max(noise, 1e-6), (m_drv, m_plain, noise)
+    # decision 63: its tag marked Non-Light-Occluder: no light blocked; the AO's rule reads its tags as before
+    tags.set_tags(over, ['NLO'])
+    bpy.ops.fss.tag_toggle_non_light_occluder(tag='NLO')
+    tb.refresh()
+    assert tags.is_ao_occluder(over, bpy.context.scene) and not tags.is_light_occluder(over, bpy.context.scene)
+    _mode, lo_occ = store.lo_occluders(floor, bpy.context.scene, bpy.context.view_layer)
+    assert 'OVER' not in lo_occ and 'OVER' not in store._state['lo_scene']['occluders'], lo_occ
+    m_nlo = floor_mean()
+    assert abs(m_nlo - m_none) <= 3 * max(noise, 1e-6), (m_nlo, m_none, noise)
+    # decision 35: the floor's Light Occluders add the marked moving plane, blocking where it stands
     ref = floor.fss_ao_bake.lo_custom.add()
     ref.object = over
     tb.refresh()
     _mode, lo_occ = store.lo_occluders(floor, bpy.context.scene, bpy.context.view_layer)
     assert 'OVER' in lo_occ and not len(floor.fss_ao_bake.custom), lo_occ
-    assert 'OVER' not in store._state['lo_scene']['occluders']  # the scene's blockers: still left out
+    assert 'OVER' not in store._state['lo_scene']['occluders']  # the scene's blockers: left out by the mark
     m_add = floor_mean()
     assert abs(m_add - m_plain) <= 3 * max(noise, 1e-6), (m_add, m_plain, noise)
+    bpy.ops.fss.tag_toggle_non_light_occluder(tag='NLO')
+    tags.set_tags(over, [])
     # the rig's animation on a muted NLA track: no animation (decision 17), the plane a blocker again
     rig.driver_remove('location', 2)
     rig.keyframe_insert('location', frame=1)
@@ -1144,7 +1158,7 @@ def test_own_blockers():
     tb.refresh()
     assert not store.is_mover(over, bpy.context.scene), 'muted: no mover'
     _mode, lo_occ = store.lo_occluders(floor, bpy.context.scene, bpy.context.view_layer)
-    assert 'OVER' in lo_occ and 'OVER' not in store._state['lo_scene']['movers'], lo_occ
+    assert 'OVER' in lo_occ and 'OVER' not in store._state['lo_scene']['movers'], lo_occ  # a blocker, not a mover
     m_muted = floor_mean()
     assert abs(m_muted - m_plain) <= 3 * max(noise, 1e-6), (m_muted, m_plain, noise)
     # decision 35: the static plane ignored by the floor's Light Occluders blocks none of its light
@@ -1156,8 +1170,10 @@ def test_own_blockers():
     floor.fss_ao_bake.lo_custom.clear()
     FOUND['own blockers'] = (f"floor mean LO without the plane {m_none:.5f}, the plane an ordinary blocker {m_plain:.5f} "
                              f"(another seed {m_plain1:.5f}, noise {noise:.2e}); the plane under a driver-moved rig, "
-                             f"the floor's AO Self Only: left out as a mover, {m_drv:.5f} (|d| from without "
-                             f"{abs(m_drv - m_none):.2e}), not among the floor's AO occluders; under a muted track: a "
+                             f"the floor's AO Self Only: blocks where it stands (decision 63), {m_drv:.5f} (|d| from "
+                             f"the ordinary blocker {abs(m_drv - m_plain):.2e}), not among the floor's AO occluders; "
+                             f"marked Non-Light-Occluder {m_nlo:.5f} (|d| from without {abs(m_nlo - m_none):.2e}); "
+                             f"under a muted track: a "
                              f"blocker, {m_muted:.5f} (|d| from the ordinary blocker {abs(m_muted - m_plain):.2e}); Light Occluders "
                              f"(decision 35): the moving plane added {m_add:.5f} (|d| from the ordinary blocker "
                              f"{abs(m_add - m_plain):.2e}), the static plane ignored {m_ign:.5f} (|d| from without "

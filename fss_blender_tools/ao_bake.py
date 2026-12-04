@@ -928,8 +928,7 @@ class FSS_AOObjectSettings(bpy.types.PropertyGroup):
         name="Flatten LO", default='AUTO', update=lambda self, context: _on_flatten(),
         description="How this object's LO is used, once a bake has recorded the choice (until then, as last baked). "
                     "A part that moves would keep shading baked for one position",
-        items=[('AUTO', "Auto", "White when the object moves (animated itself or through a parent, or tagged "
-                "Animated), else as baked"),
+        items=[('AUTO', "Auto", "White when the object moves (animated itself or through a parent), else as baked"),
                ('WHITE', "White", "LO 1: the AO alone decides the occlusion. A bake records it without tracing; no "
                 "LO or GI is baked for it"),
                ('ON', "Mean", "One value, the mean of its baked LO, on every texel"),

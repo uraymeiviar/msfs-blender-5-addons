@@ -403,10 +403,10 @@ def lo_scene():
     nt.nodes.active = tex
     S['piece_mat'] = piece
     S['seconds'] = time.time() - t0
-    movers = max((int(it.get('lo_movers') or 0) for it in items), default=0)  # decision 34
+    movers = max((int(it.get('lo_movers') or 0) for it in items), default=0)  # decision 63
     R.log(f"  LO scene: {len(objs)} objects ({len(portals)} Light Portals, {len(decals)} decals), {tris} triangles, "
           f"{len(S['mats'])} surfaces, shift {', '.join(f'{x:.3f}' for x in shift)} m, in {S['seconds']:.1f} s; "
-          f"{movers} moving objects left out (they block no light)"
+          f"{movers} moving objects block where they stand"
           + (f"; grey surfaces for {', '.join(sorted(set(S['fallback'])))} (no Principled BSDF)" if S['fallback']
              else ''))
     return S

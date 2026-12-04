@@ -13,7 +13,6 @@ SEPARATOR = ";"
 AO_NO_OCCLUDER_PROP = "fss_ao_no_occluder_tags"  # scene: the tags of objects that never occlude in an AO bake
 AO_SKIP_BAKE_PROP = "fss_ao_skip_bake_tags"  # scene: the tags of objects that an AO bake leaves out as targets
 INVISIBLE_PROP = "fss_invisible_tags"  # scene: the tags of objects marked as invisible in MSFS; only a mark
-ANIMATED_PROP = "fss_animated_tags"  # scene: the tags of objects marked as animated; only a mark
 WHOLE_PROP = "fss_whole_tags"  # scene: the tags of objects whose loose pieces the LOD export never drops one by one
 NO_TEXTURE_PROP = "fss_no_texture_tags"  # scene: the tags of objects that need no texture, for example gauge screens
 NO_EXPORT_PROP = "fss_no_export_tags"  # scene: the tags of objects that no export writes, with their children
@@ -21,8 +20,10 @@ NO_EXPORT_PROP = "fss_no_export_tags"  # scene: the tags of objects that no expo
 # 10 to 12: no master of any layer, no AO cast, one-sided in LO and GI)
 LIGHT_PORTAL_PROP = "fss_light_portal_tags"
 DECAL_PROP = "fss_decal_tags"
-MARK_PROPS = (AO_NO_OCCLUDER_PROP, AO_SKIP_BAKE_PROP, INVISIBLE_PROP, ANIMATED_PROP, WHOLE_PROP, NO_TEXTURE_PROP,
-              NO_EXPORT_PROP, LIGHT_PORTAL_PROP, DECAL_PROP)
+# light-occlusion journal decision 63: the tags of objects that block no light in the LO and GI bakes (the AO keeps them)
+NON_LIGHT_OCCLUDER_PROP = "fss_non_light_occluder_tags"
+MARK_PROPS = (AO_NO_OCCLUDER_PROP, NON_LIGHT_OCCLUDER_PROP, AO_SKIP_BAKE_PROP, INVISIBLE_PROP, WHOLE_PROP,
+              NO_TEXTURE_PROP, NO_EXPORT_PROP, LIGHT_PORTAL_PROP, DECAL_PROP)
 
 
 def children_map():
@@ -126,9 +127,10 @@ def is_marked_invisible(obj, scene) -> bool:
     return bool(set(get_tags(obj)).intersection(get_mark_tags(scene, INVISIBLE_PROP)))
 
 
-def is_marked_animated(obj, scene) -> bool:
-    """True when a tag of the object marks it as animated. A mark only: the export and the merge do not read it."""
-    return bool(set(get_tags(obj)).intersection(get_mark_tags(scene, ANIMATED_PROP)))
+def is_light_occluder(obj, scene) -> bool:
+    """For the LO and GI bakes (light-occlusion journal decision 63): False when a tag of the object says it blocks no
+    light. The AO does not read it."""
+    return not set(get_tags(obj)).intersection(get_mark_tags(scene, NON_LIGHT_OCCLUDER_PROP))
 
 
 def needs_no_texture(obj, scene) -> bool:
@@ -297,6 +299,21 @@ class FSS_OT_TagToggleAONoOccluder(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class FSS_OT_TagToggleNonLightOccluder(bpy.types.Operator):
+    bl_idname = 'fss.tag_toggle_non_light_occluder'
+    bl_label = 'Non-Light-Occluder Tag'
+    bl_description = ("Objects with this tag block no light in the LO and GI bakes, for moving parts whose shadow would "
+                      "stay where they stood, such as a yoke. Every other object blocks light, a moving one where it "
+                      "stands at the bake's frame. The AO still sees them")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    tag: bpy.props.StringProperty(name='Tag')
+
+    def execute(self, context):
+        _toggle_mark_tag(context.scene, NON_LIGHT_OCCLUDER_PROP, self.tag)
+        return {'FINISHED'}
+
+
 class FSS_OT_TagToggleAOSkipBake(bpy.types.Operator):
     bl_idname = 'fss.tag_toggle_ao_skip_bake'
     bl_label = 'Skip-AO-Bake Tag'
@@ -322,21 +339,6 @@ class FSS_OT_TagToggleInvisible(bpy.types.Operator):
 
     def execute(self, context):
         _toggle_mark_tag(context.scene, INVISIBLE_PROP, self.tag)
-        return {'FINISHED'}
-
-
-class FSS_OT_TagToggleAnimated(bpy.types.Operator):
-    bl_idname = 'fss.tag_toggle_animated'
-    bl_label = 'Animated Tag'
-    bl_description = ("Mark objects with this tag as animated, for parts Blender has no animation for (model XML). They "
-                      "are not counted as stray, and neither are the direct children of a marked empty. Only a mark: "
-                      "it changes nothing in the model, the merge or the export")
-    bl_options = {'REGISTER', 'UNDO'}
-
-    tag: bpy.props.StringProperty(name='Tag')
-
-    def execute(self, context):
-        _toggle_mark_tag(context.scene, ANIMATED_PROP, self.tag)
         return {'FINISHED'}
 
 
@@ -533,7 +535,7 @@ class FSS_PT_Tags(bpy.types.Panel):
             no_occluder_tags = set(get_mark_tags(scene, AO_NO_OCCLUDER_PROP))
             skip_bake_tags = set(get_mark_tags(scene, AO_SKIP_BAKE_PROP))
             invisible_tags = set(get_mark_tags(scene, INVISIBLE_PROP))
-            animated_tags = set(get_mark_tags(scene, ANIMATED_PROP))
+            non_light_tags = set(get_mark_tags(scene, NON_LIGHT_OCCLUDER_PROP))
             whole_tags = set(get_mark_tags(scene, WHOLE_PROP))
             no_texture_tags = set(get_mark_tags(scene, NO_TEXTURE_PROP))
             no_export_tags = set(get_mark_tags(scene, NO_EXPORT_PROP))
@@ -600,6 +602,8 @@ class FSS_PT_Tags(bpy.types.Panel):
                 action_row.operator(FSS_OT_TagToggleAONoOccluder.bl_idname, text="",
                                     icon='GHOST_ENABLED' if no_occluder else 'GHOST_DISABLED',
                                     depress=no_occluder).tag = tag
+                action_row.operator(FSS_OT_TagToggleNonLightOccluder.bl_idname, text="", icon='OUTLINER_OB_LIGHT',
+                                    depress=tag in non_light_tags).tag = tag
                 skip_bake = tag in skip_bake_tags
                 action_row.operator(FSS_OT_TagToggleAOSkipBake.bl_idname, text="",
                                     icon='RESTRICT_RENDER_ON' if skip_bake else 'RESTRICT_RENDER_OFF',
@@ -607,8 +611,6 @@ class FSS_PT_Tags(bpy.types.Panel):
                 invisible = tag in invisible_tags
                 action_row.operator(FSS_OT_TagToggleInvisible.bl_idname, text="",
                                     icon='HIDE_ON' if invisible else 'HIDE_OFF', depress=invisible).tag = tag
-                action_row.operator(FSS_OT_TagToggleAnimated.bl_idname, text="", icon='ACTION',
-                                    depress=tag in animated_tags).tag = tag
                 action_row.operator(FSS_OT_TagToggleWhole.bl_idname, text="", icon='MESH_CUBE',
                                     depress=tag in whole_tags).tag = tag
                 action_row.operator(FSS_OT_TagToggleNoTexture.bl_idname, text="", icon='TEXTURE',
@@ -632,9 +634,9 @@ CLASSES = (
     FSS_OT_TagToggleSkipMerge,
     FSS_OT_TagToggleKeep,
     FSS_OT_TagToggleAONoOccluder,
+    FSS_OT_TagToggleNonLightOccluder,
     FSS_OT_TagToggleAOSkipBake,
     FSS_OT_TagToggleInvisible,
-    FSS_OT_TagToggleAnimated,
     FSS_OT_TagToggleWhole,
     FSS_OT_TagToggleNoTexture,
     FSS_OT_TagToggleNoExport,
@@ -654,7 +656,7 @@ def register():
     bpy.types.Scene.fss_ao_no_occluder_tags = bpy.props.StringProperty(name="Non-AO-Occluder Tags")
     bpy.types.Scene.fss_ao_skip_bake_tags = bpy.props.StringProperty(name="Skip-AO-Bake Tags")
     bpy.types.Scene.fss_invisible_tags = bpy.props.StringProperty(name="Invisible Tags")
-    bpy.types.Scene.fss_animated_tags = bpy.props.StringProperty(name="Animated Tags")
+    bpy.types.Scene.fss_non_light_occluder_tags = bpy.props.StringProperty(name="Non-Light-Occluder Tags")
     bpy.types.Scene.fss_whole_tags = bpy.props.StringProperty(name="Whole Mesh Tags")
     bpy.types.Scene.fss_no_texture_tags = bpy.props.StringProperty(name="No Texture Tags")
     bpy.types.Scene.fss_no_export_tags = bpy.props.StringProperty(name="No Export Tags")
@@ -668,7 +670,7 @@ def unregister():
     del bpy.types.Scene.fss_no_export_tags
     del bpy.types.Scene.fss_no_texture_tags
     del bpy.types.Scene.fss_whole_tags
-    del bpy.types.Scene.fss_animated_tags
+    del bpy.types.Scene.fss_non_light_occluder_tags
     del bpy.types.Scene.fss_invisible_tags
     del bpy.types.Scene.fss_ao_skip_bake_tags
     del bpy.types.Scene.fss_ao_no_occluder_tags

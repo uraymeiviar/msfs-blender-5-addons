@@ -781,10 +781,11 @@ def pick_objects(group, what, value="", index=0):
 
 
 def is_animated_object(obj, scene) -> bool:
-    """An object with animation or the Animated mark, or directly under an empty with either. The animation of a parent
-    that is not an empty animates that parent's own geometry, so its children do not count."""
+    """An object with animation, or directly under an empty with animation (light-occlusion journal decision 63: the
+    Animated tag mark is removed). The animation of a parent that is not an empty animates that parent's own
+    geometry, so its children do not count."""
     def animated(item):
-        return _is_animated(item) or tags.is_marked_animated(item, scene)
+        return _is_animated(item)
 
     parent = obj.parent
     return animated(obj) or (parent is not None and parent.type == 'EMPTY' and animated(parent))
