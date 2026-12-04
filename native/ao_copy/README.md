@@ -21,7 +21,9 @@ version 11 it also does the Python that ran per master around those calls (light
 Sessions 45 on): `copy_master`'s body for a window (`fss_ao_copy_window`), a master's bands of Apply and the Preview in
 one call (`fss_ao_copy_run`), `soften_context` (`fss_ao_soften_build`), `copy_context`'s neighbours and the cover of a
 window; the padding's hinge and Soften's candidate edges by default in C++ too (`ao_bake_core.COPY_FIT` and
-`SOFTEN_KD`), whose last bits differ from numpy's `lstsq` and mathutils' KD-tree. Each part was bit-identical to the Python code it replaced
+`SOFTEN_KD`), whose last bits differ from numpy's `lstsq` and mathutils' KD-tree. Since interface version 12 it
+also does the Bake Preview's passes over every texel (the images' scale and RGBA, the stored copies' grey to RGB and
+owner bits; performance-pass journal). Each part was bit-identical to the Python code it replaced
 (byte-identical files); decision 6 removed that code: the DLL and libjxl are required (without them the AO Bake panel
 says why, its operators and Apply refuse, a job fails with the reason), and the tests compare the DLL with the values
 the Python code gave, recorded before it was removed (`tests/data/ao_native_reference.json`,
@@ -84,13 +86,14 @@ Output: `fss_blender_tools/lib/ao_copy/windows-x64/fss_ao_copy.dll` (committed);
 
 | Function | Does |
 | :--- | :--- |
-| `fss_ao_copy_version` | the interface version (11) |
+| `fss_ao_copy_version` | the interface version (12) |
 | `fss_ao_copy_window` | `copy_master`'s body for one window and the components of one layout: the raster, the inside pixels' levels and blocks, their reads, Soften's points, the dilation, the padding's sources (its own triangle, or the neighbour hinged across the nearest edge, decision 78's folds), its reads; the hinge by a caller's function (the Python fit) or in C++; bit-identical to the numpy code with the Python fit |
 | `fss_ao_copy_run`, `fss_ao_copy_result_take`, `fss_ao_copy_result_free` | one master of `apply_set_steps`: its crop's bands, each copied with its halo by the window's code, LO's mean, AO Strength, the values quantized; out the inside texels (mask and values) and the padding texels (target index, step, values); a flag stops it at the next band or stage of a band (`-9`), its progress written per band, a band's threads from the workers copying now |
 | `fss_ao_soften_build`, `fss_ao_soften_take`, `fss_ao_soften_free` | `soften_context`: the folds in `edge_groups`' order (their edges, directions, heights, convexity) and each triangle's width, bit-identical to the numpy code; with `kd` 1 the candidate edges of each triangle (a kd-tree of the edges' points, a range search in float64; mathutils' tree is float32) |
 | `fss_ao_copy_neighbours` | `copy_context`'s neighbours (`_neighbours`: `edge_groups`' first other triangle) |
 | `fss_ao_copy_cover` | the cover of a window (raster_window's owners >= 0) in bands of rows |
 | `fss_ao_copy_hinge` | `_hinged_uv` in C++: the neighbour's far corner rotated about the edge into the triangle's plane, the triangle's affine map by one Jacobi rotation of its two columns (singular values under 3 eps of the largest left out, as numpy's `rcond`) |
+| `fss_ao_preview_scale`, `fss_ao_preview_rgba`, `fss_ao_preview_grey3`, `fss_ao_preview_owner` | the Bake Preview's passes over every texel, numpy's float32 operations bit for bit: uint16 rows x a float32 scale, float RGB to RGBA with the alpha 1 or a mask's 0 and 1, grey into R, G and B, a stored copy's owner map split into its owner, missing and White bits; threads take blocks of values |
 | `fss_ao_occlusion` | Apply AO's Occlusion: a target's AO and LO (uint16) combined per texel by one of the Preview's two formulas (B x AO + (1 - B) x M, AO x (B + (1 - B) x M), M = min(1, Level x (LO / Pivot) ^ Contrast); `ucrtbase.dll`'s `pow`, as numpy's), the result quantized as Apply quantizes; texels of the mask keep the AO; threads take rows |
 | `fss_ao_scene_near` | `near` of many objects (`fss_ao_scene`: every candidate's `bound_box`, its matrix after `motion()` and at each pose, who moves, the occluders' rows): the world boxes' gap (now, or swept over the poses of a moving one), the own boxes' separating-axis gap at the current frame or at each pose (the smallest counting), the keep test at the distance; out each object's occluders (in their order) with their gaps, and how close a gap came to its distance; threads take objects |
 | `fss_ao_scene_moves` | `moves_against` of many pairs: one of them moves and the placement of one relative to the other changes by more than `MOTION_TOL` at some pose; the inverses are numpy's (passed in); threads take pairs |
