@@ -458,6 +458,24 @@ def srgb_to_linear(x):
 
 CHUNK_ROWS = 256  # Texels.write: the rows converted at a time
 
+# An 8-bit image's texels as Blender gives them are one of 256 floats (k / 255, rounded to float32 one way or
+# another): its sRGB decode is looked up instead of computed (srgb_to_linear's float64 power on every texel took 1.2 s
+# per 4096 x 4096 image). Each chunk is checked to hold exactly the table's floats, else decoded as before, so the
+# result is the same bit for bit.
+_BYTE_FLOATS = (np.arange(256, dtype=np.float32) * np.float32(1.0 / 255.0),
+                np.arange(256, dtype=np.float32) / np.float32(255.0))
+_BYTE_LINEAR = tuple(srgb_to_linear(f).astype(np.float32) for f in _BYTE_FLOATS)
+
+
+def _srgb_rows(rgb):
+    """srgb_to_linear(rgb).astype(float32) of float32 rows, through the 256-entry tables when every value is one of
+    their floats (an 8-bit image's)."""
+    key = np.rint(rgb * np.float32(255.0)).clip(0, 255).astype(np.uint8)
+    for floats, linear in zip(_BYTE_FLOATS, _BYTE_LINEAR):
+        if np.array_equal(floats[key], rgb):
+            return linear[key]
+    return srgb_to_linear(rgb).astype(np.float32)
+
 
 def _png_size(im):
     """(width, height) from a PNG file's header without loading the image (im.size loads all of it), or None: not a
@@ -541,7 +559,7 @@ class Texels:
                 c = px[r0:r0 + CHUNK_ROWS]
                 o = out[r0:r0 + CHUNK_ROWS]
                 if srgb:
-                    o[..., :3] = srgb_to_linear(c[..., :3]).astype(np.float32)
+                    o[..., :3] = _srgb_rows(c[..., :3])
                     o[..., 3] = c[..., 3]
                 elif unpremul:
                     a = c[..., 3:4]
