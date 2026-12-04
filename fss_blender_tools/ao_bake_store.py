@@ -580,26 +580,51 @@ def custom_state_chain(refs, chain):
     return None
 
 
-def custom_occluders(obj, view_layer, scene_names=(), attr='custom', scene_on=None):
+def names_of(objects):
+    """{name: object} of a bpy collection, the first of a name kept as its get() finds it; get() and `in` scan the whole
+    collection on each call."""
+    out = {}
+    for o in objects:
+        out.setdefault(o.name, o)
+    return out
+
+
+def _below(obj, kids):
+    """Every object below obj at any depth, from tags.children_map() (as obj.children_recursive, which takes the map
+    again on each call)."""
+    out, stack = [], list(kids.get(obj, ()))
+    while stack:
+        o = stack.pop()
+        out.append(o)
+        stack.extend(kids.get(o, ()))
+    return out
+
+
+def custom_occluders(obj, view_layer, scene_names=(), attr='custom', scene_on=None, by_name=None, kids=None):
     """Decisions 35, 60 and 63: the occluders of a Custom object, by name, sorted: `scene_names` (the scene rule's
     occluders, given when Scene as occluder is on) minus the objects the list ignores, plus the objects it adds that
     can occlude (meshes with faces in the view layer, not the object itself). An item with With its children on
     covers the object's children at every depth; an item nearer to an object wins. attr 'lo_custom' with scene_on
-    True: the Light Occluders over the LO scene's blockers (light-occlusion journal decision 35)."""
+    True: the Light Occluders over the LO scene's blockers (light-occlusion journal decision 35). by_name:
+    names_of(view_layer.objects), taken here when not given and the names are many; kids: tags.children_map(), when
+    the caller has it."""
     settings = getattr(obj, 'fss_ao_bake', None)
     if settings is None:
         return []
     refs = custom_refs(obj, attr)
-    candidates = {n: view_layer.objects.get(n) for n in refs}
-    for ref in getattr(settings, attr, ()):
-        if ref.object is not None and getattr(ref, 'children', False):
-            candidates.update((c.name, c) for c in ref.object.children_recursive)
     if scene_on is None:
         scene_on = getattr(settings, 'custom_scene', False)
     names = set(scene_names) if scene_on else set()
+    if by_name is None:
+        by_name = names_of(view_layer.objects) if len(names) + len(refs) > 32 else view_layer.objects
+    candidates = {n: by_name.get(n) for n in refs}
+    for ref in getattr(settings, attr, ()):
+        if ref.object is not None and getattr(ref, 'children', False):
+            below = ref.object.children_recursive if kids is None else _below(ref.object, kids)
+            candidates.update((c.name, c) for c in below)
     occ = set()
     for n in names | set(candidates):
-        o = candidates.get(n) or view_layer.objects.get(n)
+        o = candidates.get(n) or by_name.get(n)
         if o is None or o == obj:
             continue
         state = custom_state(refs, o)
@@ -608,7 +633,7 @@ def custom_occluders(obj, view_layer, scene_names=(), attr='custom', scene_on=No
         if n in names:
             occ.add(n)
         elif (state == 'ADD' and o.type == 'MESH' and o.data is not None and len(o.data.polygons)
-                and n in view_layer.objects):
+                and n in by_name):
             occ.add(n)
     return sorted(occ)
 
@@ -855,19 +880,21 @@ def lo_grade(item, entry, folder, group, want):
     return 'UP_TO_DATE'
 
 
-def lo_grades(item, entry, folder, want):
+def lo_grades(item, entry, folder, want, obj=None):
     """{group: grade} of LO and GI for an item that can have them (not the material channels alone), else {}.
     Decision 54: Flatten LO is a bake setting. item['lo_flat'] is what the last bake recorded (what Preview and Apply
     use), item['lo_base'] the grades of the baked LO itself (MISSING: no master). Set to White: WHITE once a bake
     recorded it, else FLATTEN; set otherwise: the LO's grades, an up-to-date one FLATTEN while the recorded use
-    differs."""
+    differs. obj: the item's object when the caller has it (bpy.data.objects.get scans the whole list)."""
     item['lo_flat'] = lo_recorded(entry)
     if item.get('channels_only'):  # auto-bake decision 110: no AO, so no LO either
         item['lo_base'] = {}
         return {}
     base = {g: lo_grade(item, entry, folder, g, want) for g in core.LO_GROUPS}
     item['lo_base'] = base
-    want_flat = lo_flatten(bpy.data.objects.get(item.get('object') or ''), bpy.context.scene, item)
+    if obj is None:
+        obj = bpy.data.objects.get(item.get('object') or '')
+    want_flat = lo_flatten(obj, bpy.context.scene, item)
     if want_flat == 'WHITE':  # decision 49: the LO taken as 1, nothing to trace
         return {g: 'WHITE' if item['lo_flat'] == 'WHITE' else 'FLATTEN' for g in core.LO_GROUPS}
     if item['lo_flat'] != want_flat:
@@ -1189,9 +1216,16 @@ def refresh(context, relink=True, instances=None):
     geo = {}
     evs = {}
 
+    item_uv = {}  # a master's first object: its mesh's active UV map, taken with its first evaluation (an occluder's
+    # surroundings key evaluates it before its own item does; the item then needs no second evaluation)
+
     def ev_of(obj, uv_names=()):
         if obj.name not in evs or (uv_names and not set(uv_names) <= set(evs[obj.name]['uv'])):
-            evs[obj.name] = core.evaluated_triangles(obj, depsgraph, uv_names)
+            want = list(uv_names)
+            extra = item_uv.get(obj.name)
+            if extra is not None and extra not in want:
+                want.append(extra)
+            evs[obj.name] = core.evaluated_triangles(obj, depsgraph, want)
         return evs[obj.name]
 
     threads = int(scene.fss_ao_bake.threads)
@@ -1209,6 +1243,9 @@ def refresh(context, relink=True, instances=None):
         if obj.data not in users:  # a mesh also used by a baked object stays that object's
             users.setdefault(obj.data, [])
         users[obj.data].append(obj)
+    for me, objs in users.items():
+        if me.uv_layers.active is not None:
+            item_uv[min(o.name for o in objs)] = me.uv_layers.active.name
     # the scene rule of every baked object, then the motion of every (object, occluder) pair, each in one call into the
     # DLL (bake-post-native journal Session 5): each object at its master's AO distance (a shared mesh's first copy's)
     plan = {}  # name: (which, distance)
@@ -1218,13 +1255,15 @@ def refresh(context, relink=True, instances=None):
             plan[o.name] = ('swept' if pose_count(o, scene) > 1 else 'now', d)
     tools['prepare']([(o, *plan[o.name]) for o in baked])
     chosen = {}  # name: (mode, the scene rule's occluders, the occluders)
+    vl_names = names_of(view_layer.objects)
+    vl_kids = tags.children_map()
     for o in baked:
         mode = occluder_mode(o, scene)
         rule = near(o, *plan[o.name])
         if mode == 'SELF':
             occ = []
         elif mode == 'CUSTOM':  # decision 60: the scene rule (when on) minus the ignored, plus the added
-            occ = custom_occluders(o, view_layer, rule)
+            occ = custom_occluders(o, view_layer, rule, by_name=vl_names, kids=vl_kids)
         else:
             occ = rule
         chosen[o.name] = (mode, rule, occ)
@@ -1427,7 +1466,7 @@ def refresh(context, relink=True, instances=None):
         item['cm_grade'] = curv_grade(item, masters.get(stem), folder, width)
         item['dn_grade'] = dn_grade(item, masters.get(stem), folder, dn_want)
         item['ch_grades'] = channel_grades(item, masters.get(stem), folder)
-        item['lo_grades'] = lo_grades(item, masters.get(stem), folder, lo_want)
+        item['lo_grades'] = lo_grades(item, masters.get(stem), folder, lo_want, vl_names.get(item.get('object') or ''))
     _state.update(items=items, by_object=by_object, excluded=excluded, refreshed=time.time(), folder=folder,
                   relinked=relinked, sets=texture_set_rows(items, masters), curv_width=width,
                   dn_want=dn_want, motion_frames=len(mo['frames']), moving=int(mo['moving'].sum()),
