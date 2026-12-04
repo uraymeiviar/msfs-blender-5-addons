@@ -25,6 +25,17 @@ MARK_PROPS = (AO_NO_OCCLUDER_PROP, AO_SKIP_BAKE_PROP, INVISIBLE_PROP, ANIMATED_P
               NO_EXPORT_PROP, LIGHT_PORTAL_PROP, DECAL_PROP)
 
 
+def children_map():
+    """{parent: [children]} of every object, in bpy.data.objects' order as Object.children gives them. Object.children
+    scans every object of the file on each call; a walk over a tree takes this map once instead."""
+    kids = {}
+    for obj in bpy.data.objects:
+        parent = obj.parent
+        if parent is not None:
+            kids.setdefault(parent, []).append(obj)
+    return kids
+
+
 def get_tags(obj) -> list:
     value = obj.get(TAGS_KEY)
     if not isinstance(value, str):

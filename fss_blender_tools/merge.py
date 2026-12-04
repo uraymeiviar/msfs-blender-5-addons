@@ -180,10 +180,11 @@ class _Group:
         self.root_reason = ""   # why the whole group stays unmerged
 
 
-def _collect(group, obj, skip_tags, exported):
-    """Walks the children of obj; returns True when something below obj stays as its own node."""
+def _collect(group, obj, skip_tags, exported, kids):
+    """Walks the children of obj (kids: tags.children_map()); returns True when something below obj stays as its own
+    node."""
     keeps_below = False
-    for child in obj.children:
+    for child in kids.get(obj, ()):
         if not exported(child):
             continue
         reason = skip_reason(child, skip_tags)
@@ -191,7 +192,7 @@ def _collect(group, obj, skip_tags, exported):
             group.skipped.append((child, reason))
             keeps_below = True
             continue
-        child_keeps = _collect(group, child, skip_tags, exported)
+        child_keeps = _collect(group, child, skip_tags, exported, kids)
         if child.type in MESH_LIKE:
             group.members.append(child)
         if child_keeps:
@@ -215,8 +216,9 @@ def merge_roots(scene, exported):
     return sorted(roots, key=depth)
 
 
-def collect_group(root, exported, skip_tags):
-    """The root's own reason not to merge (animated, skinned, ...) leaves the whole group unmerged."""
+def collect_group(root, exported, skip_tags, kids=None):
+    """The root's own reason not to merge (animated, skinned, ...) leaves the whole group unmerged. kids:
+    tags.children_map() of the file as it is now (taken here when not given)."""
     group = _Group(root)
     reason = _unmergeable(root, skip_tags, is_root=True)
     if reason:
@@ -224,13 +226,14 @@ def collect_group(root, exported, skip_tags):
         return group
     if root.type in MESH_LIKE:
         group.members.append(root)
-    _collect(group, root, skip_tags, exported)
+    _collect(group, root, skip_tags, exported, tags.children_map() if kids is None else kids)
     return group
 
 
 def plan(scene, exported, skip_tags):
     """Merge groups as they are now: for the preview."""
-    return [collect_group(root, exported, skip_tags) for root in merge_roots(scene, exported)]
+    kids = tags.children_map()
+    return [collect_group(root, exported, skip_tags, kids) for root in merge_roots(scene, exported)]
 
 
 def _read(collection, attribute, count, width, dtype):

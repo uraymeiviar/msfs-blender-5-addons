@@ -10,7 +10,7 @@ from gpu_extras.batch import batch_for_shader
 from mathutils import Vector
 
 from bpy.app.handlers import persistent
-from . import lod_model, lod_rules, uv_heatmap
+from . import lod_model, lod_rules, tags, uv_heatmap
 
 LOD_KEY = lod_model.HIDE_KEY
 LOD_HIDDEN_KEY = lod_model.HIDDEN_KEY
@@ -71,6 +71,7 @@ def _tree_depth(obj):
 
 def apply_marks(objects, mode, level):
     changed, clamped = 0, set()
+    kids = tags.children_map()  # Object.children scans every object on each call
     for obj in sorted((o for o in objects if _editable(o)), key=_tree_depth):
         hide, show = parent_interval(obj)
         assigned = min(level, hide) if mode == 'HIDE' else max(level, show) if mode == 'SHOW' else level
@@ -86,7 +87,7 @@ def apply_marks(objects, mode, level):
         changed += 1
         if assigned != level:
             clamped.add(obj)
-        queue = list(obj.children)
+        queue = list(kids.get(obj, ()))
         while queue:
             child = queue.pop(0)
             if _editable(child):
@@ -99,7 +100,7 @@ def apply_marks(objects, mode, level):
                 if own_show and own_show < show:
                     child[lod_model.SHOW_KEY] = show
                     clamped.add(child)
-            queue.extend(child.children)
+            queue.extend(kids.get(child, ()))
     return changed, len(clamped)
 
 

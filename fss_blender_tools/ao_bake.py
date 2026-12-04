@@ -841,9 +841,21 @@ class FSS_AOOccluderRef(bpy.types.PropertyGroup):
                                      "depth, as the hierarchy is now (an item on a child wins)")
 
 
+_parents = dict(t=-1.0, ptrs=frozenset())  # _listable's parents, taken again after PARENTS_KEPT_S
+
+
+PARENTS_KEPT_S = 0.5
+
+
 def _listable(obj):
-    """Decision 63: a mesh, or a parent (its item then covers its children)."""
-    return obj.type == 'MESH' or bool(obj.children)
+    """Decision 63: a mesh, or a parent (its item then covers its children). The picker polls every object of the file:
+    obj.children scans them all on each call, so the parents are taken once and kept for PARENTS_KEPT_S."""
+    if obj.type == 'MESH':
+        return True
+    now = time.monotonic()
+    if now - _parents['t'] > PARENTS_KEPT_S:
+        _parents.update(t=now, ptrs=frozenset(o.parent.as_pointer() for o in bpy.data.objects if o.parent is not None))
+    return obj.as_pointer() in _parents['ptrs']
 
 
 def _is_pickable(self, obj):

@@ -220,6 +220,7 @@ def estimate_scene_stats(context, plan=None):
     scale = scene.unit_settings.scale_length
     objects_by_name = {obj.name: obj for obj in context.view_layer.objects}
     parts_by_name = {part.name: part for part in plan['parts']}
+    kids = tags.children_map()
 
     merge_settings = getattr(scene, 'fss_merge', None)
     merge_enabled = bool(merge_settings and merge_settings.enabled)
@@ -355,7 +356,7 @@ def estimate_scene_stats(context, plan=None):
             if name not in subtree_verts:
                 part = parts_by_name[name]
                 total = obj_kept_verts.get(name, 0)
-                for child in objects_by_name[name].children:
+                for child in kids.get(objects_by_name[name], ()):
                     if child.name in decision.present and child.name in parts_by_name:
                         total += get_subtree_verts(child.name)
                 subtree_verts[name] = total
@@ -455,10 +456,12 @@ evaluated geometry in metres, and a part includes all of its exported descendant
         if obj not in own_coords and points:
             own_coords[obj] = np.array(points)
     subtree = {}
+    kids = tags.children_map()
 
     def bounds(obj):
         if obj not in subtree:
-            subtree[obj] = _union([own_bounds[obj]] + [bounds(child) for child in obj.children if child in exported])
+            subtree[obj] = _union([own_bounds[obj]] + [bounds(child) for child in kids.get(obj, ())
+                                                       if child in exported])
         return subtree[obj]
 
     keep_tags = set(tags.parse_tag_list(settings.keep_tags))
