@@ -608,6 +608,52 @@ def occlusion_numpy(ao, lo, no_lo, formula, level, contrast, pivot, base):
     return out
 
 
+def test_preview_images(rng):
+    """Performance-pass journal (interface version 12): the Bake Preview's passes over every texel in C++ equal numpy's
+    bit for bit, at 1, 12 and all threads: preview_scale (uint16 rows x float32 1 / 65535), preview_rgba (with the alpha
+    1 and with a bool mask), preview_grey3 (np.repeat of grey into R, G and B) and preview_owner (the stored copy's
+    owner bits of ao_bake_preview_files). Prints the times on 4096 x 4096 (a measurement)."""
+    scale = np.float32(1.0 / 65535.0)
+    edge = np.array([0, 1, 2, 32767, 32768, 49151, 65533, 65534, 65535], np.uint16)
+    cases = 0
+    for H, W in [(1, 1), (1, 300), (300, 1), (257, 129), (1000, 700)]:
+        rows = rng.integers(0, 65536, (H, W, 3), dtype=np.uint16)
+        rows.ravel()[:min(len(edge), rows.size)] = edge[:rows.size]
+        alpha = rng.random((H, W)) < 0.5
+        grey = rng.integers(0, 65536, (H, W, 1), dtype=np.uint16)
+        own = rng.integers(0, 65536, (H, W), dtype=np.uint16)
+        own.ravel()[:min(len(edge), own.size)] = edge[:own.size]
+        want_v = rows * scale
+        want_px = [np.empty((H, W, 4), np.float32) for _k in range(2)]
+        for px_, al in zip(want_px, (None, alpha)):
+            px_[..., :3] = want_v
+            px_[..., 3] = 1.0 if al is None else al
+        want_o = ((own & np.uint16((1 << 14) - 1)).astype(np.uint16), (own & np.uint16(1 << 15)) != 0,
+                  (own & np.uint16(1 << 14)) != 0)
+        for threads in (1, 12, os.cpu_count() or 2):
+            v = nat.preview_scale(rows, scale, threads)
+            assert v.dtype == np.float32 and np.array_equal(v.view(np.uint32), want_v.view(np.uint32)), (H, W)
+            for px_, al in zip(want_px, (None, alpha)):
+                got = nat.preview_rgba(want_v, al, threads)
+                assert np.array_equal(got.view(np.uint32), px_.view(np.uint32)), (H, W, al is None)
+            assert np.array_equal(nat.preview_grey3(grey, threads), np.repeat(grey, 3, axis=2)), (H, W)
+            got_o = nat.preview_owner(own, (1 << 14) - 1, 1 << 15, 1 << 14, threads)
+            assert all(g.dtype == w.dtype and np.array_equal(g, w) for g, w in zip(got_o, want_o)), (H, W)
+            cases += 1
+    rows = rng.integers(0, 65536, (4096, 4096, 3), dtype=np.uint16)
+    t = time.perf_counter()
+    v = rows * scale
+    px = np.empty((4096, 4096, 4), np.float32)
+    px[..., :3] = v
+    px[..., 3] = 1.0
+    t_np = time.perf_counter() - t
+    t = time.perf_counter()
+    nat.preview_rgba(nat.preview_scale(rows, scale, 0), None, 0)
+    t_cpp = time.perf_counter() - t
+    print(f'PASS: preview images ({cases} cases equal to numpy at 1, 12 and all threads; 4096 x 4096 scale and RGBA: '
+          f'numpy {t_np:.3f} s, C++ {t_cpp:.3f} s)')
+
+
 def test_occlusion(rng):
     """Light-occlusion journal Session 34, finish line 1: fss_ao_occlusion equals occlusion_numpy byte for byte on
     random inputs of both formulas, the mask included; the same at any thread count and in place."""
@@ -2364,6 +2410,10 @@ if __name__ == '__main__':
             test_occlusion(rng_of('occlusion'))
             print(f'OCCLUSION TESTS PASSED ({time.time() - t0:.1f} s)')
             sys.exit(0)
+        if only == ['preview']:  # the performance pass's Preview passes alone: -- only=preview
+            test_preview_images(rng_of('preview'))
+            print(f'PREVIEW TESTS PASSED ({time.time() - t0:.1f} s)')
+            sys.exit(0)
         if only == ['master']:  # light-occlusion journal decision 46 alone: -- only=master
             test_master_cpp(folder)
             print(f'MASTER TESTS PASSED ({time.time() - t0:.1f} s)')
@@ -2385,6 +2435,7 @@ if __name__ == '__main__':
         test_edge_filter()  # auto-bake decision 109
         test_wide()  # light-occlusion journal decision 29
         test_occlusion(rng_of('occlusion'))  # light-occlusion journal Session 34: Apply's Occlusion
+        test_preview_images(rng_of('preview'))  # performance-pass journal: the Preview's passes in C++
         test_master_cpp(folder)  # light-occlusion journal decision 46: the copy of a master in C++
         if only == ['pixels']:  # a quicker run of the tests above: -- only=pixels
             print(f'PIXELS TESTS PASSED ({time.time() - t0:.1f} s)')

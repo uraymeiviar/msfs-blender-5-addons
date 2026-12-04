@@ -28,7 +28,7 @@
 extern "C" {
 #endif
 
-#define FSS_AO_COPY_VERSION 11
+#define FSS_AO_COPY_VERSION 12
 
 #define FSS_AO_COPY_OK 0
 #define FSS_AO_COPY_E_ARGS (-1)     /* a null pointer, a size or a level out of range */
@@ -512,6 +512,22 @@ FSS_AO_COPY_API int32_t fss_ao_png_test_limit(fss_ao_png_writer *writer, int64_t
 FSS_AO_COPY_API int32_t fss_ao_png_read(const wchar_t *path, int64_t W, int64_t H, int64_t channels, int64_t bits,
                                         uint16_t *out, int64_t threads, fss_ao_png_stats *stats, char *message,
                                         int64_t message_size);
+
+/* The Bake Preview's images (interface version 12, performance-pass journal; source in fss_ao_pixels.cpp), numpy's
+ * single-threaded passes over every texel split over the threads (1 to 1024), the same float32 operations:
+ * fss_ao_preview_scale: out[i] = (float)in[i] x scale for n values (numpy's uint16 rows x float32 scale);
+ * fss_ao_preview_rgba: out (n x 4) = rgb (n x 3) with the alpha 1, or 1 where alpha[i] is not 0 and 0 elsewhere
+ * (alpha may be null). out must not overlap the input. */
+FSS_AO_COPY_API int32_t fss_ao_preview_scale(const uint16_t *in, int64_t n, float scale, int64_t threads, float *out);
+FSS_AO_COPY_API int32_t fss_ao_preview_rgba(const float *rgb, int64_t n, const uint8_t *alpha, int64_t threads,
+                                            float *out);
+/* The stored copy read (ao_bake_preview_files.read): fss_ao_preview_grey3: out (n x 3) = in (n) in R, G and B;
+ * fss_ao_preview_owner: of n owner values, owner[i] = own[i] & low_mask, missing[i] = (own[i] & missing_bit) != 0,
+ * white[i] = (own[i] & white_bit) != 0 (0 or 1 bytes, numpy's bool). */
+FSS_AO_COPY_API int32_t fss_ao_preview_grey3(const uint16_t *in, int64_t n, int64_t threads, uint16_t *out);
+FSS_AO_COPY_API int32_t fss_ao_preview_owner(const uint16_t *own, int64_t n, uint16_t low_mask, uint16_t missing_bit,
+                                             uint16_t white_bit, int64_t threads, uint16_t *owner, uint8_t *missing,
+                                             uint8_t *white);
 
 #ifdef __cplusplus
 }

@@ -41,13 +41,13 @@ import ctypes
 import importlib.util
 import os
 import sys
-from ctypes import POINTER, Structure, byref, c_char_p, c_double, c_int32, c_int64, c_void_p, c_wchar_p
+from ctypes import POINTER, Structure, byref, c_char_p, c_double, c_float, c_int32, c_int64, c_uint16, c_void_p, c_wchar_p
 
 import numpy as np
 
 LIB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'lib', 'ao_copy', 'windows-x64')
 DLL = 'fss_ao_copy.dll'
-VERSION = 11  # the interface this module expects (fss_ao_copy_version)
+VERSION = 12  # the interface this module expects (fss_ao_copy_version)
 CPUS = os.cpu_count() or 2  # the PC's logical processors
 THREADS = max(2, CPUS // 2)  # Threads 0, Auto (apply-native-copy decision 5): half the logical processors, at least 2
 MAX_LEVEL = 64  # sub-samples per pixel axis the DLL takes at most (copy_master's kmax is 16)
@@ -224,6 +224,10 @@ def load():
             'fss_ao_copy_neighbours': (c_int32, [p, i64, p]),
             'fss_ao_copy_cover': (c_int32, [p, i64, i64, i64, i64, i64, i64, i64, p]),
             'fss_ao_copy_hinge': (c_int32, [POINTER(CopyMesh), i64, i64, i64, p]),
+            'fss_ao_preview_scale': (c_int32, [p, i64, c_float, i64, p]),
+            'fss_ao_preview_rgba': (c_int32, [p, i64, p, i64, p]),
+            'fss_ao_preview_grey3': (c_int32, [p, i64, i64, p]),
+            'fss_ao_preview_owner': (c_int32, [p, i64, c_uint16, c_uint16, c_uint16, i64, p, p, p]),
         }
         for name, (res, args) in sig.items():
             fn = getattr(dll, name)
@@ -424,6 +428,59 @@ def _check(rc, what):
 
 def _addr(a):
     return a.ctypes.data
+
+
+def preview_scale(rows, scale, threads=None):
+    """fss_ao_preview_scale (performance-pass journal): float32 rows x scale of uint16 rows, numpy's `rows * scale`
+    for a float32 scale, on the threads."""
+    dll = loaded()
+    a = np.ascontiguousarray(rows, np.uint16)
+    out = np.empty(a.shape, np.float32)
+    if a.size:
+        _check(dll.fss_ao_preview_scale(_addr(a), a.size, float(np.float32(scale)), threads_of(threads), _addr(out)),
+               'preview_scale')
+    return out
+
+
+def preview_rgba(rgb, alpha=None, threads=None):
+    """fss_ao_preview_rgba (performance-pass journal): float32 (H, W, 4) of float32 (H, W, 3) values with the alpha
+    1, or (alpha a bool (H, W)) 1 where it is set and 0 elsewhere."""
+    dll = loaded()
+    v = np.ascontiguousarray(rgb, np.float32)
+    if v.ndim != 3 or v.shape[2] != 3:
+        raise ValueError('preview_rgba: values of shape (H, W, 3)')
+    H, W = v.shape[:2]
+    m = None if alpha is None else np.ascontiguousarray(np.broadcast_to(alpha, (H, W)), np.bool_).view(np.uint8)
+    out = np.empty((H, W, 4), np.float32)
+    if v.size:
+        _check(dll.fss_ao_preview_rgba(_addr(v), H * W, None if m is None else _addr(m), threads_of(threads),
+                                       _addr(out)), 'preview_rgba')
+    return out
+
+
+def preview_grey3(grey, threads=None):
+    """fss_ao_preview_grey3: uint16 (H, W, 3) of uint16 (H, W) or (H, W, 1) values in R, G and B (np.repeat's)."""
+    dll = loaded()
+    g = np.ascontiguousarray(grey, np.uint16)
+    H, W = g.shape[:2]
+    out = np.empty((H, W, 3), np.uint16)
+    if g.size:
+        _check(dll.fss_ao_preview_grey3(_addr(g), H * W, threads_of(threads), _addr(out)), 'preview_grey3')
+    return out
+
+
+def preview_owner(own, low_mask, missing_bit, white_bit, threads=None):
+    """fss_ao_preview_owner: (own & low_mask, (own & missing_bit) != 0, (own & white_bit) != 0) of uint16 values."""
+    dll = loaded()
+    o = np.ascontiguousarray(own, np.uint16)
+    owner = np.empty(o.shape, np.uint16)
+    missing = np.empty(o.shape, np.bool_)
+    white = np.empty(o.shape, np.bool_)
+    if o.size:
+        _check(dll.fss_ao_preview_owner(_addr(o), o.size, int(low_mask), int(missing_bit), int(white_bit),
+                                        threads_of(threads), _addr(owner), _addr(missing), _addr(white)),
+               'preview_owner')
+    return owner, missing, white
 
 
 class Prepared:

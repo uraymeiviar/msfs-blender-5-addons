@@ -339,4 +339,51 @@ FSS_AO_COPY_API int32_t fss_ao_copy_uv_islands(const int64_t *wtris, const doubl
     return FSS_AO_COPY_OK;
 }
 
+// The Bake Preview's images (interface version 12, performance-pass journal): numpy's passes, threaded
+const int64_t PREVIEW_PER = int64_t(1) << 16;  // values per job
+
+FSS_AO_COPY_API int32_t fss_ao_preview_scale(const uint16_t *in, int64_t n, float scale, int64_t threads, float *out) {
+    if (n < 0 || (n > 0 && (!in || !out)) || threads < 1 || threads > 1024) return FSS_AO_COPY_E_ARGS;
+    return parallel_jobs(n, PREVIEW_PER, threads, [&](int64_t b, int64_t e) {
+        for (int64_t i = b; i < e; i++) out[i] = (float)in[i] * scale;
+    });
+}
+
+FSS_AO_COPY_API int32_t fss_ao_preview_rgba(const float *rgb, int64_t n, const uint8_t *alpha, int64_t threads,
+                                            float *out) {
+    if (n < 0 || (n > 0 && (!rgb || !out)) || threads < 1 || threads > 1024) return FSS_AO_COPY_E_ARGS;
+    return parallel_jobs(n, PREVIEW_PER, threads, [&](int64_t b, int64_t e) {
+        for (int64_t i = b; i < e; i++) {
+            const float *s = rgb + 3 * i;
+            float *d = out + 4 * i;
+            d[0] = s[0];
+            d[1] = s[1];
+            d[2] = s[2];
+            d[3] = alpha ? (alpha[i] ? 1.0f : 0.0f) : 1.0f;
+        }
+    });
+}
+
+FSS_AO_COPY_API int32_t fss_ao_preview_grey3(const uint16_t *in, int64_t n, int64_t threads, uint16_t *out) {
+    if (n < 0 || (n > 0 && (!in || !out)) || threads < 1 || threads > 1024) return FSS_AO_COPY_E_ARGS;
+    return parallel_jobs(n, PREVIEW_PER, threads, [&](int64_t b, int64_t e) {
+        for (int64_t i = b; i < e; i++) out[3 * i] = out[3 * i + 1] = out[3 * i + 2] = in[i];
+    });
+}
+
+FSS_AO_COPY_API int32_t fss_ao_preview_owner(const uint16_t *own, int64_t n, uint16_t low_mask, uint16_t missing_bit,
+                                             uint16_t white_bit, int64_t threads, uint16_t *owner, uint8_t *missing,
+                                             uint8_t *white) {
+    if (n < 0 || (n > 0 && (!own || !owner || !missing || !white)) || threads < 1 || threads > 1024)
+        return FSS_AO_COPY_E_ARGS;
+    return parallel_jobs(n, PREVIEW_PER, threads, [&](int64_t b, int64_t e) {
+        for (int64_t i = b; i < e; i++) {
+            const uint16_t v = own[i];
+            owner[i] = (uint16_t)(v & low_mask);
+            missing[i] = (v & missing_bit) ? 1 : 0;
+            white[i] = (v & white_bit) ? 1 : 0;
+        }
+    });
+}
+
 }  // extern "C"

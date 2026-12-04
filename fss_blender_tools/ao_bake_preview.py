@@ -811,9 +811,29 @@ def _threaded(fn, *args, poll=None):
     return box['value']
 
 
-def _images(got, layer, missing, n_missing):
-    """build's images (float32 (H, W, 3), the bottom row first) from its copies (numpy only: a thread may run it).
-    Light-occlusion journal decision 49: Flatten LO White's texels hold LO 2 (the nodes show 1, and the AO alone)."""
+def _native():
+    """The C++ DLL for the images' passes over every texel (performance-pass journal), or None: numpy's."""
+    nat = apply_mod.core.native_copy()
+    return None if nat.unavailable() else nat
+
+
+def _scene_threads():
+    scene = getattr(bpy.context, 'scene', None)
+    return int(scene.fss_ao_bake.threads) if scene is not None else 0
+
+
+def _scaled(rows, scale, threads=0):
+    """rows * scale (float32), on the Threads setting's threads in C++ when the DLL is loaded (the same floats)."""
+    nat = _native()
+    if nat is None or rows.dtype != np.uint16:
+        return rows * scale
+    return nat.preview_scale(rows, scale, threads)
+
+
+def _images(got, layer, missing, n_missing, threads=0):
+    """build's images (float32 (H, W, 3), the bottom row first) from its copies (numpy and the C++ DLL only: a thread
+    may run it). Light-occlusion journal decision 49: Flatten LO White's texels hold LO 2 (the nodes show 1, and the AO
+    alone)."""
     rows = got[0][0]
     scale = np.float32(1.0 / 65535.0)
     white = (got[0][2] or {}).get('white_mask') if layer in M_LAYERS else None
@@ -825,12 +845,12 @@ def _images(got, layer, missing, n_missing):
             px[white, 0] = 2.0
         images = [px]
     elif layer == 'ALBEDO_GI':  # the albedo, and the stored GI
-        images = [got[0][0] * scale, got[1][0] * scale]
+        images = [_scaled(got[0][0], scale, threads), _scaled(got[1][0], scale, threads)]
     else:
         if n_missing:
             rows = rows.copy()  # decision 37: the kept copy unchanged
             rows[missing] = MAGENTA
-        images = [rows * scale]
+        images = [_scaled(rows, scale, threads)]
         if white is not None:  # decision 49: the LO layer
             images[0][white] = 2.0
     if layer in INPUT_LAYERS and n_missing:
@@ -878,7 +898,7 @@ def build_steps(context, material, layer, size, ctx_cache=None, on_step=None, po
             if rp.get('owner') is not None:
                 alpha |= np.isin(rp['owner'], idx)
     n_missing = int((missing & alpha).sum() if alpha is not None else missing.sum()) if missing is not None else 0
-    sub = _threaded(_images, got, layer, missing, n_missing, poll=poll)
+    sub = _threaded(_images, got, layer, missing, n_missing, int(context.scene.fss_ao_bake.threads), poll=poll)
     while True:
         try:
             step = next(sub)
@@ -902,9 +922,12 @@ def tagged_images():
     return [i for i in bpy.data.images if _tagged(i) or (i.name.startswith(PREFIX) and i.source == 'GENERATED')]
 
 
-def _rgba(values, alpha=None):
-    """An image's pixels (float32 (H, W, 4)) from its values (numpy only: a thread may run it); alpha 1, or (decision
-    56) 1 at the shown objects' pixels and 0 elsewhere."""
+def _rgba(values, alpha=None, threads=0):
+    """An image's pixels (float32 (H, W, 4)) from its values (numpy and the C++ DLL only: a thread may run it); alpha
+    1, or (decision 56) 1 at the shown objects' pixels and 0 elsewhere."""
+    nat = _native()
+    if nat is not None and values.dtype == np.float32 and values.ndim == 3 and values.shape[2] == 3:
+        return nat.preview_rgba(values, alpha, threads)
     H, W = values.shape[:2]
     px = np.empty((H, W, 4), np.float32)
     px[..., :3] = values
@@ -918,7 +941,7 @@ def _image(material, values, suffix='', px=None, alpha=None):
     image[TAG] = material.name
     image.colorspace_settings.name = 'Non-Color'  # the values as they are; the nodes decode the sRGB
     image.alpha_mode = 'CHANNEL_PACKED'  # decision 56: the alpha a mask, the colour not touched by it
-    px = _rgba(values, alpha) if px is None else px
+    px = _rgba(values, alpha, _scene_threads()) if px is None else px
     image.pixels.foreach_set(px.ravel())
     image.update()
     return image
@@ -1462,7 +1485,8 @@ def run_steps(context, materials, layer, size, poll=None, keep=(), need=None):
         if not entry.get('uv'):
             lines.append(f'{material.name}: no UV map found')
             continue
-        sub = _threaded(lambda e=entry: [_rgba(v, e.get('alpha')) for v in e['images']], poll=poll)
+        threads = int(context.scene.fss_ao_bake.threads)
+        sub = _threaded(lambda e=entry: [_rgba(v, e.get('alpha'), threads) for v in e['images']], poll=poll)
         while True:
             try:
                 next(sub)

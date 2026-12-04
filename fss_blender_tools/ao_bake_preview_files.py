@@ -128,10 +128,16 @@ def read(base, record, threads=None):
         ov = ov[:, :, 0]
     if bits != 16 or obits != 16 or vals.shape[:2] != (H, W) or ov.shape != (H, W):
         return None
+    if vals.shape[2] not in (1, 3):
+        return None
+    nat = core.native_copy()
+    if not nat.unavailable():  # the same arrays from one threaded pass each (performance-pass journal)
+        if vals.shape[2] == 1:
+            vals = nat.preview_grey3(vals, threads)
+        owner, missing, white = nat.preview_owner(ov, OWNER_MAX, MISSING_BIT, WHITE_BIT, threads)
+        return np.ascontiguousarray(vals), owner, missing, white
     if vals.shape[2] == 1:
         vals = np.repeat(vals, 3, axis=2)
-    elif vals.shape[2] != 3:
-        return None
     missing = (ov & MISSING_BIT) != 0
     white = (ov & WHITE_BIT) != 0
     owner = (ov & np.uint16(OWNER_MAX)).astype(np.uint16)
