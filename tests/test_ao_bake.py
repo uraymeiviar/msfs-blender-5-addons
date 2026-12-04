@@ -4497,7 +4497,7 @@ def test_material_channels():
         found['65 2.1'] = (f"{reps[0]['written_px']} px written (as before the edit), report "
                            f"'{[x for x in lines if 'applied anyway' in x][0].strip()}', against the Apply before the "
                            f"edit max {int(d_mc.max())}/65535, mean {float(d_mc.mean()):.3f}/65535")
-        # light-occlusion journal decision 57: Apply with Keep Texture: the texture's pixels kept, reported
+        # light-occlusion journal decision 57: Apply with Skip Object: the texture's pixels kept, reported
         sc = bpy.context.scene.fss_ao_bake
         keep_ac = (sc.apply_ao, sc.apply_cm)
         sc.apply_ao = sc.apply_cm = False
@@ -4509,11 +4509,67 @@ def test_material_channels():
         reps_k = ch_apply('CH_TEX', ['albedo'], outdated='KEEP')
         lines_k = ao_bake_apply.report_lines(reps_k[0])
         assert reps_k[0].get('kept_outdated') == ['T1'] and not reps_k[0]['mesh_changed'], reps_k[0]
-        assert 'mesh changed since its bake, the texture kept: T1' in '\n'.join(lines_k), lines_k
+        assert 'mesh changed since its bake, skipped: T1' in '\n'.join(lines_k), lines_k
         out_k = read(out_dir / 'CH_TEX_ALBD_RGB16.png')[0][:, :, :3].astype(np.int64)
         d_k = np.abs(out_k - out_mc)[np.repeat(mask[:, :, None], 3, axis=2)]
         assert int(d_k.max()) == 0, int(d_k.max())
-        found['57 keep'] = f"outdated {listed}; Keep Texture: T1's {int(mask.sum())} px kept (max 0), reported"
+        found['57 keep'] = f"outdated {listed}; Skip Object: T1's {int(mask.sum())} px kept (max 0), reported"
+        # decision 57's dialog, its buttons (FSS_OT_AOApplyOutdated) on the plan an Apply's invoke leaves
+        vl = bpy.context.view_layer
+        sel0, act0 = [o for o in vl.objects if o.select_get()], vl.objects.active
+        mat_ch = bpy.data.materials['CH_TEX']
+
+        def plan():
+            ao_bake._apply_plan.clear()
+            ao_bake._apply_plan.update(got=([mat_ch], None), listed=listed)
+
+        def dialog(action, **kw):
+            return bpy.ops.fss.ao_apply_outdated(action=action, **kw)
+
+        others = [o for o in vl.objects if o.name != 'T1' and o.visible_get()][:2]
+        for o in others:
+            o.select_set(True)
+        plan()
+        assert dialog('SELECT_ALL') == {'FINISHED'} and not ao_bake._apply_plan
+        assert [o.name for o in vl.objects if o.select_get()] == ['T1'] and vl.objects.active.name == 'T1'
+        for o in others:
+            o.select_set(True)
+        plan()
+        assert dialog('SELECT', name='T1') == {'FINISHED'} and not ao_bake._apply_plan
+        assert [o.name for o in vl.objects if o.select_get()] == ['T1']
+        plan()
+        assert dialog('CANCEL') == {'CANCELLED'} and not ao_bake._apply_plan
+        assert bpy.ops.fss.ao_apply(planned=True) == {'CANCELLED'}  # nothing planned: no Apply
+        keep_ac = (sc.apply_ao, sc.apply_cm)
+        sc.apply_ao = sc.apply_cm = False
+        ch_set(sc, 'apply', ['albedo'])
+        try:
+            before = (out_dir / 'CH_TEX_ALBD_RGB16.png').read_bytes()
+            t_before = os.stat(out_dir / 'CH_TEX_ALBD_RGB16.png').st_mtime_ns
+            time.sleep(0.05)
+            plan()
+            assert dialog('SKIP') == {'FINISHED'} and not ao_bake._apply_plan
+            assert os.stat(out_dir / 'CH_TEX_ALBD_RGB16.png').st_mtime_ns != t_before  # the Apply ran
+            out_s = read(out_dir / 'CH_TEX_ALBD_RGB16.png')[0][:, :, :3].astype(np.int64)
+            d_s = np.abs(out_s - out_mc)[np.repeat(mask[:, :, None], 3, axis=2)]
+            assert int(d_s.max()) == 0, int(d_s.max())
+            (out_dir / 'CH_TEX_ALBD_RGB16.png').write_bytes(before)
+            t_before = os.stat(out_dir / 'CH_TEX_ALBD_RGB16.png').st_mtime_ns
+            time.sleep(0.05)
+            plan()
+            assert dialog('FORCE') == {'FINISHED'} and not ao_bake._apply_plan
+            assert os.stat(out_dir / 'CH_TEX_ALBD_RGB16.png').st_mtime_ns != t_before  # the Apply ran
+            out_f = read(out_dir / 'CH_TEX_ALBD_RGB16.png')[0][:, :, :3].astype(np.int64)
+            d_f = np.abs(out_f - out_mc)[np.repeat(mask[:, :, None], 3, axis=2)]
+            assert int(d_f.max()) == 0, int(d_f.max())  # as the Apply Anyway above
+        finally:
+            ch_set(sc, 'apply', ())
+            sc.apply_ao, sc.apply_cm = keep_ac
+            for o in vl.objects:
+                o.select_set(o in sel0)
+            vl.objects.active = act0
+        found['57 dialog'] = ('Select All and Select select only T1; Cancel and a planned Apply without a plan do '
+                              "nothing; Apply but Skip keeps T1's pixels, Force Apply writes them as Apply Anyway")
         # step 2.4 (decision 57): Albedo alone baked for the edited mesh: a new layout for the albedo; the AO,
         # curvature, roughness, metal and emissive moved with the old layout into <stem>.o1, graded MESH
         stem_t1 = store._state['by_object']['T1']
@@ -5508,13 +5564,16 @@ def test_preview_stored():
     """Light-occlusion journal decisions 55 and 56, in the channel scene as test_preview leaves it (K1 and T1 baked;
     K2, in K1's set CH_CONST, not), the AO at 512 px:
     1. Preview All shows CH_CONST and CH_TEX, every object (no alpha mask), and stores each set's copy: .png (its
-       values equal the kept copy's), .own.png and .json (the set's items in order, a record of each);
+       values equal the kept copy's), .own.png and .json (the set's items in order, a record of each); decision 58:
+       also the sets without an AO master, magenta on all their faces;
     2. the kept copies and the meshes' fingerprints dropped (as after a restart): Preview All again copies nothing, the
        images equal 1's;
     3. K1's master file touched (as a bake rewrites it): only K1 copied again (Apply's per-object copy), the image equal
        to Update's whole copy at every pixel;
     4. K1's UV map moved: the depsgraph drops its fingerprint, only K1 copied again, its old pixels cleared, the image
        equal to Update's whole copy at every pixel;
+    4b. light-occlusion journal decision 61: K1 moved and turned: Preview All copies nothing, the image within 1 step
+       of Update's whole copy; scaled: only K1 copied again, equal to the whole copy; its placement restored;
     5. AO Strength changed: both sets copied whole (by the automatic update), Preview All then copies nothing;
     6. Preview Selected of K1: CH_CONST only, nothing copied; the alpha 1 at K1's faces and 0 at K2's; a Mix Shader
        per engine between the material's own shader and the preview; a Cycles EMIT bake of K2 equals K2's with the
@@ -5563,11 +5622,27 @@ def test_preview_stored():
         s.preview_resolution = str(RES)
         s.preview_layer = 'AO'
         assert preview.sets_with_layer('AO') == sets, preview.sets_with_layer('AO')
+        # decision 58: Preview All shows every texture set; one without an AO master all magenta
+        allsets = preview.sets_for_all('AO')
+        extra = [m for m in allsets if m not in sets]
+        assert set(sets) <= set(allsets) and extra, (allsets, sets)
+        all_calls = sorted((m, 'ao', None) for m in allsets)
         # 1
         assert bpy.ops.fss.ao_preview_all() == {'FINISHED'}
-        assert sorted(preview._state['sets']) == sets and preview._state['need'] is None
-        assert all(preview._state['sets'][m]['alpha'] is None for m in sets)
-        assert sorted(calls) == [('CH_CONST', 'ao', None), ('CH_TEX', 'ao', None)], calls
+        shown = sorted(preview._state['sets'])
+        assert set(sets) <= set(shown) and preview._state['need'] is None, shown
+        assert all(preview._state['sets'][m]['alpha'] is None for m in shown)
+        assert sorted(calls) == all_calls, calls
+        magenta_sets = {}
+        for m in extra:
+            if m not in shown:  # an error or no UV map: named in the report, nothing shown
+                continue
+            img = pv_image(m, RES)
+            mag = int((np.rint(img[..., :3] * 65535.0) == np.array(preview.MAGENTA)).all(axis=2).sum())
+            assert mag == preview._state['sets'][m]['missing'] > 0, (m, mag, preview._state['sets'][m]['missing'])
+            magenta_sets[m] = mag
+        assert magenta_sets, (extra, shown)
+        found['58'] = f'Preview All also shows {magenta_sets} (sets without an AO master: px magenta)'
         first = images()
         for m in sets:
             png, own, rec = pfiles.paths(base(m))
@@ -5592,7 +5667,7 @@ def test_preview_stored():
             now = images()
             calls.clear()
             assert bpy.ops.fss.ao_preview_update() == {'FINISHED'}
-            assert sorted(calls) == [('CH_CONST', 'ao', None), ('CH_TEX', 'ao', None)], (label, calls)
+            assert sorted(calls) == all_calls, (label, calls)
             again = images()
             worst = max(int(np.abs(np.rint((now[m] - again[m]) * 65535.0)).max()) for m in sets)
             assert worst == 0, (label, worst)
@@ -5622,10 +5697,41 @@ def test_preview_stored():
         assert calls == [('CH_CONST', 'ao', ['K1'])], calls
         moved = int((np.abs(images()['CH_CONST'] - before).max(axis=2) > 0).sum())
         found['4'] = f"only K1 copied, {moved} px changed; against the whole copy {whole('4')} steps"
+        # 4b: light-occlusion journal decision 61: K1 moved and turned keeps its stored copy; scaled, copied again
+        from mathutils import Matrix
+        k1o = bpy.data.objects['K1']
+        keep_mw = k1o.matrix_world.copy()
+        k1o.matrix_world = (Matrix.Translation((0.31, -0.27, 0.43)) @ Matrix.Rotation(math.radians(37.0), 4, 'Z')
+                            @ Matrix.Rotation(math.radians(-21.0), 4, 'X') @ keep_mw)
+        bpy.context.view_layer.update()
+        restart()
+        calls.clear()
+        assert bpy.ops.fss.ao_preview_all() == {'FINISHED'}
+        assert calls == [], ('moved and turned', calls)
+        now = images()
+        calls.clear()
+        assert bpy.ops.fss.ao_preview_update() == {'FINISHED'} and sorted(calls) == all_calls, calls
+        turned = max(int(np.abs(np.rint((now[m] - v) * 65535.0)).max()) for m, v in images().items())
+        assert turned <= 1, ('the stored copy against a whole copy where K1 stands now', turned)
+        k1o.matrix_world = keep_mw @ Matrix.Diagonal((1.5, 1.5, 1.5, 1.0))
+        bpy.context.view_layer.update()
+        restart()
+        calls.clear()
+        assert bpy.ops.fss.ao_preview_all() == {'FINISHED'}
+        assert calls == [('CH_CONST', 'ao', ['K1'])], ('scaled', calls)
+        scaled = whole('4b')
+        k1o.matrix_world = keep_mw
+        bpy.context.view_layer.update()
+        restart()
+        calls.clear()
+        assert bpy.ops.fss.ao_preview_all() == {'FINISHED'}
+        assert calls == [('CH_CONST', 'ao', ['K1'])], ('scale back', calls)
+        found['4b'] = (f'K1 moved and turned: no copy, against the whole copy {turned} steps; scaled: only K1 copied, '
+                       f'against the whole copy {scaled} steps')
         # 5
         calls.clear()
         s.ao_strength = 0.7  # the automatic update (at once in a background Blender)
-        assert sorted(calls) == [('CH_CONST', 'ao', None), ('CH_TEX', 'ao', None)], calls
+        assert sorted(calls) == all_calls, calls
         calls.clear()
         assert bpy.ops.fss.ao_preview_all() == {'FINISHED'} and calls == [], calls
         found['5'] = 'AO Strength: both copied whole by the automatic update'
@@ -6049,6 +6155,91 @@ def test_vertex_color_fetch():
     return found
 
 
+SM_WORK = REPO_ROOT / 'tests' / '_work' / 'ao_bake_shared_mats'
+SM_FOLDER = str(SM_WORK / 'shared.bake')
+
+
+def test_shared_object_materials():
+    """Light-occlusion journal decision 62, in a scene of its own (tests/_work/ao_bake_shared_mats): one mesh shared by
+    SM1, SM2 and SM3, each with its own material in an object-linked slot (SM_MAT_A, B, C), an occluder over SM1.
+    Refresh puts the one item into all three texture sets; Apply AO writes the shared master into each set's own file,
+    the three equal at every texel of the faces (the same master, UVs and size) and darkened under the occluder; the
+    albedo, baked from SM1's material, goes into SM_MAT_A only (B and C copy nothing); Preview All shows the AO on all
+    three with no magenta."""
+    from fss_blender_tools import ao_bake_preview as preview
+    t0 = time.time()
+    for obj in list(bpy.data.objects):
+        bpy.data.objects.remove(obj)
+    if SM_WORK.exists():
+        shutil.rmtree(SM_WORK)
+    SM_WORK.mkdir(parents=True)
+    scene = bpy.context.scene
+    scene.frame_set(1)
+    s = scene.fss_ao_bake
+    s.distance, s.samples, s.threads, s.padding, s.curv_padding = 0.1, 16, 12, PAD, PAD
+    s.denoise = False
+    set_baker(s)
+    s.output_folder = str(SM_WORK / 'out')
+    found = {}
+    sm1 = ch_plane('SM1', (0, 0, 0), ch_material('SM_MAT_A', (0.8, 0.2, 0.2)))
+    for k, (name, mat) in enumerate((('SM2', 'SM_MAT_B'), ('SM3', 'SM_MAT_C'))):
+        o = link(bpy.data.objects.new(name, sm1.data))
+        o.location = (k + 1, 0, 0)
+        o.material_slots[0].link = 'OBJECT'
+        o.material_slots[0].material = ch_material(mat, (0.2, 0.8 - 0.4 * k, 0.2))
+    occ = plane('SM_OCC', (0.02, 0.03, 0.03), None, 0, size=0.12, n=2)
+    occ.rotation_euler = (0.0, 0.5, 0.0)
+    bpy.ops.wm.save_as_mainfile(filepath=str(SM_WORK / 'shared.blend'))
+    mats = ['SM_MAT_A', 'SM_MAT_B', 'SM_MAT_C']
+    unrecorded = contextlib.ExitStack()
+    unrecorded.enter_context(rule_unrecorded())  # added after the scene rule reference was recorded
+    try:
+        refresh()
+        stem = store._state['by_object']['SM1']
+        item = store._state['items'][stem]
+        assert sorted(item['users']) == ['SM1', 'SM2', 'SM3'] and item['sets'] == mats, item['sets']
+        assert all(store._state['sets'][m]['items'] == [stem] for m in mats), store._state['sets']
+        found['refresh'] = f"one item in {item['sets']}"
+        s.bake_ao, s.curvature = True, False
+        ch_set(s, 'bake', ['albedo'])
+        select(['SM1'])
+        assert bpy.ops.fss.ao_bake_start(scope='SELECTED', hidden=True, wait=True) == {'FINISHED'}
+        status = store.read_status(SM_FOLDER)
+        assert status['state'] == 'done' and all(r['status'] == 'baked' for r in status['results']), status
+        refresh()
+        vals, masks = {}, {}
+        for m, o in zip(mats, ('SM1', 'SM2', 'SM3')):
+            rep = apply_set(m)
+            assert rep['copied'] and not rep['white'], (m, rep['copied'], rep['white'])
+            vals[m] = read(rep['path'])[0][..., 0][::-1]
+            masks[m] = faces_mask(o, material=m)
+        assert masks['SM_MAT_A'].any() and all(np.array_equal(masks['SM_MAT_A'], v) for v in masks.values())
+        mask = masks['SM_MAT_A']
+        worst = max(int(np.abs(vals[m][mask].astype(np.int64) - vals['SM_MAT_A'][mask]).max()) for m in mats)
+        dark = int(vals['SM_MAT_A'][mask].min())
+        assert worst == 0 and dark < 60000, (worst, dark)
+        found['AO'] = f'the master in all three files, equal at {int(mask.sum())} px (min {dark})'
+        reps = {r['material']: r for r in ch_apply('SM_MAT_A', ['albedo']) + ch_apply('SM_MAT_B', ['albedo'])
+                + ch_apply('SM_MAT_C', ['albedo'])}
+        copied = {m: bool(reps[m]['copied']) for m in mats}
+        assert copied == {'SM_MAT_A': True, 'SM_MAT_B': False, 'SM_MAT_C': False}, copied
+        found['albedo'] = f'copied {copied}'
+        s.preview_resolution, s.preview_layer = '512', 'AO'
+        assert bpy.ops.fss.ao_preview_all() == {'FINISHED'}
+        shown = {m: preview._state['sets'][m]['missing'] for m in mats if m in preview._state['sets']}
+        assert shown == {m: 0 for m in mats}, shown
+        assert bpy.ops.fss.ao_preview_off() == {'FINISHED'}
+        found['preview'] = f'AO on {sorted(shown)}, no magenta'
+    finally:
+        ch_set(s, 'bake', ())
+        preview.invalidate()
+        select([])
+        unrecorded.close()
+    print(f'PASS: test_shared_object_materials ({time.time() - t0:.1f} s; '
+          + '; '.join(f'{k}: {v}' for k, v in found.items()) + ')')
+    return found
+
+
 if __name__ == '__main__' and '--' in sys.argv and any(a.startswith('only=') for a in sys.argv):
     # a quicker run of single tests that build their own scene: -- only=test_poses
     t0 = time.time()
@@ -6117,6 +6308,7 @@ elif __name__ == '__main__':
     test_custom_value_channels()  # decision 99, in the vertex colour test's scene
     test_skip_sets_and_alpha()  # decisions 110 and 111, in the vertex colour test's scene built again
     test_vertex_color_fetch()  # decisions 93 to 95, in a scene of its own
+    test_shared_object_materials()  # light-occlusion journal decision 62, in a scene of its own
     n_ref = REF.done(complete=True)
     print(f'PASS: reference values ({n_ref} cases equal to the values the Python code gave before decision 6)')
     n_rule = RULE.done(complete=True)

@@ -239,9 +239,10 @@ def portal_quad(name, size, location, axis='-z'):
 # Bake and read
 # ---------------------------------------------------------------------------------------------------------------------
 
-def bake(names, scope='SELECTED', env=None, lo_by=None):
+def bake(names, scope='SELECTED', env=None, lo_by=None, refresh=True):
     """The operators' bake of these objects in a hidden second Blender (env: variables for it); every result baked,
-    each LO master by lo_by (default the suite's baker). Returns the status."""
+    each LO master by lo_by (default the suite's baker); then a Refresh (refresh False: none, as after a bake in the
+    panel). Returns the status."""
     tb.select(names)
     old = {}
     for k, v in (env or {}).items():
@@ -263,7 +264,8 @@ def bake(names, scope='SELECTED', env=None, lo_by=None):
     by = lo_by or LO_BY
     wrong = [(r['name'], r.get('baker')) for r in st['results'] if r.get('layers') and r.get('baker') != by]
     assert not wrong, (by, wrong, log_tail())
-    tb.refresh()
+    if refresh:
+        tb.refresh()
     return st
 
 
@@ -590,9 +592,43 @@ def test_left_out():
     tags.set_tags(over, [])
     m_ord, _r = floor_mean()
     assert abs(m_no - m0) < noise and m0 - m_ord > 10 * noise, (m0, m1, m_no, m_ord)
+    # decision 59: No Export is about the export only: the plane tagged No Export blocks as an ordinary one, and is
+    # an occluder of the AO and baked (no bake exclusion)
+    scene = bpy.context.scene
+    keep_ne = tags.get_mark_tags(scene, tags.NO_EXPORT_PROP)
+    tags.set_mark_tags(scene, tags.NO_EXPORT_PROP, ['noexp'])
+    tags.set_tags(over, ['noexp'])
+    try:
+        assert tags.is_no_export(over, scene)
+        assert store.is_lo_blocker(over, scene) and store.is_occluder(over, scene), 'No Export: a blocker'
+        assert store.bake_exclusion(over, scene) == '', store.bake_exclusion(over, scene)
+        m_ne, _r = floor_mean()
+    finally:
+        tags.set_tags(over, [])
+        tags.set_mark_tags(scene, tags.NO_EXPORT_PROP, keep_ne)
+    assert abs(m_ne - m_ord) <= 3 * max(noise, 1e-6) and m0 - m_ne > 10 * noise, (m_ne, m_ord, noise)
+    # decision 60: Allow Lights Passthrough: a key of the settings only when on; at 50% the plane lets half the light
+    # through, the floor between the ordinary plane and none; the masters baked without it graded stale
+    assert 'passthrough' not in store.settings_dict(scene)['lo']
+    s.lo_passthrough_amount = 50.0
+    assert 'passthrough' not in store.settings_dict(scene)['lo']  # off: the amount alone changes nothing
+    s.lo_passthrough = True
+    try:
+        assert store.settings_dict(scene)['lo']['passthrough'] == 0.5, store.settings_dict(scene)['lo']
+        tb.refresh()
+        item = store._state['items'][store._state['by_object']['FLOOR']]
+        grades = item.get('lo_grades') or {}
+        assert grades.get('lo') not in (None, 'UP_TO_DATE'), grades  # baked without it: not up to date
+        m_pt, _r = floor_mean()
+    finally:
+        s.lo_passthrough = False
+        s.lo_passthrough_amount = 10.0
+    assert m_ord + 10 * noise < m_pt < m0 - 10 * noise, (m_ord, m_pt, m0, noise)
     FOUND['5 planes'] = (f"floor mean LO {m0:.5f} (another seed {m1:.5f}, noise {noise:.2e}); hidden plane the "
                          f"baseline itself; Non-AO-Occluder {m_no:.5f} (|d| {abs(m_no - m0):.2e}); ordinary "
-                         f"{m_ord:.5f} (darker by {m0 - m_ord:.4f})")
+                         f"{m_ord:.5f} (darker by {m0 - m_ord:.4f}); No Export (decision 59) {m_ne:.5f} (|d| from "
+                         f"the ordinary {abs(m_ne - m_ord):.2e}); Passthrough 50% (decision 60) {m_pt:.5f}, between the ordinary "
+                         f"plane and none")
     # the decal: a ceiling over the floor, the decal red (the floor's luminance) on the floor, front up
     over.hide_set(True)
     ceil = plane('CEIL', white, size=0.7, location=(0, 0, 0.25))
@@ -1497,11 +1533,17 @@ def test_flatten():
         assert store._state['items'][p_stem]['lo_grades']['lo'] == 'FLATTEN'
         assert bpy.ops.fss.ao_preview() == {'FINISHED'}
         assert np.ptp(shown()[1]) <= 1.0, 'Off used before a bake'
-        bake(['FL_PLATE'], scope='AUTO')
+        bake(['FL_PLATE'], scope='AUTO', refresh=False)  # the panel's way: no Refresh after the bake
         assert 'FL_PLATE: Flatten LO Off (as baked) recorded (no rays)' in log_tail(), log_tail()
+        # the record used at once: the shown preview copied again, the grade up to date, without a Refresh
+        p_item = store._state['items'][p_stem]
+        assert p_item['lo_flat'] is None and p_item['lo_grades']['lo'] == 'UP_TO_DATE', p_item['lo_grades']
+        _f, p_now = shown()
+        assert np.ptp(p_now) > 1000, ('the shown preview still flat after the record', np.ptp(p_now))
         assert bpy.ops.fss.ao_preview() == {'FINISHED'}
         _f, p_off = shown()
         assert np.ptp(p_off) > 1000, np.ptp(p_off)
+        tb.refresh()
         assert bpy.ops.fss.ao_preview_off() == {'FINISHED'}
         found['mean'] = (f"Mean: the plate flat at its mean LO {mean / 65535.0:.4f}; Off: Mean kept until a bake "
                          f"recorded Off (no rays), then its spread {np.ptp(p_off):.0f}")

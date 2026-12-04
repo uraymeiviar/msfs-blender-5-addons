@@ -12,10 +12,11 @@ decisions 12 to 18, 21 and 27; P32 to P35).
   bounds (name, world matrix, geometry hash, tags) and the settings differs. A master missing for an object whose
   geometry hash matches exactly one orphaned master (its object or mesh gone) is linked to it again (a rename).
 - Rules (P35, decision 15; decision 112: the tags alone, no rule of material classes): baked are the visible LOD0
-  mesh objects with faces and a UV map, without the Skip-AO-Bake, No Texture, Invisible or No Export tags, and their
+  mesh objects with faces and a UV map, without the Skip-AO-Bake, No Texture or Invisible tags, and their
   faces with a material (a texture set); an object without such faces is excluded (decision 30). An object with the
   Skip-AO-Bake tag alone gets a master of the material channels only (decision 110). Occluders are the visible LOD0
-  meshes without the Non-AO-Occluder, Invisible or No Export tags, all their faces. Before decision 112 decal, glass,
+  meshes without the Non-AO-Occluder or Invisible tags, all their faces (light-occlusion
+  journal decision 59: No Export is about the export only). Before decision 112 decal, glass,
   windshield, invisible and occluder materials (uv_autoseam._is_skip_material) were neither baked nor occluders
   (MATERIAL_RULE, kept for the tests' recorded references). Moving ones too (decision 59): Refresh steps through the frames of the file's animation once (motion()) and
   compares every object's placement; an occluder rigid to the object (both static, or moving together) shades it as
@@ -660,8 +661,7 @@ def bake_exclusion(obj, scene):
         skip_ao = True  # decision 112: the material channels alone, if nothing below excludes it
     if tags.is_marked_invisible(obj, scene):
         return 'Invisible tag'
-    if tags.is_no_export(obj, scene):
-        return 'No Export tag'
+    # light-occlusion journal decision 59: No Export is about the export only; a bake treats the object as any other
     if obj.data.uv_layers.active is None:
         return 'no UV map'
     if skip_ao:
@@ -679,10 +679,10 @@ SKIP_AO = 'Skip-AO-Bake tag'  # decision 112: a master of the material channels 
 
 def is_occluder(obj, scene):
     """Can shade others (decision 15); a mover too (decision 59: refresh() leaves out the movers it cannot sample).
-    Light-occlusion journal: never a Light Portal (decision 16) or a decal (decision 10)."""
+    Light-occlusion journal: never a Light Portal (decision 16) or a decal (decision 10); a No Export object shades as
+    any other (light-occlusion journal decision 59)."""
     return (tags.is_ao_occluder(obj, scene) and not tags.is_marked_invisible(obj, scene)
-            and not tags.is_no_export(obj, scene) and not all_skip(obj) and not tags.is_light_portal(obj, scene)
-            and not tags.is_decal(obj, scene))
+            and not all_skip(obj) and not tags.is_light_portal(obj, scene) and not tags.is_decal(obj, scene))
 
 
 MOTION_TOL = 1e-4  # decision 59: placements this close (m, and rotation-scale matrix units) are the same
@@ -847,6 +847,10 @@ def lo_settings(scene):
     scale = round(float(getattr(s, 'lo_loss_scale', 100.0)) / 100.0, 4)
     if out['bounce'] == 'SURFACE' and scale != 1.0:
         out['loss_scale'] = scale
+    # decision 60: Allow Lights Passthrough, a key only when on (the masters baked without it stay up to date)
+    share = round(float(getattr(s, 'lo_passthrough_amount', 0.0)) / 100.0, 4)
+    if getattr(s, 'lo_passthrough', False) and share > 0.0:
+        out['passthrough'] = share
     return out
 
 
@@ -926,11 +930,10 @@ def lo_choice(stems, groups, selected):
 def is_lo_blocker(obj, scene):
     """Light-occlusion journal decision 18: could block light in LO and GI, independent of the AO's rule (the AO looks
     at close range, the light at the whole scene): every shown mesh, except a Light Portal, a decal, and an object
-    with the Non-AO-Occluder, Invisible or No Export tag (light passes it). Decision 34: lo_scene_names leaves the
-    moving ones out (lo_moves)."""
+    with the Non-AO-Occluder or Invisible tag (light passes it); decision 59: a No Export object blocks as any other.
+    Decision 34: lo_scene_names leaves the moving ones out (lo_moves)."""
     return (tags.is_ao_occluder(obj, scene) and not tags.is_marked_invisible(obj, scene)
-            and not tags.is_no_export(obj, scene) and not tags.is_light_portal(obj, scene)
-            and not tags.is_decal(obj, scene))
+            and not tags.is_light_portal(obj, scene) and not tags.is_decal(obj, scene))
 
 
 def lo_moves(obj, scene, sampled=None):
@@ -952,7 +955,7 @@ def lo_scene_names(scene, meshes, sampled=None):
         if tags.is_light_portal(o, scene):  # decision 52: before the export tags
             portals.append(o.name)
             continue
-        if tags.is_marked_invisible(o, scene) or tags.is_no_export(o, scene):
+        if tags.is_marked_invisible(o, scene):  # decision 59: No Export does not keep a decal out
             continue
         if tags.is_decal(o, scene):
             (movers if lo_moves(o, scene, sampled) else decals).append(o.name)
@@ -1401,12 +1404,16 @@ def refresh(context, relink=True, instances=None):
         else:
             mode, occ, frames, pose_note, posed, key, against, rng = surroundings(first, mover, dist)
             sur = _hash(key)
-        sets = sorted({slots[m].name for m in set_mats})
+        # light-occlusion journal decision 62: a shared mesh's users may hold other materials (object-linked slots); its
+        # master goes into every user's texture set at those faces
+        sets = sorted({sl[m].name for sl in ([slots] + [[s.material for s in o.material_slots] for o in objs[1:]])
+                       for m in set_mats if m < len(sl) and sl[m] is not None})
         tex = {str(m): int(texture_size(slots[m])) for m in set_mats}  # faces of other indices are not baked
         # decision 107: an Object UV master for an object whose baked faces are in one texture set; its key holds the
         # UVs of those faces and the texture size, so a UV change makes it stale
         layout = 'AUTO'
-        if scene.fss_ao_bake.master_layout == 'OBJECT_UV' and len(sets) == 1:
+        # decision 62: the first user's own sets, as before (other users' materials leave the master's key alone)
+        if scene.fss_ao_bake.master_layout == 'OBJECT_UV' and len({slots[m].name for m in set_mats}) == 1:
             layout = 'OBJECT_UV'
             sel_t = np.isin(ev['mat'], np.array(set_mats))
             uvh = hashlib.sha1(np.ascontiguousarray(ev['uv'][uv][sel_t], np.float32).tobytes()).hexdigest()

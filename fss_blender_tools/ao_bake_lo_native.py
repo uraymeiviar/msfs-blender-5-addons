@@ -669,6 +669,7 @@ def scene_args(R, lo, core):
     S = lo.S
     st = lo.lo_set()
     grey = float(st['grey'])
+    share = float(st.get('passthrough', 0.0))
     dg = bpy.context.evaluated_depsgraph_get()
     ev = Evaluator()
     prog = Program()
@@ -679,6 +680,8 @@ def scene_args(R, lo, core):
         for e in col + [alpha]:
             if depth(e) > PROGRAM_STACK:
                 raise Unknown(f'an expression deeper than {PROGRAM_STACK}')
+        if share > 0.0:  # light-occlusion journal decision 60: the alpha times 1 - the share
+            alpha = fold('mul', alpha, 1.0 - share)
         code = (tuple(map(repr, col)), repr(alpha))
         if code not in cache:
             cache[code] = len(entries)

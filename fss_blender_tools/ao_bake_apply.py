@@ -546,18 +546,20 @@ def lo_mean(folder, stem):
     return _LO_MEANS[key]
 
 
-def _set_tris(item, material, depsgraph):
+def _set_tris(item, material, depsgraph, kind=None):
     """The item's first user evaluated now, and the triangles (all of them) whose material is `material`; another
     user of its mesh when that one was renamed or deleted since the last Refresh; (None, None, None, None) when none
-    is left (the master is skipped and reported, not an error that stops the Apply)."""
+    is left (the master is skipped and reported, not an error that stops the Apply). Light-occlusion journal decision
+    62: for the AO, curvature, LO and GI, the first user that holds `material` (a shared mesh's users may hold other
+    materials in object-linked slots); the material channels, baked from one copy's materials, stay with the first."""
     obj = None
-    for name in [item['object']] + list(item.get('users') or ()):
-        o = bpy.data.objects.get(name)
-        if o is not None and o.type == 'MESH' and o.data is not None:
-            obj = o
-            break
-    if obj is None:
+    users = [o for o in (bpy.data.objects.get(n) for n in [item['object']] + list(item.get('users') or ()))
+             if o is not None and o.type == 'MESH' and o.data is not None]
+    if not users:
         return None, None, None, None
+    obj = users[0]
+    if kind not in core.CHANNEL_KINDS:
+        obj = next((o for o in users if any(sl.material == material for sl in o.material_slots)), obj)
     uv = obj.data.uv_layers.active.name if obj.data.uv_layers.active else item['uv']
     ev = core.evaluated_triangles(obj, depsgraph, [uv])
     slots = [slot.material for slot in obj.material_slots]
@@ -876,7 +878,7 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
         item = store._state['items'][stem]
         job = dict(k=k, name=item['name'], ops=[], work=False)
         ops = job['ops']
-        obj, ev, uv, in_set = _set_tris(item, material, depsgraph)
+        obj, ev, uv, in_set = _set_tris(item, material, depsgraph, kind)
         if obj is None:  # gone since the last Refresh: its faces keep their pixels, reported
             if stem in chosen:
                 ops.append(('append', 'white', (item['name'], GONE, 0)))
@@ -1485,7 +1487,7 @@ def report_lines(rep):
     if rep.get('mesh_changed'):
         lines.append('  mesh changed since its bake, applied anyway: ' + ', '.join(rep['mesh_changed']))
     if rep.get('kept_outdated'):  # light-occlusion journal decision 57
-        lines.append('  mesh changed since its bake, the texture kept: ' + ', '.join(rep['kept_outdated']))
+        lines.append('  mesh changed since its bake, skipped: ' + ', '.join(rep['kept_outdated']))
     if rep['outdated']:
         lines.append('  surroundings changed, re-bake recommended: ' + ', '.join(rep['outdated']))
     for name, k, n, share, need in rep.get('narrow', ()):

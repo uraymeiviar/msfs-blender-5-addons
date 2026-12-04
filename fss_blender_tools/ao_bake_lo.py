@@ -191,6 +191,16 @@ def _lo_shader(nt, colour, colour_value, alpha, alpha_value, grey, decal):
             mul.inputs[0].default_value = alpha_value
         links.new(inv.outputs[0], mul.inputs[1])
         fac_src = mul.outputs[0]
+    share = float(lo_set().get('passthrough', 0.0))  # decision 60: the alpha times 1 - the share
+    if share > 0.0:
+        if fac_src is not None:
+            pt = nodes.new('ShaderNodeMath')
+            pt.operation = 'MULTIPLY'
+            links.new(fac_src, pt.inputs[0])
+            pt.inputs[1].default_value = 1.0 - share
+            fac_src = pt.outputs[0]
+        else:
+            alpha_value = alpha_value * (1.0 - share)
     ms = nodes.new('ShaderNodeMixShader')
     if fac_src is not None:
         links.new(fac_src, ms.inputs[0])

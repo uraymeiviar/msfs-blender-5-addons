@@ -208,6 +208,16 @@ def sets_with_layer(layer):
     return sorted(out)
 
 
+def sets_for_all(layer):
+    """Preview All (light-occlusion journal decision 58): every texture set of the last Refresh (the Texture Target
+    list) the layer applies to, with or without masters of it: a set without one shows magenta on all its faces. A set
+    whose objects skip the AO bake (auto-bake decision 110) has no AO, curvature, LO or GI: left out of those."""
+    parts = COMPOSITES.get(layer, (layer,))
+    no_ao = any(KINDS[p] in ('ao', 'curv', 'lo', 'gi') for p in parts)
+    return sorted(name for name, row in (store._state.get('sets') or {}).items()
+                  if not (no_ao and row.get('channels_only')))
+
+
 def selected_need(context):
     """Decision 56 (Preview Selected): {set: [stems]} of the selected objects' items, or None without a selection."""
     objs = list(getattr(context, 'selected_objects', None) or [])
@@ -499,11 +509,23 @@ def _source_stem(stem, kind, folder):
     return core.layout_stem(stem, aid)
 
 
+def _shape_print(obj):
+    """Light-occlusion journal decision 61: the object's scale and shape in the world, not where it stands or how it is
+    turned. Apply's copy measures only distances on the object (the soften width in metres), so a moved or posed part
+    gives the same copy and keeps its stored one. The Gram matrix of the world matrix's 3x3 part (it holds every length
+    and angle) relative to its largest diagonal, that diagonal, and the determinant's sign (a mirror)."""
+    m = np.array(obj.matrix_world, np.float64)[:3, :3]
+    g = m.T @ m
+    s = float(g.diagonal().max())
+    rel = [round(float(v) / s, 4) + 0.0 for v in g.ravel()] if s > 0.0 else []  # + 0.0: no -0.0
+    return [float(f'{s:.5g}'), rel, 1 if np.linalg.det(m) >= 0.0 else -1]
+
+
 def stem_sig(stem, kind, folder):
     """Decision 55: what a copy of this item's pixels is made from, as a short hash: its master's files (name, size,
     time), the item's object, users, UV map, mesh hash and Flatten LO of the last Refresh, its object's own mesh
-    (_mesh_print), placement, material slots and active UV map. A stored copy of an item with another hash is copied
-    again."""
+    (_mesh_print), scale and shape (_shape_print: not where it stands or how it is turned), material slots and active UV
+    map. A stored copy of an item with another hash is copied again."""
     item = (store._state.get('items') or {}).get(stem) or {}
     parts = {k: item.get(k) for k in ('object', 'users', 'uv', 'mesh_hash', 'mover', 'channels_only')}
     if kind in apply_mod.core.LO_KINDS:
@@ -521,8 +543,12 @@ def stem_sig(stem, kind, folder):
     for name in [item.get('object')] + list(item.get('users') or ()):
         obj = bpy.data.objects.get(name) if name else None
         if obj is not None and obj.type == 'MESH' and obj.data is not None:
-            parts.update(mesh=_cached_print(obj.data), matrix=[round(v, 6) for r in obj.matrix_world for v in r],
+            # decision 62: every user's slots (a shared mesh's users may hold other materials)
+            users = [bpy.data.objects.get(n) for n in [item.get('object')] + list(item.get('users') or ()) if n]
+            parts.update(mesh=_cached_print(obj.data), shape=_shape_print(obj),
                          slots=[sl.material.name if sl.material else '' for sl in obj.material_slots],
+                         user_slots=[[sl.material.name if sl.material else '' for sl in o.material_slots]
+                                     for o in users if o is not None],
                          active_uv=obj.data.uv_layers.active.name if obj.data.uv_layers.active else '')
             break
     return hashlib.blake2b(json.dumps(parts, sort_keys=True, default=str).encode(), digest_size=12).hexdigest()
@@ -1586,9 +1612,10 @@ class FSS_OT_AOPreview(_InSteps, bpy.types.Operator):
 class FSS_OT_AOPreviewAll(_InSteps, bpy.types.Operator):
     bl_idname = 'fss.ao_preview_all'
     bl_label = 'Preview All'
-    bl_description = ("Show the chosen layer on every texture set that has masters of it, all their objects, as Apply "
-                      "would write it. The first time copies every master (minutes on a large model); after that the "
-                      "copies kept in the bake folder are read and only changed objects copied again")
+    bl_description = ("Show the chosen layer on every texture set, all their objects, as Apply would write it: faces "
+                      "without a master of it magenta, a set without any all magenta. The first time copies every "
+                      "master (minutes on a large model); after that the copies kept in the bake folder are read and "
+                      "only changed objects copied again")
     bl_options = {'REGISTER'}
 
     done_text = ''
@@ -1598,14 +1625,15 @@ class FSS_OT_AOPreviewAll(_InSteps, bpy.types.Operator):
         return _can_copy(cls, context)
 
     def _what(self, context):
-        """(materials, layer, None), or None (reported). Decision 56: every set with masters of the layer."""
+        """(materials, layer, None), or None (reported). Decision 56: every set; decision 58: with or without
+        masters of the layer."""
         layer = current_layer(context.scene.fss_ao_bake)
         if layer is None:
             self.report({'WARNING'}, 'Bake Preview: no master of any layer (bake, then Refresh)')
             return None
-        materials = [bpy.data.materials[n] for n in sets_with_layer(layer) if n in bpy.data.materials]
+        materials = [bpy.data.materials[n] for n in sets_for_all(layer) if n in bpy.data.materials]
         if not materials:
-            self.report({'WARNING'}, f'Bake Preview: no texture set with {NAMES[layer]} masters')
+            self.report({'WARNING'}, f'Bake Preview: no texture set for the {NAMES[layer]}')
             return None
         return materials, layer, None
 
@@ -1699,9 +1727,11 @@ def draw(layout, context):
         col.operator('fss.ao_preview_cancel', icon='CANCEL')
     else:
         row = box.row(align=True)
-        row.operator('fss.ao_preview', icon='SHADING_TEXTURE')
-        row.operator('fss.ao_preview_all', icon='SHADING_RENDERED')  # decision 56
-        row.operator('fss.ao_preview_off', icon='HIDE_ON')
+        # light-occlusion journal decision 58: the mode shown pressed (Selected, All, or Off when none is on)
+        on, sel = bool(_state['on']), _state['need'] is not None
+        row.operator('fss.ao_preview', icon='SHADING_TEXTURE', depress=on and sel)
+        row.operator('fss.ao_preview_all', icon='SHADING_RENDERED', depress=on and not sel)  # decision 56
+        row.operator('fss.ao_preview_off', icon='HIDE_ON', depress=not on)
     row = box.row(align=True)
     row.prop(s, 'preview_layer', text='')
     row.prop(s, 'preview_resolution', text='')

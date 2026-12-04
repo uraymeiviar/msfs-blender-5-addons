@@ -447,6 +447,15 @@ class FSS_AOBakeSettings(bpy.types.PropertyGroup):
         "bounce, its hue kept (100%: the colour as it is). Below 100% the light reaches further: the LO is brighter "
         "and flatter, most in places lit only by bounces; above, darker. A calibration, not physical; a surface "
         "reflects at most 99.9%")
+    # light-occlusion journal decision 60: light passes every surface by a share (its alpha times 1 - the share)
+    lo_passthrough: bpy.props.BoolProperty(
+        name="Allow Lights Passthrough", default=False,
+        description="LO and GI: every surface lets a share of the light pass through it (both sides; Light Portals "
+        "excepted), so light reaches what lies behind it. The passed light is taken from what the surface reflects: "
+        "the bounces lose that share more. Off: surfaces as their alpha says")
+    lo_passthrough_amount: bpy.props.FloatProperty(
+        name="Passthrough", default=10.0, min=0.0, max=100.0, precision=1, subtype='PERCENTAGE',
+        description="The share of the light that passes every surface (a surface's alpha times 100% minus this)")
     lo_bounces: bpy.props.IntProperty(name="Bounces", default=8, min=0, soft_min=1, max=1024,  # decision 26
                                       description="How many times the light of the LO and GI bakes bounces")
     lo_samples: bpy.props.IntProperty(name="LO Samples", default=1024, min=1, soft_max=4096,
@@ -1310,6 +1319,8 @@ def baked_kinds(status):
         kinds = out.setdefault(it['key'], set())
         if it.get('layer') == 'LO':
             kinds.update(it.get('lo') or ())
+            if r.get('flatten_only'):  # light-occlusion journal decision 54: a Flatten LO recorded changes its use
+                kinds.update(store.core.LO_GROUPS)
             continue
         if it.get('ao', True) or it.get('dn'):
             kinds.add('ao')
@@ -1317,6 +1328,21 @@ def baked_kinds(status):
             kinds.add('curv')
         kinds.update(it.get('channels') or ())
     return out
+
+
+def flatten_recorded(results):
+    """Light-occlusion journal decision 54: the Flatten LO a bake recorded, at once in the last Refresh's items
+    (Preview and Apply use item['lo_flat'], the panel draws the grades), without waiting for the next Refresh."""
+    items = store._state.get('items') or {}
+    for r in results:
+        it = items.get(r.get('key'))
+        if it is None or r.get('status') != 'baked' or not r.get('flatten_only'):
+            continue
+        it['lo_flat'] = r.get('flatten')
+        if it['lo_flat'] == 'WHITE':
+            it['lo_grades'] = {g: 'WHITE' for g in store.core.LO_GROUPS}
+        elif it.get('lo_base'):
+            it['lo_grades'] = dict(it['lo_base'])
 
 
 def finish_bake():
@@ -1348,6 +1374,7 @@ def finish_bake():
     shown = [f"{status.get('state', 'ended')} {status.get('n_done', 0)} of {status.get('n_total', 0)}, in "
              f"{float(status.get('elapsed_s', 0) or 0):.1f} s, {time.strftime('%Y-%m-%d %H:%M')}"]
     shown += [f"failed: {r['name']} ({r.get('reason', '')})" for r in by.get('failed', [])]
+    flatten_recorded(results)
     sync_state(bpy.context)
     read_index_on_open()
     # light-occlusion journal decision 37: the kept copies are of the old masters; Session 41 (decision 42): only the
@@ -2347,11 +2374,14 @@ class FSS_OT_AOApply(bpy.types.Operator):
                                          ('SELECTED', 'Selected', '')], default='SET')
     material: bpy.props.StringProperty(options={'SKIP_SAVE'})
     # light-occlusion journal decision 57: what a layer baked for another mesh does; the dialog asks when there is one
+    # (its buttons, FSS_OT_AOApplyOutdated, run this operator again with planned set)
     outdated: bpy.props.EnumProperty(
         name="Baked for an Older Mesh", default='KEEP', options={'SKIP_SAVE'},
-        items=[('KEEP', "Keep Texture", "Those objects' faces keep the texture's pixels for those layers"),
-               ('APPLY', "Apply Anyway", "Copy those layers as they were baked: where the mesh changed, values can "
+        items=[('KEEP', "Skip", "Apply writes nothing for those objects in those layers: the texture's pixels under "
+                "their faces stay as they were"),
+               ('APPLY', "Force Apply", "Copy those layers as they were baked: where the mesh changed, values can "
                 "land in the wrong place")])
+    planned: bpy.props.BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
 
     @classmethod
     def poll(cls, context):
@@ -2407,13 +2437,17 @@ class FSS_OT_AOApply(bpy.types.Operator):
                     f'AO Apply: {len(reports)} texture set(s)' + (f'; {extra}' if extra else ''))
 
     def execute(self, context):
-        """In one go (scripts and tests; a layer baked for another mesh as `outdated` says, Keep Texture by default);
+        """In one go (scripts and tests; a layer baked for another mesh as `outdated` says, Skip Object by default);
         after the dialog of decision 57, in steps."""
-        got = _apply_plan.pop('got', None)
-        if got is not None and context.window is not None:
-            return self._start(context, got)
+        got = _apply_plan.pop('got', None) if self.planned else None
+        _apply_plan.clear()
+        if self.planned and got is None:
+            self.report({'WARNING'}, 'AO Apply: nothing planned (press Apply again)')
+            return {'CANCELLED'}
+        if got is not None and context.window is not None and not bpy.app.background:  # a background Blender has
+            return self._start(context, got)  # a window but runs no timer: there in one go
         preview.cancel_copy('an Apply started')  # light-occlusion journal Session 40: one copy at a time
-        got = self._materials(context)
+        got = got or self._materials(context)
         if got is None:
             return {'CANCELLED'}
         self._done(context, apply_mod.apply(context, *got, outdated=self.outdated))
@@ -2421,9 +2455,10 @@ class FSS_OT_AOApply(bpy.types.Operator):
 
     def invoke(self, context, event):
         """From the panel: in steps on a timer, with progress and Cancel (decision 45). Light-occlusion journal
-        decision 57: when a layer it would copy was baked for another mesh, a dialog names them first (Keep Texture,
-        Apply Anyway, Cancel)."""
-        if context.window is None:
+        decision 57: when a layer it would copy was baked for another mesh, a dialog names them first; its buttons
+        (FSS_OT_AOApplyOutdated) select one or all of them, Force Apply, Apply but Skip, or Cancel."""
+        _apply_plan.clear()
+        if context.window is None or bpy.app.background:
             return self.execute(context)
         preview.cancel_copy('an Apply started')  # light-occlusion journal Session 40: one copy at a time
         got = self._materials(context)
@@ -2432,23 +2467,10 @@ class FSS_OT_AOApply(bpy.types.Operator):
         listed = apply_mod.outdated_layers(context, *got)
         if listed:
             _apply_plan.update(got=got, listed=listed)
-            self.outdated = 'KEEP'
-            return context.window_manager.invoke_props_dialog(self, width=520, title='Apply: Layers Baked for an '
-                                                              'Older Mesh', confirm_text='Apply')
+            context.window_manager.popup_menu(_outdated_dialog, title='Apply: Layers Baked for an Older Mesh',
+                                              icon='ERROR')
+            return {'CANCELLED'}  # the dialog's buttons run the Apply (planned) or select the objects
         return self._start(context, got)
-
-    def draw(self, context):
-        listed = _apply_plan.get('listed') or []
-        col = self.layout.column(align=True)
-        col.label(text='These layers were baked before the mesh changed (Mesh Changed):', icon='ERROR')
-        for name, layers in listed[:8]:
-            col.label(text=f"{name}: {', '.join(layers)}", icon='DOT')
-        if len(listed) > 8:
-            col.label(text=f'and {len(listed) - 8} more (the report lists them)', icon='BLANK1')
-        self.layout.prop(self, 'outdated', expand=True)
-
-    def cancel(self, context):
-        _apply_plan.clear()
 
     def _start(self, context, got):
         """The Apply in steps on a timer (decision 45)."""
@@ -2502,6 +2524,82 @@ class FSS_OT_AOApply(bpy.types.Operator):
         st.apply_elapsed = time.time() - _apply_run['t0']
         _redraw(sidebar_only=True)
         return {'RUNNING_MODAL'}
+
+
+OUTDATED_LISTED = 12  # the dialog's object buttons at most; Select All selects every one
+
+
+def _outdated_dialog(menu, context):
+    """Light-occlusion journal decision 57's dialog (as the maintainer drew it): the objects whose layers were baked
+    for an older mesh, each a button that selects it, Select All, then Force Apply, Apply but Skip (n) objects and
+    Cancel. A popup menu: a button closes it and runs its action."""
+    listed = _apply_plan.get('listed') or []
+    layout = menu.layout
+    layout.operator_context = 'EXEC_DEFAULT'
+    layout.label(text='These layers were baked before the mesh changed (Mesh Changed):')
+    layout.operator('fss.ao_apply_outdated', text='Select All', icon='RESTRICT_SELECT_OFF').action = 'SELECT_ALL'
+    for name, layers in listed[:OUTDATED_LISTED]:
+        op = layout.operator('fss.ao_apply_outdated', text=f"{name}: {', '.join(layers)}", icon='OBJECT_DATA')
+        op.action, op.name = 'SELECT', name
+    if len(listed) > OUTDATED_LISTED:
+        layout.label(text=f'and {len(listed) - OUTDATED_LISTED} more (Select All selects them too)', icon='BLANK1')
+    layout.separator()
+    row = layout.row()
+    row.operator('fss.ao_apply_outdated', text='Force Apply').action = 'FORCE'
+    n = len(listed)
+    row.operator('fss.ao_apply_outdated',
+                 text=f"Apply but Skip ({n}) object{'s' if n != 1 else ''}").action = 'SKIP'
+    row.operator('fss.ao_apply_outdated', text='Cancel').action = 'CANCEL'
+
+
+class FSS_OT_AOApplyOutdated(bpy.types.Operator):
+    """A button of the Apply's dialog for layers baked for an older mesh (light-occlusion journal decision 57)."""
+    bl_idname = 'fss.ao_apply_outdated'
+    bl_label = 'Layers Baked for an Older Mesh'
+    bl_options = {'INTERNAL'}
+
+    action: bpy.props.EnumProperty(items=[('SELECT', 'Select', ''), ('SELECT_ALL', 'Select All', ''),
+                                          ('FORCE', 'Force Apply', ''), ('SKIP', 'Apply but Skip', ''),
+                                          ('CANCEL', 'Cancel', '')], options={'SKIP_SAVE'})
+    name: bpy.props.StringProperty(options={'SKIP_SAVE'})
+
+    @classmethod
+    def description(cls, context, props):
+        return {'SELECT': 'Select this object (only it) and close, without applying',
+                'SELECT_ALL': 'Select these objects (only them) and close, without applying',
+                'FORCE': 'Apply every object, these too: where their mesh changed, values can land in the wrong '
+                         'place',
+                'SKIP': "Apply every object but these: the texture's pixels under their faces stay as they were",
+                'CANCEL': 'Close without applying'}.get(props.action, '')
+
+    def execute(self, context):
+        if self.action in ('FORCE', 'SKIP'):
+            if 'got' not in _apply_plan:
+                return {'CANCELLED'}
+            # the Apply runs on (in steps on its own timer, with a window); this button's work is done
+            bpy.ops.fss.ao_apply('EXEC_DEFAULT', outdated='APPLY' if self.action == 'FORCE' else 'KEEP',
+                                 planned=True)
+            return {'FINISHED'}
+        listed = [name for name, _layers in (_apply_plan.get('listed') or [])]
+        _apply_plan.clear()
+        if self.action == 'CANCEL':
+            return {'CANCELLED'}
+        names = [self.name] if self.action == 'SELECT' else listed
+        view_layer = context.view_layer
+        objs = [o for o in (view_layer.objects.get(n) for n in names) if o is not None]
+        if not objs:
+            self.report({'WARNING'}, 'Not in this view layer: ' + ', '.join(names))
+            return {'CANCELLED'}
+        for o in view_layer.objects:
+            if o.select_get(view_layer=view_layer):
+                o.select_set(False, view_layer=view_layer)
+        for o in objs:
+            o.select_set(True, view_layer=view_layer)
+        view_layer.objects.active = objs[0]
+        hidden = [o.name for o in objs if not o.visible_get(view_layer=view_layer)]
+        if hidden:
+            self.report({'WARNING'}, 'Selected, but hidden: ' + ', '.join(hidden))
+        return {'FINISHED'}
 
 
 class FSS_OT_AOApplyCancel(bpy.types.Operator):
@@ -3076,6 +3174,11 @@ class FSS_PT_AORun(bpy.types.Panel):
                 col.prop(s, 'lo_grey', text='Fallback Grey')
             else:  # decisions 28 and 30: the grey as Lost per Bounce, and what it means for the light
                 col.prop(s, 'lo_loss')
+            row = col.row(align=True)  # decision 60
+            row.prop(s, 'lo_passthrough')
+            sub = row.row(align=True)
+            sub.enabled = s.lo_passthrough
+            sub.prop(s, 'lo_passthrough_amount')
             col.prop(s, 'lo_bounces')
             if s.lo_bounce == 'GREY':
                 col.label(text=lo_loss_text(s), icon='LIGHT')
@@ -3458,7 +3561,7 @@ CLASSES = (FSS_AOBakeSettings, FSS_AOMeshSettings, FSS_AOOccluderRef, FSS_AOObje
            FSS_AOSetRow,
            FSS_AOBakeState, FSS_OT_AOBakeRefresh, FSS_OT_AOBakeStart, FSS_OT_AOBakeCancel, FSS_OT_AOBakeSelect,
            FSS_OT_AOCustomOccluders, FSS_OT_AODetect, FSS_OT_AOTreeSet, FSS_OT_AOTreeFold, FSS_OT_AOTreeSelect, FSS_OT_AOTreeHighlight,
-           FSS_OT_AOTreeSelectAll, FSS_OT_AOTreeHighlightAll, FSS_OT_AOTreeToggle, FSS_OT_AOApply, FSS_OT_AOApplyCancel, FSS_UL_AOSets, FSS_UL_AOOccluders, FSS_UL_LightOccluders, FSS_UL_AODetected,
+           FSS_OT_AOTreeSelectAll, FSS_OT_AOTreeHighlightAll, FSS_OT_AOTreeToggle, FSS_OT_AOApply, FSS_OT_AOApplyOutdated, FSS_OT_AOApplyCancel, FSS_UL_AOSets, FSS_UL_AOOccluders, FSS_UL_LightOccluders, FSS_UL_AODetected,
            FSS_OT_AORun, FSS_OT_AOFetchVertexColor, FSS_OT_AOObjectStep, FSS_PT_AOBake, FSS_PT_AORun)
 
 
