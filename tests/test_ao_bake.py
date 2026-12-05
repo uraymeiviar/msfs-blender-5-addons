@@ -104,6 +104,13 @@ the roughness, magenta exactly on the faces without a master; the engines' outpu
 it within 1/255; the files, the node trees and the datablock counts unchanged by on, Update and off; the multi-exporter
 and File > Export the same with the preview on; a file saved with it on reopened clean, the preview back after saving.
 
+In a scene of its own (tests/_work/ao_bake_paint; `-- only=test_paint_faces`), light-occlusion journal decision 64:
+the masters painted on the selected faces in multi-object Edit Mode, each object with its own Custom values (the AO's
+too), Overwrite exact on the selected faces' texels (skirt included) and Multiply within 1 step, every other texel
+unchanged; an object without a selected face skipped, without a master or with its mesh changed refused, a shared
+mesh painted once; Apply in the same Run equal to a whole-object Apply on the pixels the selected faces own and to
+the texture before elsewhere; the Edit Mode rows.
+
 The baker (OptiX baker journal, decision 22): Cycles, or the one FSS_AO_BAKE_TEST_BAKER names (AUTO, OPTIX), with
 FSS OptiX at the suite's 16 samples.
 
@@ -6240,6 +6247,578 @@ def test_shared_object_materials():
     return found
 
 
+# ---------------------------------------------------------------------------------------------------------------------
+# Light-occlusion journal decision 64: the masters painted on selected faces in Edit Mode (Session 54's hand-off)
+# ---------------------------------------------------------------------------------------------------------------------
+
+PT_WORK = REPO_ROOT / 'tests' / '_work' / 'ao_bake_paint'
+PT_FOLDER = str(PT_WORK / 'paint.bake')
+PT_GROUPS = ('ao', 'albedo', 'alpha', 'rough', 'metal', 'emis')  # the paint's ticks (Session 56)
+PT_KINDS = {'ao': ('ao',), 'albedo': ('albedo_r', 'albedo_g', 'albedo_b'), 'alpha': ('albedo_a',), 'rough': ('rough',),
+            'metal': ('metal',), 'emis': ('emis_r', 'emis_g', 'emis_b')}
+PT_MATS = ('PT_MAT', 'PT_SHARED')
+
+
+def pt_values(obj, ao, albedo, alpha, rough, metal, emis):
+    o = obj.fss_ao_bake
+    o.ao_value, o.albedo_value, o.albedo_alpha, o.rough_value, o.metal_value, o.emis_value = (ao, albedo, alpha,
+                                                                                               rough, metal, emis)
+
+
+def pt_expect(obj, g, mode, old):
+    """The 16-bit values a paint should give, per image kind of the channel: Overwrite the value as the master keeps
+    it; Multiply old x value (the colours in linear), unquantized (within 1 step is the finish line)."""
+    o = obj.fss_ao_bake
+    lin = {'ao': [o.ao_value], 'rough': [o.rough_value], 'metal': [o.metal_value],
+           'albedo': list(o.albedo_value), 'alpha': [o.albedo_alpha], 'emis': list(o.emis_value)}[g]
+    out = {}
+    for c, k in enumerate(PT_KINDS[g]):
+        colour = g in ('albedo', 'emis') and c < 3
+        v = float(core.srgb_encode(lin[c])) if colour else float(np.clip(lin[c], 0, 1))
+        if mode == 'OVERWRITE':
+            out[k] = np.full(old[k].shape, q16(v), np.float64)
+        else:
+            a = old[k].astype(np.float64) / 65535.0
+            vq = q16(v) / 65535.0  # the value as the master keeps it, as the bake's Custom Multiply takes it
+            out[k] = (core.srgb_encode(core.srgb_decode(a) * core.srgb_decode(vq)) if colour else a * vq) * 65535.0
+    return out
+
+
+def pt_masters(stem):
+    """{kind: (image (H, W) int64 bottom row first, filled, face map)} of every image the paint can write."""
+    out = {}
+    for g in PT_GROUPS:
+        for k in PT_KINDS[g]:
+            m = core.load_master(PT_FOLDER, stem, kind=k)
+            out[k] = m['image'].astype(np.int64)
+            out.setdefault('_lay', m)
+    return out
+
+
+def pt_master_hashes(stem):
+    return {os.path.basename(p): file_hash(p) for p in core.all_master_files(PT_FOLDER, stem) if os.path.isfile(p)}
+
+
+def pt_texel_mask(obj, lay, sel_polys):
+    """The test's own mask of the texels a paint of these faces writes: filled texels whose face map names a layout
+    triangle of a selected face (the skirt's texels carry their nearest face); and the skirt's count (masked texels
+    outside the selected triangles' own raster in the master)."""
+    ev = core.evaluated_triangles(obj, bpy.context.evaluated_depsgraph_get())
+    sel_tri = np.zeros(len(ev['poly']), bool)
+    sel_tri[np.isin(ev['poly'], sorted(sel_polys))] = True
+    sel_t = sel_tri[np.asarray(lay['tri_src'], np.int64)]
+    face = lay['face_map']
+    mask = lay['filled'] & (face >= 0) & sel_t[np.maximum(face, 0)]
+    own, _c = core.rasterize_ids(np.asarray(lay['muv'])[sel_t], lay['W'], lay['H'])
+    return mask, int((mask & (own < 0)).sum())
+
+
+def pt_files():
+    out = PT_WORK / 'out'
+    return {p.name: read(str(p))[0].astype(np.int64) for p in sorted(out.glob('*.png'))}
+
+
+def pt_ticks(groups):
+    """The paint's own ticks (Session 56): these on, the others off."""
+    s = bpy.context.scene.fss_ao_bake
+    for g in PT_GROUPS:
+        setattr(s, f'paint_{g}', g in groups)
+
+
+def pt_owner_raster(mat_name, painted, W, H, painted_only=False):
+    """The test's own raster of a texture set, numpy only: per pixel centre the last triangle (the set's items in
+    order, each one's triangles in order) whose barycentric coordinates are all at least -1e-9; and per triangle
+    whether it belongs to a selected face of a painted object (painted {object name: polygon indices}).
+    painted_only: the painted objects' triangles only (the rule before Session 56)."""
+    dg = bpy.context.evaluated_depsgraph_get()
+    mat = bpy.data.materials[mat_name]
+    uvs, sels = [], []
+    for stem in store._state['sets'][mat_name]['items']:
+        item = store._state['items'][stem]
+        users = [n for n in item['users'] if n in painted]
+        if painted_only and not users:
+            continue
+        obj = next(o for o in (bpy.data.objects[n] for n in item['users'])
+                   if any(sl.material == mat for sl in o.material_slots))
+        ev = core.evaluated_triangles(obj, dg, ['UVMap'])
+        slots = [sl.material for sl in obj.material_slots]
+        ins = np.array([slots[m] == mat for m in ev['mat']], bool)
+        uvs.append(ev['uv']['UVMap'][ins] * np.array([W, H], np.float64))
+        sels.append(np.isin(ev['poly'][ins], sorted(painted[users[0]])) if users else np.zeros(int(ins.sum()), bool))
+    U, sel = np.concatenate(uvs), np.concatenate(sels)
+    own = np.full((H, W), -1, np.int64)
+    for t, (a, b, c) in enumerate(U):
+        x0, x1 = max(0, int(np.floor(min(a[0], b[0], c[0]))) - 1), min(W, int(np.ceil(max(a[0], b[0], c[0]))) + 1)
+        y0, y1 = max(0, int(np.floor(min(a[1], b[1], c[1]))) - 1), min(H, int(np.ceil(max(a[1], b[1], c[1]))) + 1)
+        if x1 <= x0 or y1 <= y0:
+            continue
+        py, px = np.mgrid[y0:y1, x0:x1] + 0.5
+        d = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1])
+        if d == 0:
+            continue
+        l1 = ((b[1] - c[1]) * (px - c[0]) + (c[0] - b[0]) * (py - c[1])) / d
+        l2 = ((c[1] - a[1]) * (px - c[0]) + (a[0] - c[0]) * (py - c[1])) / d
+        inside = (l1 >= -1e-9) & (l2 >= -1e-9) & (1.0 - l1 - l2 >= -1e-9)
+        own[y0:y1, x0:x1][inside] = t
+    return own, sel
+
+
+def pt_texture_mask(mat_name, painted, W, H, pad, painted_only=False):
+    """The test's own mask of the texture's pixels the painted faces own (decision 64, Session 56), brute force: a
+    pixel whose centre a selected triangle covers (pt_owner_raster), or a pixel no triangle covers whose nearest
+    covered pixels (Chebyshev distance, the 8-neighbour rings, at most pad) all belong to selected triangles. Returns
+    (keep, ambiguous): ambiguous, the padding pixels whose nearest covered pixels belong to selected and unselected
+    triangles at once (the tie the code breaks by its ring order)."""
+    own, sel = pt_owner_raster(mat_name, painted, W, H, painted_only)
+    inside = own >= 0
+    keep = inside & sel[np.maximum(own, 0)]
+    best = np.full((H, W), pad + 1, np.int64)
+    has_sel, has_other = np.zeros((H, W), bool), np.zeros((H, W), bool)
+    padded = np.pad(own, pad, constant_values=-1)
+    for dy in range(-pad, pad + 1):
+        for dx in range(-pad, pad + 1):
+            d = max(abs(dy), abs(dx))
+            if d == 0:
+                continue
+            o2 = padded[pad + dy:pad + dy + H, pad + dx:pad + dx + W]
+            seed = o2 >= 0
+            s2 = sel[np.maximum(o2, 0)]
+            closer, equal = seed & (d < best), seed & (d == best)
+            has_sel = np.where(closer, s2, has_sel | (equal & s2))
+            has_other = np.where(closer, ~s2, has_other | (equal & ~s2))
+            best = np.where(closer, d, best)
+    pad_px = ~inside & (best <= pad)
+    return keep | (pad_px & has_sel & ~has_other), pad_px & has_sel & has_other
+
+
+def pt_stray_files():
+    """Temporary files of a paint left in the bake folder (none expected)."""
+    return sorted(p.name for p in Path(PT_FOLDER).iterdir()
+                  if p.name.endswith(('.tmp', '.raw', '.paint_old')))
+
+
+class _Rec:
+    """A layout that records what a panel draws: (call, args, kwargs); every call returns another recorder."""
+
+    def __init__(self, calls):
+        object.__setattr__(self, '_calls', calls)
+
+    def __getattr__(self, name):
+        def call(*args, **kw):
+            self._calls.append((name, args, kw))
+            return _Rec(self._calls)
+        return call
+
+    def __setattr__(self, name, value):
+        object.__setattr__(self, name, value)
+
+
+def pt_draw():
+    calls = []
+    bpy.types.FSS_PT_ao_run.draw(SimpleNamespace(layout=_Rec(calls)), bpy.context)
+    props = [a[1] for n, a, _k in calls if n == 'prop' and len(a) > 1]
+    texts = [k.get('text', '') for n, _a, k in calls if n in ('prop', 'label', 'operator')]
+    ops = [(a[0], k.get('text')) for n, a, k in calls if n == 'operator']
+    return props, texts, ops
+
+
+def pt_edit(names, faces):
+    """Edit Mode on these objects (multi-object editing), the first active; faces {name: polygon indices} selected,
+    every other face not."""
+    import bmesh
+    if bpy.context.mode != 'OBJECT':
+        bpy.ops.object.mode_set(mode='OBJECT')
+    select(names)
+    bpy.ops.object.mode_set(mode='EDIT')
+    bpy.ops.mesh.select_mode(type='FACE')
+    bpy.ops.mesh.select_all(action='DESELECT')
+    for n in names:
+        obj = bpy.data.objects[n]
+        bm = bmesh.from_edit_mesh(obj.data)
+        bm.faces.ensure_lookup_table()
+        for i in faces.get(n, ()):
+            bm.faces[i].select = True
+        bmesh.update_edit_mesh(obj.data)
+    assert bpy.context.mode == 'EDIT_MESH'
+
+
+def build_paint_scene():
+    for obj in list(bpy.data.objects):
+        bpy.data.objects.remove(obj)
+    if PT_WORK.exists():
+        shutil.rmtree(PT_WORK)
+    PT_WORK.mkdir(parents=True)
+    scene = bpy.context.scene
+    scene.frame_set(1)
+    s = scene.fss_ao_bake
+    s.distance, s.samples, s.threads, s.padding, s.curv_padding = 0.1, 16, 12, PAD, PAD
+    s.albedo_padding = s.emis_padding = PAD
+    s.denoise = False
+    set_baker(s)
+    s.output_folder = str(PT_WORK / 'out')
+    mat, shared = ch_material('PT_MAT', (0.5, 0.5, 0.5)), ch_material('PT_SHARED', (0.5, 0.5, 0.5))
+    # one texture set of five planes (P4 never baked, P5's mesh changed after its bake); a shared mesh S1, S2 in a
+    # set of its own; an occluder over P1, so its AO varies
+    for i, (n, uv) in enumerate((('P1', (0.05, 0.05, 0.30, 0.30)), ('P2', (0.35, 0.05, 0.60, 0.30)),
+                                  ('P3', (0.65, 0.05, 0.90, 0.30)), ('P4', (0.05, 0.40, 0.30, 0.65)),
+                                  ('P5', (0.35, 0.40, 0.60, 0.65)))):
+        ch_plane(n, (i, 0, 0), mat, uv)
+    s1 = ch_plane('S1', (6, 0, 0), shared, (0.1, 0.7, 0.4, 0.95))
+    link(bpy.data.objects.new('S2', s1.data)).location = (6.5, 0, 0)
+    occ = plane('PT_OCC', (0.02, 0.03, 0.03), None, 0, size=0.12, n=2)
+    occ.rotation_euler = (0.0, 0.5, 0.0)
+    for m in (mat, shared):
+        a = m.fss_ao_apply
+        a.use, a.target, a.layout, a.resolution = True, 'FILE', 'GREY', str(SIZE)
+        a.albedo_target = a.emis_target = 'FILE'
+        a.albedo_resolution = a.emis_resolution = str(SIZE)
+        a.albedo_alpha = True
+    bpy.ops.wm.save_as_mainfile(filepath=str(PT_WORK / 'paint.blend'))
+
+
+def test_paint_faces():
+    """Light-occlusion journal decision 64 (Session 54's finish lines, Session 56's follow-up), in a scene of its own
+    (tests/_work/ao_bake_paint): in multi-object Edit Mode, Run paints the selected faces of P1 and P2 (P1's touching
+    its island's edge, P2's next to P3, an object of the same set that is not painted) and of the shared mesh S1/S2,
+    each with its own Custom AO, albedo, alpha, roughness, metal and emissive, read from the paint's own ticks (the
+    bake's off): every texel of the selected faces (skirt included) the exact 16-bit value, every other texel of every
+    master as before (max 0); P3 in Edit Mode with nothing selected skipped and named; P4 without a master and P5 with
+    its mesh changed refused with the reason, their files unchanged; the shared mesh painted once, its copies named.
+    Apply in the same Run: each texture equal to a whole-object Apply after the same paint where a selected face owns
+    the pixel (the test's own brute-force nearest face over the whole set) and to the texture before everywhere else
+    (max 0). Multiply within 1 step of old x value. No face selected, no tick: refused, nothing written. Session 56:
+    Apply settings that block the Apply do not stop the paint (one line says the Apply was skipped); a failure while
+    one object's images are written, or while they are put in place, leaves that master as before, reported, the
+    other object painted; the paint ticks off by default, cleared on an entry into Edit Mode, the bake's untouched. The
+    Edit Mode rows (the paint ticks, no source drop-downs, no Vertex Color, the Custom values and modes) and Object
+    Mode's unchanged; drawing writes nothing."""
+    from fss_blender_tools import ao_bake_paint as paint_mod
+    t0 = time.time()
+    build_paint_scene()
+    s = bpy.context.scene.fss_ao_bake
+    obs = bpy.data.objects
+    found = {}
+    bake_props = ('bake_ao', 'curvature', 'bake_albedo', 'bake_rough', 'bake_metal', 'bake_emis')
+    unrecorded = contextlib.ExitStack()
+    unrecorded.enter_context(rule_unrecorded())  # added after the scene rule reference was recorded
+    try:
+        refresh()
+        assert all(s.bl_rna.properties[f'paint_{g}'].default is False and not getattr(s, f'paint_{g}')
+                   for g in PT_GROUPS), 'the paint ticks are off by default'
+        # the masters: the AO traced, the channels from each object's Custom values (written directly, decision 101)
+        for i, n in enumerate(('P1', 'P2', 'P3', 'P4', 'P5', 'S1', 'S2')):
+            f = 0.1 * i
+            pt_values(obs[n], 1.0, (0.6 - f / 2, 0.5, 0.3 + f / 2), 0.9, 0.4 + f / 2, 0.3, (0.2, 0.1 + f / 2, 0.4))
+        s.albedo_source = s.rough_source = s.metal_source = s.emis_source = 'CUSTOM'
+        s.bake_ao, s.curvature = True, False
+        ch_set(s, 'bake', core.CHANNEL_GROUPS)
+        select(['P1', 'P2', 'P3', 'P5', 'S1', 'S2'])
+        assert bpy.ops.fss.ao_bake_start(scope='SELECTED', hidden=True, wait=True) == {'FINISHED'}
+        status = store.read_status(PT_FOLDER)
+        assert status['state'] == 'done' and all(r['status'] == 'baked' for r in status['results']), status
+        s.albedo_source = s.rough_source = s.metal_source = s.emis_source = 'MATERIAL'
+        obs['P5'].data.vertices[0].co.z += 0.01  # P5: mesh changed since its bake
+        refresh()
+        stem = {n: store._state['by_object'][n] for n in ('P1', 'P2', 'P3', 'P4', 'P5', 'S1')}
+        assert store._state['by_object']['S2'] == stem['S1']
+        # the textures before: a whole Apply of every channel (Object Mode)
+        for g in ('ao',) + core.CHANNEL_GROUPS:
+            setattr(s, f'apply_{g}', True)
+        for m in PT_MATS:
+            reps = ao_bake_apply.apply(bpy.context, [bpy.data.materials[m]])
+            assert not any(r.get('error') for r in reps), reps
+        tex_before = pt_files()
+        assert len(tex_before) == 10, sorted(tex_before)
+        shutil.copytree(PT_WORK / 'out', PT_WORK / 'before')
+
+        # --- Edit Mode UI (Session 54 step 2, Session 56's paint ticks): drawn in Object Mode, then Edit Mode
+        ch_set(s, 'bake', core.CHANNEL_GROUPS)
+        s.bake_ao = True
+        s.albedo_source = 'VERTEX_COLOR'
+        select(['P1'])
+        props_o, texts_o, ops_o = pt_draw()
+        assert {'albedo_source', 'rough_source', 'metal_source', 'emis_source', 'vc_ao'} <= set(props_o), props_o
+        assert not any(p in props_o for p in ('ao_value', 'cv_ao_mode')) and ('fss.ao_run', None) in ops_o, ops_o
+        assert not any(p.startswith('paint_') for p in props_o), props_o
+        assert any(op == 'fss.ao_fetch_vertex_color' for op, _t in ops_o)
+        pt_edit(['P1'], {'P1': [0]})
+        pt_ticks(PT_GROUPS)
+        counts = {a: len(getattr(bpy.data, a)) for a in ('objects', 'meshes', 'materials', 'images')}
+        dirty = bpy.data.is_dirty
+        props_e, texts_e, ops_e = pt_draw()
+        assert {a: len(getattr(bpy.data, a)) for a in counts} == counts and bpy.data.is_dirty == dirty
+        assert not [p for p in props_e if p.endswith('_source') or p.startswith('vc_')], props_e
+        assert [p for p in props_e if p.startswith('paint_')] == [f'paint_{g}' for g in PT_GROUPS], props_e
+        assert not [p for p in props_e if p in bake_props and p != 'curvature'], props_e
+        want = ['cv_ao_mode', 'cv_albedo_mode', 'cv_alpha_mode', 'cv_rough_mode', 'cv_metal_mode', 'cv_emis_mode',
+                'ao_value', 'albedo_value', 'albedo_alpha', 'rough_value', 'metal_value', 'emis_value']
+        assert [p for p in props_e if p in want] == want, props_e
+        assert ('fss.ao_run', 'Run: Paint Selected Faces') in ops_e and not any(
+            op == 'fss.ao_fetch_vertex_color' for op, _t in ops_e), ops_e
+        assert 'AO Paint Selected Faces' in texts_e and 'CM Bake: Object Mode' in texts_e, texts_e
+        assert 'Paint the selected faces' in ao_bake.FSS_OT_AORun.description(bpy.context, None)
+        bpy.ops.object.mode_set(mode='OBJECT')
+        assert pt_draw()[0] == props_o
+        s.albedo_source = 'MATERIAL'
+        found['UI'] = (f"Edit Mode ticks {[p for p in props_e if p.startswith('paint_')]}, rows "
+                       f"{[p for p in props_e if p in want]}, no bake tick but the greyed CM, no source or Vertex "
+                       f"Color, Fetch hidden; Object Mode the same before and after")
+
+        # the Preview's copies of the AO made and stored (decision 55), kept in memory
+        s.preview_resolution, s.preview_layer = '512', 'AO'
+        assert bpy.ops.fss.ao_preview_all() == {'FINISHED'} and bpy.ops.fss.ao_preview_off() == {'FINISHED'}
+
+        # --- Overwrite with Apply, multi-object Edit Mode; the bake's ticks off, the paint's on
+        vals = dict(P1=(0.25, (0.9, 0.1, 0.2), 0.5, 0.15, 0.85, (0.7, 0.6, 0.0)),
+                    P2=(0.6, (0.1, 0.8, 0.3), 0.25, 0.95, 0.05, (0.0, 0.3, 0.9)),
+                    P3=(0.1, (0.0, 0.0, 0.0), 0.0, 0.0, 0.0, (1.0, 1.0, 1.0)),
+                    P4=(0.3, (0.3, 0.3, 0.3), 1.0, 0.3, 0.3, (0.3, 0.3, 0.3)),
+                    P5=(0.3, (0.3, 0.3, 0.3), 1.0, 0.3, 0.3, (0.3, 0.3, 0.3)),
+                    S1=(0.4, (0.2, 0.3, 0.9), 0.75, 0.7, 0.6, (0.5, 0.0, 0.5)),
+                    S2=(0.9, (0.9, 0.9, 0.9), 1.0, 0.1, 0.1, (0.1, 0.1, 0.1)))
+        for n, v in vals.items():
+            pt_values(obs[n], *v)
+        for g in PT_GROUPS:
+            setattr(s, f'cv_{g}_mode', 'OVERWRITE')
+        ch_set(s, 'bake', ())
+        s.bake_ao = False
+        sel = dict(P1=[0, 1, 5], P2=[6, 7, 11, 15], P4=[0], P5=[3], S1=[0, 4])
+        before = {n: pt_masters(stem[n]) for n in ('P1', 'P2', 'P3', 'S1')}
+        hashes = {n: pt_master_hashes(stem[n]) for n in ('P3', 'P4', 'P5')}
+        names = ['P1', 'P2', 'P3', 'P4', 'P5', 'S1', 'S2']
+        pt_edit(names, sel)
+        pt_ticks(PT_GROUPS)
+        # Blender edits a shared mesh once: S2 selected, its mesh in Edit Mode through S1 only
+        assert set(o.name for o in bpy.context.objects_in_mode) == set(names) - {'S2'}, bpy.context.objects_in_mode
+        assert ao_bake.run_problems(bpy.context) == [], ao_bake.run_problems(bpy.context)
+        t_run = time.time()
+        assert bpy.ops.fss.ao_run(wait=True) == {'FINISHED'}
+        t_run = time.time() - t_run
+        report = ao_bake._state(bpy.context).report.split('\n')
+        bpy.ops.object.mode_set(mode='OBJECT')
+        assert not any(getattr(s, p) for p in bake_props), 'the bake ticks stay off'
+        tex_after = pt_files()
+        assert report[0] == 'Paint: 3 masters painted', report
+        assert any(r.startswith('P3: no face selected') for r in report), report
+        assert 'P4: not painted: no AO master' in report and report.count('P4: not painted: no Albedo master') == 1, (
+            report)  # Albedo's and Alpha's refusal one line
+        assert 'P5: not painted: AO: mesh changed since its bake' in report, report
+        assert 'P5: not painted: Roughness: mesh changed since its bake' in report, report
+        line_s = [r for r in report if r.startswith('S1:')]
+        assert len(line_s) == 1 and "one master for the mesh's copies S1, S2" in line_s[0], report
+        assert not any(r.startswith('S2:') for r in report), report
+        found['report'] = report
+        assert all(pt_master_hashes(stem[n]) == hashes[n] for n in ('P3', 'P4', 'P5')), 'refused masters changed'
+        dev, skirt, px = {}, {}, {}
+        for n in ('P1', 'P2', 'S1', 'P3'):
+            old, new = before[n], pt_masters(stem[n])
+            mask, sk = pt_texel_mask(obs[n], old['_lay'], sel.get(n, []))
+            if n == 'P3':
+                assert all(np.array_equal(old[k], new[k]) for g in PT_GROUPS for k in PT_KINDS[g])
+                continue
+            skirt[n], px[n] = sk, int(mask.sum())
+            d_in, d_out = 0, 0
+            for g in PT_GROUPS:
+                want_ = pt_expect(obs[n], g, 'OVERWRITE', old)
+                for k in PT_KINDS[g]:
+                    d_in = max(d_in, int(np.abs(new[k][mask] - want_[k][mask]).max()))
+                    d_out = max(d_out, int(np.abs(new[k][~mask] - old[k][~mask]).max()))
+            dev[n] = (d_in, d_out)
+        assert all(d == (0, 0) for d in dev.values()), dev
+        assert skirt['P1'] > 0 and skirt['P2'] > 0, skirt  # the selections touch their islands' edges
+        found['overwrite'] = dict(max_in_out=dev, texels=px, skirt_texels=skirt)
+        # Apply in the same Run: each file against a whole-object Apply of the painted objects after the same paint
+        for p in tex_before:
+            shutil.copy2(PT_WORK / 'before' / p, PT_WORK / 'out' / p)
+        for m, objs_m in (('PT_MAT', ['P1', 'P2']), ('PT_SHARED', ['S1', 'S2'])):
+            reps = ao_bake_apply.apply(bpy.context, [bpy.data.materials[m]], [obs[n] for n in objs_m], outdated='KEEP')
+            assert not any(r.get('error') for r in reps), reps
+        tex_whole = pt_files()
+        app, masks = {}, {}
+        painted = {n: sel[n] for n in ('P1', 'P2', 'S1')}
+        for m in PT_MATS:
+            keep, amb = pt_texture_mask(m, painted, SIZE, SIZE, PAD)
+            # Session 56, review finding 3: the pixels the rule before it gave to a selected face although another
+            # object's face of the set is nearer (P2's right edge next to P3, not painted)
+            keep_old, _amb_old = pt_texture_mask(m, painted, SIZE, SIZE, PAD, painted_only=True)
+            masks[m] = dict(owned_px=int(keep.sum()), ambiguous_px=int(amb.sum()),
+                            nearer_other_object_px=int((keep_old & ~keep & ~amb).sum()))
+            sure = ~amb
+            for p in (p for p in tex_after if p.startswith(m)):
+                a, w, b = tex_after[p], tex_whole[p], tex_before[p]
+                k_, o_ = keep & sure, ~keep & sure
+                app[p] = dict(max_vs_whole=int(np.abs(a[k_] - w[k_]).max()),
+                              max_vs_before=int(np.abs(a[o_] - b[o_]).max()),
+                              ambiguous_neither=int((amb & (a != w).any(axis=2) & (a != b).any(axis=2)).sum()),
+                              changed_px=int((a != b).any(axis=2).sum()),
+                              whole_changed_outside=int(((w != b).any(axis=2) & o_).sum()))
+        assert len(app) == 10 and all(v['max_vs_whole'] == 0 and v['max_vs_before'] == 0 and v['ambiguous_neither']
+                                      == 0 for v in app.values()), app
+        assert all(v['changed_px'] > 0 for v in app.values()), app
+        assert masks['PT_MAT']['nearer_other_object_px'] > 0, masks  # the case of finding 3 is in the scene
+        found['apply'] = app
+        found['apply masks'] = masks
+        # step 5: the painted masters' Preview copies made again (the kept ones dropped, the stored ones stale): only
+        # the painted objects copied again into PT_MAT's stored copy, PT_SHARED's one item whole
+        calls, real = [], ao_bake_apply.apply_set_steps
+
+        def spy(context, material, *a, **kw):
+            if getattr(kw.get('target'), 'kind', '') == 'PREVIEW':
+                only = kw.get('only')
+                calls.append((material.name, None if only is None else sorted(
+                    store._state['items'][x]['name'] for x in only)))
+            return real(context, material, *a, **kw)
+        ao_bake_apply.apply_set_steps = spy
+        try:
+            assert bpy.ops.fss.ao_preview_all() == {'FINISHED'} and bpy.ops.fss.ao_preview_off() == {'FINISHED'}
+        finally:
+            ao_bake_apply.apply_set_steps = real
+        assert sorted(calls) == [('PT_MAT', ['P1', 'P2']), ('PT_SHARED', None)], calls
+        found['preview'] = f'copied again {sorted(calls)}'
+
+        # --- Multiply on other faces of P1 (no Apply; the traced AO under the occluder there), each channel old x value
+        for g in ('ao',) + core.CHANNEL_GROUPS:
+            setattr(s, f'apply_{g}', False)
+        for g in PT_GROUPS:
+            setattr(s, f'cv_{g}_mode', 'MULTIPLY')
+        pt_values(obs['P1'], 0.5, (0.5, 0.25, 0.8), 0.5, 0.5, 0.4, (0.6, 0.9, 0.3))
+        old = pt_masters(stem['P1'])
+        sel_m = [3, 6, 9, 10]
+        pt_edit(['P1'], {'P1': sel_m})
+        pt_ticks(PT_GROUPS)
+        assert bpy.ops.fss.ao_run(wait=True) == {'FINISHED'}
+        bpy.ops.object.mode_set(mode='OBJECT')
+        new = pt_masters(stem['P1'])
+        mask, _sk = pt_texel_mask(obs['P1'], old['_lay'], sel_m)
+        mul = {}
+        for g in PT_GROUPS:
+            want_ = pt_expect(obs['P1'], g, 'MULTIPLY', old)
+            for k in PT_KINDS[g]:
+                mul[k] = (round(float(np.abs(new[k][mask] - want_[k][mask]).max()), 3),
+                          int(np.abs(new[k][~mask] - old[k][~mask]).max()))
+        assert all(v[0] <= 1.0 and v[1] == 0 for v in mul.values()), mul
+        ao_range = (int(old['ao'][mask].min()), int(old['ao'][mask].max()))
+        assert ao_range[0] < ao_range[1], ao_range  # the AO under the occluder varies
+        found['multiply'] = dict(max_in_out=mul, ao_before=ao_range)
+        for g in PT_GROUPS:
+            setattr(s, f'cv_{g}_mode', 'OVERWRITE')
+
+        # --- refusals: nothing selected in any object in Edit Mode; Edit Mode without a master (its only object)
+        h3 = pt_master_hashes(stem['P3'])
+        pt_edit(['P3'], {})
+        pt_ticks(PT_GROUPS)
+        assert ao_bake.run_problems(bpy.context) == ['Select the faces to paint'], ao_bake.run_problems(bpy.context)
+        assert bpy.ops.fss.ao_run(wait=True) == {'CANCELLED'}
+        pt_edit(['P4'], {'P4': [0, 1]})
+        pt_ticks(PT_GROUPS)
+        assert bpy.ops.fss.ao_run(wait=True) == {'CANCELLED'}
+        refused = ao_bake._state(bpy.context).report.split('\n')
+        bpy.ops.object.mode_set(mode='OBJECT')
+        assert pt_master_hashes(stem['P3']) == h3 and not pt_master_hashes(stem['P4']), 'a refused run wrote'
+        assert 'P4: not painted: no AO master' in refused, refused
+        found['refused'] = refused
+
+        # --- Session 56, review finding 7 (D): Apply settings that block the Apply do not stop the paint
+        for g in ('ao',) + core.CHANNEL_GROUPS:
+            setattr(s, f'apply_{g}', True)
+        bpy.data.materials['PT_MAT'].fss_ao_apply.use = False
+        h1 = pt_master_hashes(stem['P1'])
+        files0 = {p: file_hash(PT_WORK / 'out' / p) for p in tex_before}
+        pt_edit(['P1'], {'P1': [0]})
+        pt_ticks(['ao'])
+        assert ao_bake.run_problems(bpy.context) == [], ao_bake.run_problems(bpy.context)
+        assert bpy.ops.fss.ao_run(wait=True) == {'FINISHED'}
+        rep_d = ao_bake._state(bpy.context).report.split('\n')
+        bpy.ops.object.mode_set(mode='OBJECT')
+        bpy.data.materials['PT_MAT'].fss_ao_apply.use = True
+        for g in ('ao',) + core.CHANNEL_GROUPS:
+            setattr(s, f'apply_{g}', False)
+        h1_after = pt_master_hashes(stem['P1'])
+        assert "Apply skipped: None of the selection's texture sets is ticked" in rep_d, rep_d
+        changed_d = sorted(k for k in h1 if h1[k] != h1_after.get(k))
+        assert changed_d == [stem['P1'] + '.ao.jxl'], changed_d  # the AO painted, nothing else
+        assert {p: file_hash(PT_WORK / 'out' / p) for p in tex_before} == files0, 'a texture written'
+        found['apply blocked'] = f"{rep_d[-1]!r}; master files changed {changed_d}; the 10 textures unchanged"
+
+        # --- Session 56, review finding 4 (C): a failure while P2's images are written, then while they are put in
+        # place: P2's master as before (hash), reported with its name, P1 painted, no temporary file left
+        fails = {}
+        real_img, real_commit = paint_mod.paint_image, core.ChannelWriter.commit
+
+        def failing_image(folder, stem_, kind, *a, **kw):
+            if stem_ == stem['P2'] and kind == 'metal':
+                raise RuntimeError('test: the metal image of P2 not written')
+            return real_img(folder, stem_, kind, *a, **kw)
+        n_commit = [0]
+
+        def failing_commit(self, *a, **kw):
+            if os.path.basename(self.image).startswith(stem['P2'] + '.'):
+                n_commit[0] += 1
+                if n_commit[0] == 3:
+                    raise OSError('test: the third image of P2 not put in place')
+            return real_commit(self, *a, **kw)
+        for case, patch, faces in (('writing', ('paint_image', failing_image), {'P1': [2, 3], 'P2': [0, 1]}),
+                                   ('putting in place', ('commit', failing_commit), {'P1': [12, 13], 'P2': [2, 3]})):
+            h = {n: pt_master_hashes(stem[n]) for n in ('P1', 'P2')}
+            pt_edit(['P1', 'P2'], faces)
+            pt_ticks(PT_GROUPS)
+            if patch[0] == 'paint_image':
+                paint_mod.paint_image = patch[1]
+            else:
+                core.ChannelWriter.commit = patch[1]
+            try:
+                assert bpy.ops.fss.ao_run(wait=True) == {'FINISHED'}
+            finally:
+                paint_mod.paint_image, core.ChannelWriter.commit = real_img, real_commit
+            rep_c = ao_bake._state(bpy.context).report.split('\n')
+            bpy.ops.object.mode_set(mode='OBJECT')
+            line = [r for r in rep_c if r.startswith('P2: not painted, failed (its master unchanged): ')]
+            assert rep_c[0] == 'Paint: 1 master painted' and len(line) == 1 and 'test:' in line[0], rep_c
+            assert pt_master_hashes(stem['P2']) == h['P2'], f'{case}: P2 changed'
+            p1_changed = sum(1 for k in h['P1'] if pt_master_hashes(stem['P1']).get(k) != h['P1'][k])
+            assert p1_changed == 10 and not pt_stray_files(), (case, p1_changed, pt_stray_files())
+            fails[case] = f'{line[0]!r}, P2 unchanged, P1 {p1_changed} images painted'
+        assert n_commit[0] == 3, n_commit
+        found['failures'] = fails
+
+        # --- Session 56 (A): the paint ticks cleared on an entry into Edit Mode, the bake's untouched; none ticked:
+        # refused, nothing written
+        ch_set(s, 'bake', ('albedo',))
+        s.bake_ao, s.curvature = True, False
+        bake_now = {p: getattr(s, p) for p in bake_props}
+        pt_ticks(['ao', 'metal'])
+        ao_bake._on_mode_change()  # Object Mode: the message bus's call changes nothing
+        assert s.paint_ao and s.paint_metal
+        h1 = pt_master_hashes(stem['P1'])
+        pt_edit(['P1'], {'P1': [0]})
+        ao_bake._on_mode_change()  # an entry into Edit Mode (the message bus calls it in a window)
+        assert not any(getattr(s, f'paint_{g}') for g in PT_GROUPS), 'the paint ticks are cleared'
+        assert {p: getattr(s, p) for p in bake_props} == bake_now, 'the bake ticks are kept'
+        assert ao_bake.run_problems(bpy.context) == ['Tick a channel to paint'], ao_bake.run_problems(bpy.context)
+        assert bpy.ops.fss.ao_run(wait=True) == {'CANCELLED'}
+        bpy.ops.object.mode_set(mode='OBJECT')
+        assert pt_master_hashes(stem['P1']) == h1, 'nothing ticked: nothing written'
+        found['ticks'] = ('off by default; an entry into Edit Mode clears them, the bake ticks kept; none ticked: '
+                          '"Tick a channel to paint", nothing written')
+        found['run_s'] = round(t_run, 2)
+    finally:
+        ch_set(s, 'bake', ())
+        s.bake_ao = True
+        pt_ticks(())
+        for g in ('ao',) + core.CHANNEL_GROUPS:
+            setattr(s, f'apply_{g}', g == 'ao')
+        for g in PT_GROUPS:
+            setattr(s, f'cv_{g}_mode', 'OVERWRITE')
+        s.albedo_source = s.rough_source = s.metal_source = s.emis_source = 'MATERIAL'
+        if bpy.context.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+        select([])
+        unrecorded.close()
+    print(f'PASS: test_paint_faces ({time.time() - t0:.1f} s; ' + '; '.join(f'{k}: {v}' for k, v in found.items())
+          + ')')
+    return found
+
+
 if __name__ == '__main__' and '--' in sys.argv and any(a.startswith('only=') for a in sys.argv):
     # a quicker run of single tests that build their own scene: -- only=test_poses
     t0 = time.time()
@@ -6309,6 +6888,7 @@ elif __name__ == '__main__':
     test_skip_sets_and_alpha()  # decisions 110 and 111, in the vertex colour test's scene built again
     test_vertex_color_fetch()  # decisions 93 to 95, in a scene of its own
     test_shared_object_materials()  # light-occlusion journal decision 62, in a scene of its own
+    test_paint_faces()  # light-occlusion journal decision 64, in a scene of its own
     n_ref = REF.done(complete=True)
     print(f'PASS: reference values ({n_ref} cases equal to the values the Python code gave before decision 6)')
     n_rule = RULE.done(complete=True)

@@ -8,7 +8,7 @@ bl_info = {
     "author": "Flight Sim Studio",
     "description": "Authoring checks and helpers for MSFS aircraft (zones and merge tree, materials and texture sets, tags, lod, uv tools: seams, packing per texture set with its marks, visibility scoring; ao bake: masters in a second Blender, applied to textures; in a second tab: general tools, empty bounds, heatmap, checks)",
     "blender": (5, 2, 0),
-    "version": (0, 166, 0),
+    "version": (0, 167, 1),
     "location": "3D View > Sidebar > FSS MSFS Tools, FSS Tools (General, Empty Bounds, Heatmap, Checks); UV Editor > Sidebar > FSS MSFS Tools (Packing)",
     "category": "Object",
 }
@@ -44,9 +44,10 @@ if "name_check" in locals():
     ao_bake_apply = importlib.reload(ao_bake_apply)
     ao_bake_preview_files = importlib.reload(ao_bake_preview_files)
     ao_bake_preview = importlib.reload(ao_bake_preview)
+    ao_bake_paint = importlib.reload(ao_bake_paint)
     ao_bake = importlib.reload(ao_bake)
 else:
-    from . import (ao_bake, ao_bake_apply, ao_bake_core, ao_bake_preview, ao_bake_preview_files, ao_bake_store, autorefresh, checks, empty_bounds, lod_rules, lod_model, lod, materials, merge, name_check, panels, tags, texture_sets,
+    from . import (ao_bake, ao_bake_apply, ao_bake_core, ao_bake_paint, ao_bake_preview, ao_bake_preview_files, ao_bake_store, autorefresh, checks, empty_bounds, lod_rules, lod_model, lod, materials, merge, name_check, panels, tags, texture_sets,
                    tools, uv_align, uv_align_draw, uv_autoseam, uv_fill, uv_heatmap, uv_islands, uv_marks, uv_pack,
                    uv_problems, visibility,
                    visibility_core)

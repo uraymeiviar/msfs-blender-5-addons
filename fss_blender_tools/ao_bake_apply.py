@@ -716,7 +716,7 @@ def narrow_islands(pos_w, ev, tris, uvpx, W, H, width, threads=None):
 
 
 def apply_set_steps(context, material, objects=None, settings=None, band_rows=APPLY_BAND, kind='ao',
-                    ctx_cache=None, target=None, poll=None, only=None, outdated='APPLY'):
+                    ctx_cache=None, target=None, poll=None, only=None, outdated='APPLY', faces=None):
     """Apply for one texture set; objects: the selected objects (per-object Apply, P47) or None for the whole set.
     settings: the material's fss_ao_apply or an object with the same attributes. A generator (decision 45): it yields
     (phase, done, total, name) between pieces of work (a master, a band of its copy, a strip of the file), so the
@@ -759,7 +759,13 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
     layout or an older one). outdated: what a layer baked for another mesh does (an older layout's, or the current
     one's mesh hash not the mesh's now): 'APPLY' copies it anyway (reported, decisions 73 and 85); 'KEEP' leaves the
     target's pixels on its faces (no padding there), reported as kept; with Occlusion an LO kept so is not used (the
-    AO alone there)."""
+    AO alone there).
+
+    faces (light-occlusion journal decision 64, Run after a paint in Edit Mode): {stem: bool per evaluated triangle,
+    the selected faces' ones}; the objects' Apply as always, then only the pixels the selected faces own are written
+    (selected_faces_mask): those whose centre a selected face covers, and the padding pixels whose nearest face of
+    the whole set (Session 56: the applied objects' and the others') is a selected one; every other pixel keeps its
+    value."""
     t0 = time.time()
     why = core.native_copy().unavailable()  # apply-native-copy decision 6: the DLL and libjxl are required
     if why:
@@ -844,6 +850,8 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
     aoval = np.zeros((H, W), bool) if occ != 'AO' else None  # decision 39: the texels with an AO value
     label_parts = []
     halo = pad + 2  # the padding grows `pad` px: a band copied with this halo equals the whole crop's copy
+    sel_parts = []  # decision 64: per item of the set (k, uv px of its triangles of the set, which are selected,
+    # crop, applied)
 
     def bands(crop):
         x0, y0, w, h = crop
@@ -892,6 +900,11 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
         if crop[2] <= 0 or crop[3] <= 0:
             return job
         mine = stem in chosen
+        if faces is not None:  # decision 64: every item's triangles of the set, the selected faces' marked
+            sel_f = faces.get(stem) if mine else None
+            sel_f = (sel_f[tri_ids] if sel_f is not None and len(sel_f) == len(ev['tris'])
+                     else np.zeros(len(tri_ids), bool))
+            sel_parts.append((k, uvpx_all[tri_ids], sel_f, crop, mine))
         usable, entry = False, None
         if mine and kind == 'lo' and store.lo_white(item, scene):
             # light-occlusion journal decision 49: Flatten LO White: LO 1 on its faces, no master read; the Occlusion
@@ -1266,6 +1279,13 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
         if owner is not None:  # decision 55: the padding's owner the nearest White master's
             owner[take] = (own[take] + 1).astype(np.uint16)
         del own, st, take
+    if faces is not None:  # decision 64: only the pixels the selected faces own
+        keep = selected_faces_mask(sel_parts, cover, W, H, pad, threads)
+        written &= keep
+        if written_a is not None:
+            written_a &= keep
+        report['faces_only_px'] = int(keep.sum())
+        del keep
     pending = cover = pad_step = None  # freed (merge, which writes them, has run for every master)
     if in_memory:
         target.missing, target.written, target.owner = missing, written, owner
@@ -1374,6 +1394,37 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
     return report
 
 
+def selected_faces_mask(parts, cover, W, H, pad, threads=None):
+    """Light-occlusion journal decision 64: (H, W) bool, the target's pixels the selected faces own. parts: per item
+    of the set in its order (k, uv px (T, 3, 2) of its triangles of the set, bool (T,) selected, its crop, applied);
+    cover: every face of the set. Session 56: ownership is decided over every face of the set, the objects not
+    applied included: a pixel whose centre a selected triangle covers (the raster's owner, the last triangle on an
+    overlap), and a padding pixel (no face of the set) within `pad` steps whose nearest triangle of the whole set
+    (8-neighbour rings, dilate_ids) is a selected one; a pixel nearer another object's face is not taken, even where
+    an applied object's padding reaches it. Computed in one window around the selected faces' items, `pad` + 2
+    pixels wider, so every face within reach of a pixel there is in it."""
+    keep = np.zeros((H, W), bool)
+    painted = [p for p in parts if p[4] and p[2].any() and p[3][2] > 0 and p[3][3] > 0]
+    if not painted:
+        return keep
+    m = pad + 2
+    x0 = max(0, min(c[0] for _k, _u, _s, c, _a in painted) - m)
+    y0 = max(0, min(c[1] for _k, _u, _s, c, _a in painted) - m)
+    x1 = min(W, max(c[0] + c[2] for _k, _u, _s, c, _a in painted) + m)
+    y1 = min(H, max(c[1] + c[3] for _k, _u, _s, c, _a in painted) + m)
+    ordered = sorted((p for p in parts if len(p[1])), key=lambda p: p[0])
+    uv = np.concatenate([p[1] for p in ordered])
+    sel = np.concatenate([p[2] for p in ordered])
+    own, _count = core.raster_window(uv, x1 - x0, y1 - y0, 1, x0, y0, threads=threads)
+    win = (slice(y0, y1), slice(x0, x1))
+    keep[win] = (own >= 0) & sel[np.maximum(own, 0)]
+    if pad > 0:
+        d_own, st = core.dilate_ids(own, pad, threads=threads)
+        take = (st > 0) & (st <= pad) & (d_own >= 0) & ~cover[win]
+        keep[win] |= take & sel[np.maximum(d_own, 0)]
+    return keep
+
+
 def apply_kinds(scene):
     """The kinds Apply writes, from the panel's ticks (decisions 54, 55, 82)."""
     s = scene.fss_ao_bake
@@ -1421,14 +1472,15 @@ def outdated_layers(context, materials, objects=None):
     return sorted(out.items())
 
 
-def apply(context, materials, objects=None, outdated='APPLY'):
+def apply(context, materials, objects=None, outdated='APPLY', faces=None):
     """Apply in one go (apply_steps run to its end). Returns the reports."""
-    return _finish(apply_steps(context, materials, objects, outdated))
+    return _finish(apply_steps(context, materials, objects, outdated, faces))
 
 
-def apply_steps(context, materials, objects=None, outdated='APPLY'):
+def apply_steps(context, materials, objects=None, outdated='APPLY', faces=None):
     """Apply for several texture sets as a generator (decision 45): yields (set index, number of sets, material name,
-    fraction of this set done, what is being done); returns the reports. A set's error becomes its report."""
+    fraction of this set done, what is being done); returns the reports. A set's error becomes its report. faces
+    (light-occlusion journal decision 64): only the pixels of the selected faces (apply_set_steps)."""
     reports = []
     n = len(materials)
     kinds = apply_kinds(context.scene)
@@ -1438,7 +1490,8 @@ def apply_steps(context, materials, objects=None, outdated='APPLY'):
     n = len(jobs)
     ctx_cache = {}  # decision 82: a master's copy_context once for a texture set's channels
     for i, (material, kind) in enumerate(jobs):
-        gen = apply_set_steps(context, material, objects, kind=kind, ctx_cache=ctx_cache, outdated=outdated)
+        gen = apply_set_steps(context, material, objects, kind=kind, ctx_cache=ctx_cache, outdated=outdated,
+                              faces=faces)
         try:
             while True:
                 try:

@@ -30,7 +30,11 @@ FSS MSFS Tools > Bake, with its sub-panel Run (decision 75):
   ticked Bake of AO, Albedo, Roughness and Metal, its vertex colour source and, when ticked, Overwrite or Multiply
   (decisions 88, 89, 95; Emissive too), and once, while a source is ticked, which colour attribute they read
   (decision 91); then Fetch Albedo, Fetch ORM and Fetch Emis (decision 93), greyed with the reason; after Run, the
-  Preview (light-occlusion journal decision 15, ao_bake_preview).
+  Preview (light-occlusion journal decision 15, ao_bake_preview). In Edit Mode (light-occlusion journal decision 64,
+  ao_bake_paint): the paint's own ticks (AO, Albedo, Alpha, Roughness, Metal, Emissive; off, and cleared at every
+  entry into Edit Mode, Session 56) in place of the bake's (CM, LO and GI greyed), each with its Custom value or colour
+  and Overwrite or Multiply (no Material or Vertex Color source), no Fetch; Run paints, then applies the selected
+  faces when Apply is ticked and its texture sets allow it (else only the Apply is skipped, reported).
 The panel draws without writing: the hashes are computed by Refresh (and before a bake), index.json is read when a
 file opens and after a bake.
 """
@@ -45,6 +49,7 @@ from bpy.app.handlers import persistent
 
 from . import ao_bake_apply as apply_mod
 from . import ao_bake_native as native
+from . import ao_bake_paint as paint_mod
 from . import ao_bake_preview as preview
 from . import ao_bake_store as store
 
@@ -406,6 +411,24 @@ class FSS_AOBakeSettings(bpy.types.PropertyGroup):
                                         description="Where the emissive bake takes its colour from")
     cv_albedo_mode: bpy.props.EnumProperty(name="Mode", default='OVERWRITE', items=VC_MODES)
     cv_emis_mode: bpy.props.EnumProperty(name="Mode", default='OVERWRITE', items=VC_MODES)
+    # light-occlusion journal decision 64: the AO's Custom value, painted on selected faces in Edit Mode only
+    cv_ao_mode: bpy.props.EnumProperty(name="Mode", default='OVERWRITE', items=VC_MODES)
+    cv_alpha_mode: bpy.props.EnumProperty(name="Mode", default='OVERWRITE', items=VC_MODES)
+    # decision 64, Session 56 (the maintainer): the paint's own ticks in Edit Mode, never the bake's; all off, and
+    # cleared at every entry into Edit Mode (clear_paint_ticks), so each paint starts with nothing ticked
+    paint_ao: bpy.props.BoolProperty(name="AO", default=False,
+                                     description="Run paints the object's AO value on the selected faces")
+    paint_albedo: bpy.props.BoolProperty(name="Albedo", default=False,
+                                         description="Run paints the object's albedo colour on the selected faces")
+    paint_alpha: bpy.props.BoolProperty(name="Alpha", default=False,
+                                        description="Run paints the object's albedo alpha on the selected faces (an "
+                                        "albedo master with an alpha only)")
+    paint_rough: bpy.props.BoolProperty(name="Roughness", default=False,
+                                        description="Run paints the object's roughness on the selected faces")
+    paint_metal: bpy.props.BoolProperty(name="Metal", default=False,
+                                        description="Run paints the object's metal on the selected faces")
+    paint_emis: bpy.props.BoolProperty(name="Emissive", default=False,
+                                       description="Run paints the object's emissive colour on the selected faces")
     apply_albedo: bpy.props.BoolProperty(name="Albedo", default=False,
                                          description="Run writes the albedo masters where Texture Target's Albedo "
                                          "says: the base colour texture, or <material>.albedo.png")
@@ -772,15 +795,17 @@ def _draw_custom_values(layout, context, groups):
         return
     o = obj.fss_ao_bake
     box.label(text=f'Custom values of {obj.name}', icon='OBJECT_DATA')
+    edit = context.mode == 'EDIT_MESH'  # light-occlusion journal decision 64: the objects in Edit Mode
     for g in groups:
-        box.prop(o, f'{g}_value', slider=True)
-        if g == 'albedo':  # decision 111
+        box.prop(o, 'albedo_alpha' if g == 'alpha' else f'{g}_value', slider=True)
+        if g == 'albedo' and not edit:  # decision 111 (in Edit Mode the Alpha has a tick of its own)
             box.prop(o, 'albedo_alpha', slider=True)
-    meshes = [ob for ob in context.selected_objects if ob.type == 'MESH']
-    differ = [store.CHANNEL_NAMES_CV[g] for g in groups
-              if len({repr(store.custom_values(ob)[g]) for ob in meshes}) > 1]
+    meshes = paint_mod.edit_objects(context) if edit else [ob for ob in context.selected_objects if ob.type == 'MESH']
+    differ = [paint_mod.NAMES[g] for g in groups
+              if len({repr(paint_mod.custom_value(ob, g)) for ob in meshes}) > 1]
     if differ:
-        box.label(text=f"{' and '.join(differ)}: the selected objects' values differ, each bakes its own",
+        box.label(text=(f"{' and '.join(differ)}: the edited objects' values differ, each paints its own" if edit else
+                        f"{' and '.join(differ)}: the selected objects' values differ, each bakes its own"),
                   icon='ERROR')
 
 
@@ -967,6 +992,9 @@ class FSS_AOObjectSettings(bpy.types.PropertyGroup):
                                               subtype='COLOR', description="Decision 100: this object's emissive "
                                               "colour when Emissive bakes from Custom, as the material's Emission "
                                               "Color would give it (kept with the object, whatever its material)")
+    ao_value: bpy.props.FloatProperty(name="AO", default=1.0, min=0.0, max=1.0, subtype='FACTOR',
+                                      description="The AO Run paints on this object's selected faces in Edit Mode "
+                                      "(1.0 white, no occlusion)")
 
 
 def _get_curv_file_name(self):
@@ -1415,6 +1443,7 @@ def finish_bake():
 
 
 _run_next = dict(objects=None)  # decision 75: the objects Run applies once its bake has finished (names)
+_painted = dict(faces=None)  # light-occlusion journal decision 64: {stem: selected evaluated triangles} Apply writes
 _apply_plan = {}  # light-occlusion journal decision 57: the Apply invoke planned, while its dialog is open
 
 
@@ -1433,14 +1462,29 @@ def _start_queued_apply():
 
 
 def run_problems(context):
-    """Decision 75: why Run cannot start, as short lines (empty: it can)."""
+    """Decision 75: why Run cannot start, as short lines (empty: it can). Light-occlusion journal decision 64: in Edit
+    Mode, a channel to paint or Apply ticked, and a selected face."""
     s = context.scene.fss_ao_bake
     lines = []
+    if context.mode == 'EDIT_MESH':  # Session 56: the Apply's problems do not stop the paint (apply_problems)
+        if not paint_mod.paint_groups(s):
+            lines.append('Tick a channel to paint')
+        if not paint_mod.has_selection(context):
+            lines.append('Select the faces to paint')
+        return lines
     if not (s.bake_ao or s.curvature or s.apply_ao or s.apply_cm or bake_groups(s) or apply_groups(s)
             or store.lo_layers_wanted(s)):  # light-occlusion journal decision 16
         lines.append('Tick what to run')
     if not context.selected_objects:
         lines.append('Select the objects to run')
+    return lines + apply_problems(context)
+
+
+def apply_problems(context):
+    """Why the ticked Apply cannot write the selection's texture sets, as short lines (empty: it can, or nothing is
+    ticked to apply)."""
+    s = context.scene.fss_ao_bake
+    lines = []
     if ((s.apply_ao or s.apply_cm or apply_groups(s)) and context.selected_objects
             and store._state['refreshed'] is not None):
         ticked, blocked = apply_check(context)
@@ -1448,6 +1492,35 @@ def run_problems(context):
             lines.append("None of the selection's texture sets is ticked")
         lines += [f'{name}: {problem}' for name, problem in blocked]
     return lines
+
+
+def clear_paint_ticks():
+    """Decision 64, Session 56: every paint tick off (an entry into Edit Mode); only those on are written."""
+    for scene in bpy.data.scenes:
+        s = getattr(scene, 'fss_ao_bake', None)
+        for g in paint_mod.GROUPS:
+            if s is not None and getattr(s, f'paint_{g}', False):
+                setattr(s, f'paint_{g}', False)
+
+
+_mode_owner = object()  # the message bus subscription's owner
+
+
+def _on_mode_change():
+    """Decision 64, Session 56: an object's mode changed; on an entry into Edit Mode the paint ticks are cleared."""
+    try:
+        if bpy.context.mode == 'EDIT_MESH':
+            clear_paint_ticks()
+    except (AttributeError, RuntimeError):
+        pass
+
+
+def subscribe_mode():
+    """The message bus subscription to an object's mode (made at register and again after a file load, which
+    clears the subscriptions)."""
+    bpy.msgbus.clear_by_owner(_mode_owner)
+    bpy.msgbus.subscribe_rna(key=(bpy.types.Object, 'mode'), owner=_mode_owner, args=(), notify=_on_mode_change,
+                             options={'PERSISTENT'})
 
 
 _fetch_report = []  # the last Fetch's lines, drawn under its buttons
@@ -1507,24 +1580,86 @@ class FSS_OT_AOFetchVertexColor(bpy.types.Operator):
         return {'FINISHED'} if rep['corners'] else {'CANCELLED'}
 
 
+PAINT_DESCRIPTION = ("Paint the selected faces of the objects in Edit Mode into their masters with each ticked "
+                     "channel's Custom value or colour (Overwrite or Multiply), the skirt texels of those faces "
+                     "included; nothing is traced. With Apply ticked, then only those faces' pixels of the textures")
+
+
 class FSS_OT_AORun(bpy.types.Operator):
     bl_idname = 'fss.ao_run'
     bl_label = 'Run'
     bl_description = ("Run what is ticked for the selected objects: the bake (AO, CM) in a second Blender, then, "
-                      "when it has finished, the apply into their texture sets")
+                      "when it has finished, the apply into their texture sets. In Edit Mode: paint the selected "
+                      "faces")
     bl_options = {'REGISTER'}
 
     hidden: bpy.props.BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})  # tests: hidden, whatever the run mode
     wait: bpy.props.BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})  # tests: return when done
 
     @classmethod
+    def description(cls, context, properties):
+        return PAINT_DESCRIPTION if context.mode == 'EDIT_MESH' else cls.bl_description
+
+    @classmethod
     def poll(cls, context):
         if not _available(cls):
             return False
-        return (context.mode == 'OBJECT' and bool(bpy.data.filepath) and not store.running()
+        return (context.mode in ('OBJECT', 'EDIT_MESH') and bool(bpy.data.filepath) and not store.running()
                 and _apply_run['gen'] is None)
 
+    def _paint(self, context):
+        """Light-occlusion journal decision 64: in Edit Mode, the selected faces painted into the masters (ao_bake_paint),
+        in this Blender; with Apply ticked, then the selected faces' pixels of the textures."""
+        s = context.scene.fss_ao_bake
+        groups = paint_mod.paint_groups(s)
+        apply = s.apply_ao or s.apply_cm or bool(apply_groups(s))
+        problems = run_problems(context)
+        if problems:
+            self.report({'WARNING'}, 'AO Run: ' + '; '.join(problems))
+            return {'CANCELLED'}
+        objs = paint_mod.edit_objects(context)
+        if store._state['refreshed'] is None or any(o.name not in store._state['by_object'] for o in objs):
+            store.refresh(context)
+            sync_state(context)
+        folder = store.bake_folder()
+        preview.cancel_copy('the masters painted')  # light-occlusion journal Session 40: a copy reads the masters
+        modes = {g: getattr(s, f'cv_{g}_mode') for g in groups}
+        _painted.update(faces=None)
+        rep = paint_mod.paint(context, groups, modes, folder)
+        if not rep['selected']:
+            self.report({'WARNING'}, 'AO Run: no face selected in the objects in Edit Mode')
+            return {'CANCELLED'}
+        if rep['painted']:  # decision 64, step 5: the Preview's copies of the painted masters copied again
+            preview.drop_baked({stem: set(gs) for stem, gs in rep['painted'].items()})
+            preview.request_update()
+        lines = rep['lines']
+        n_painted = len(rep['painted'])
+        head = f'Paint: {n_painted} master{"s" if n_painted != 1 else ""} painted'
+        for line in [head] + lines:
+            print('AO Run:', line)
+        _state(context).report = '\n'.join([head] + lines)
+        self.report({'INFO'} if not (rep['refused'] or rep['failed']) else {'WARNING'}, f'AO Run: {head}' + (
+            '; ' + '; '.join(lines) if lines else ''))
+        if apply and rep['objects']:
+            objects = [bpy.data.objects[n] for n in rep['objects']]
+            with context.temp_override(selected_objects=objects):
+                why = apply_problems(context)
+            if why:  # Session 56: the masters painted, only the Apply skipped
+                line = 'Apply skipped: ' + '; '.join(why)
+                print('AO Run:', line)
+                st = _state(context)
+                st.report = st.report + '\n' + line
+                self.report({'WARNING'}, f'AO Run: {line}')
+            else:
+                _painted.update(faces=rep['faces'])
+                with context.temp_override(selected_objects=objects):
+                    bpy.ops.fss.ao_apply('INVOKE_DEFAULT' if context.window is not None and not self.wait
+                                         else 'EXEC_DEFAULT', scope='SELECTED', faces=True)
+        return {'FINISHED'} if rep['painted'] else {'CANCELLED'}
+
     def execute(self, context):
+        if context.mode == 'EDIT_MESH':
+            return self._paint(context)
         s = context.scene.fss_ao_bake
         bake = s.bake_ao or s.curvature or bool(bake_groups(s)) or bool(store.lo_layers_wanted(s))
         apply = s.apply_ao or s.apply_cm or bool(apply_groups(s))
@@ -2381,13 +2516,19 @@ class FSS_OT_AOApply(bpy.types.Operator):
                ('APPLY', "Force Apply", "Copy those layers as they were baked: where the mesh changed, values can "
                 "land in the wrong place")])
     planned: bpy.props.BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    # light-occlusion journal decision 64: Run after a paint in Edit Mode: only the selected faces' pixels (_painted)
+    faces: bpy.props.BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
 
     @classmethod
     def poll(cls, context):
         if not _available(cls):
             return False
-        return (context.mode == 'OBJECT' and store._state['refreshed'] is not None and bool(bpy.data.filepath)
+        mode_ok = context.mode == 'OBJECT' or (context.mode == 'EDIT_MESH' and _painted['faces'] is not None)
+        return (mode_ok and store._state['refreshed'] is not None and bool(bpy.data.filepath)
                 and _apply_run['gen'] is None and not store.running())
+
+    def _faces(self):
+        return _painted['faces'] if self.faces else None
 
     def _materials(self, context):
         """(materials, objects) to apply, or None (reported)."""
@@ -2434,6 +2575,8 @@ class FSS_OT_AOApply(bpy.types.Operator):
             print('AO Apply:', line)
         self.report({'WARNING'} if (extra or any(r.get('error') for r in reports)) else {'INFO'},
                     f'AO Apply: {len(reports)} texture set(s)' + (f'; {extra}' if extra else ''))
+        if self.faces:  # decision 64: done with the painted faces
+            _painted['faces'] = None
 
     def execute(self, context):
         """In one go (scripts and tests; a layer baked for another mesh as `outdated` says, Skip Object by default);
@@ -2448,8 +2591,10 @@ class FSS_OT_AOApply(bpy.types.Operator):
         preview.cancel_copy('an Apply started')  # light-occlusion journal Session 40: one copy at a time
         got = got or self._materials(context)
         if got is None:
+            if self.faces:
+                _painted['faces'] = None
             return {'CANCELLED'}
-        self._done(context, apply_mod.apply(context, *got, outdated=self.outdated))
+        self._done(context, apply_mod.apply(context, *got, outdated=self.outdated, faces=self._faces()))
         return {'FINISHED'}
 
     def invoke(self, context, event):
@@ -2462,8 +2607,12 @@ class FSS_OT_AOApply(bpy.types.Operator):
         preview.cancel_copy('an Apply started')  # light-occlusion journal Session 40: one copy at a time
         got = self._materials(context)
         if got is None:
+            if self.faces:
+                _painted['faces'] = None
             return {'CANCELLED'}
-        listed = apply_mod.outdated_layers(context, *got)
+        # decision 64: Run's Apply of the painted faces asks nothing (a layer baked for an older mesh is skipped, as
+        # Apply but Skip)
+        listed = apply_mod.outdated_layers(context, *got) if not self.faces else None
         if listed:
             _apply_plan.update(got=got, listed=listed)
             context.window_manager.popup_menu(_outdated_dialog, title='Apply: Layers Baked for an Older Mesh',
@@ -2478,8 +2627,8 @@ class FSS_OT_AOApply(bpy.types.Operator):
         st.applying, st.apply_set, st.apply_sets, st.apply_factor = True, 0, len(got[0]), 0.0
         st.apply_material, st.apply_what, st.apply_elapsed = got[0][0].name, 'Starting', 0.0
         # bpy.context, not the invoke's context, which is not valid after invoke returns
-        _apply_run.update(gen=apply_mod.apply_steps(bpy.context, *got, outdated=self.outdated), cancel=False,
-                          t0=time.time())
+        _apply_run.update(gen=apply_mod.apply_steps(bpy.context, *got, outdated=self.outdated, faces=self._faces()),
+                          cancel=False, t0=time.time())
         wm = context.window_manager
         self._timer = wm.event_timer_add(0.02, window=context.window)
         wm.modal_handler_add(self)
@@ -3141,8 +3290,16 @@ class FSS_PT_AORun(bpy.types.Panel):
         rows += [(store.core.CHANNEL_NAMES[g], f'bake_{g}', f'apply_{g}', ch_changed[g])
                  for g in store.core.CHANNEL_GROUPS]
         changed = set()
+        edit = context.mode == 'EDIT_MESH'  # light-occlusion journal decision 64: Run paints the selected faces
         for name, bake_prop, apply_prop, stale in rows:
-            grid.prop(s, bake_prop, text=f'{name} Bake Selected ({n})')
+            if not edit:
+                grid.prop(s, bake_prop, text=f'{name} Bake Selected ({n})')
+            elif bake_prop == 'curvature':  # not painted: the bake's tick greyed, kept for Object Mode
+                cell = grid.row(align=True)
+                cell.enabled = False
+                cell.prop(s, bake_prop, text=f'{name} Bake: Object Mode')
+            else:  # Session 56: the paint's own tick in place of the bake's
+                grid.prop(s, bake_prop.replace('bake_', 'paint_'), text=f'{name} Paint Selected Faces')
             cell = grid.row(align=True)
             cell.alert = bool(stale) and getattr(s, apply_prop)
             cell.prop(s, apply_prop, text=f'Apply {name} to Texture ({n} objs, {sets})')
@@ -3155,14 +3312,24 @@ class FSS_PT_AORun(bpy.types.Panel):
                 if s.apply_occlusion != 'AO':  # the Preview's M and B, set here too
                     for prop in ('preview_lo_level', 'preview_lo_contrast', 'preview_lo_pivot', 'preview_lo_base'):
                         cell.prop(s, prop)
+            if edit and bake_prop == 'bake_albedo':  # Session 56: the albedo's alpha painted on its own tick
+                grid.prop(s, 'paint_alpha', text='Alpha Paint Selected Faces')
+                cell = grid.row(align=True)
+                cell.enabled = False
+                cell.label(text='Apply Alpha: with Apply Albedo (Alpha on)')
         for g in store.core.LO_GROUPS:  # light-occlusion journal decision 16; decision 39: LO through the Occlusion
             name = store.core.LO_NAMES[g]
-            grid.prop(s, f'bake_{g}', text=f'{name} Bake Selected ({n})')
+            if edit:  # decision 64: not painted
+                cell = grid.row(align=True)
+                cell.enabled = False
+                cell.prop(s, f'bake_{g}', text=f'{name} Bake: Object Mode')
+            else:
+                grid.prop(s, f'bake_{g}', text=f'{name} Bake Selected ({n})')
             cell = grid.row(align=True)
             cell.enabled = False
             cell.label(text=(f"{name}: with Apply AO's Occlusion" if g == 'lo'
                              else f'Apply {name}: not yet (Preview only)'))
-        if s.bake_lo or s.bake_gi:  # the LO and GI settings (decision 16, P17)
+        if (s.bake_lo or s.bake_gi) and not edit:  # the LO and GI settings (decision 16, P17)
             col = layout.column(align=True)
             row = col.row(align=True)
             row.label(text='Bounce Surfaces')
@@ -3188,8 +3355,15 @@ class FSS_PT_AORun(bpy.types.Panel):
             if s.baker != 'CYCLES':
                 col.label(text='LO and GI bake with Cycles', icon='INFO')
         vc_on, cv_on = False, []
+        for g in paint_mod.paint_groups(s) if edit else ():  # decision 64: the Custom value only, its mode
+            row = layout.row(align=True)
+            row.label(text=paint_mod.NAMES[g])
+            row.prop(s, f'cv_{g}_mode', expand=True)
+            cv_on.append(g)
         for bake_prop, g in (('bake_ao', 'ao'), ('bake_albedo', 'albedo'), ('bake_rough', 'rough'),
                              ('bake_metal', 'metal'), ('bake_emis', 'emis')):  # decisions 88, 95: the sources
+            if edit:
+                break
             if getattr(s, bake_prop):
                 row = layout.row(align=True)
                 if g in store.CV_GROUPS:  # decision 99: Material, Vertex Color or Custom
@@ -3210,24 +3384,27 @@ class FSS_PT_AORun(bpy.types.Panel):
             layout.row(align=True).prop(s, 'vc_attribute', expand=True)
         if cv_on:  # decision 99: the active object's own values
             _draw_custom_values(layout, context, cv_on)
-        fp = fetch_problems(context)  # decision 93: the masters into the vertex colour
-        row = layout.row(align=True)
-        for what in apply_mod.FETCH:
-            sub = row.row(align=True)
-            sub.enabled = not fp[what]
-            sub.operator('fss.ao_fetch_vertex_color', text=f'Fetch {apply_mod.FETCH_NAMES[what]}').what = what
-        whys = sorted({w for w in fp.values() if w})
-        if whys:
-            layout.label(text='Fetch: ' + '; '.join(whys), icon='INFO')
-        if _fetch_report:
-            _lines(layout.column(align=True), '\n'.join(_fetch_report), 'INFO')
-        if changed:  # decisions 73 and 85
+        if not edit:  # decision 93: the masters into the vertex colour (Object Mode; not drawn in Edit Mode)
+            fp = fetch_problems(context)
+            row = layout.row(align=True)
+            for what in apply_mod.FETCH:
+                sub = row.row(align=True)
+                sub.enabled = not fp[what]
+                sub.operator('fss.ao_fetch_vertex_color', text=f'Fetch {apply_mod.FETCH_NAMES[what]}').what = what
+            whys = sorted({w for w in fp.values() if w})
+            if whys:
+                layout.label(text='Fetch: ' + '; '.join(whys), icon='INFO')
+            if _fetch_report:
+                _lines(layout.column(align=True), '\n'.join(_fetch_report), 'INFO')
+        if changed and not edit:  # decisions 73 and 85 (decision 64: in Edit Mode such a layer is skipped)
             layout.label(text=f'{len(changed)} mesh changed since its bake: applied anyway', icon='ERROR')
-        problems = run_problems(context)
+        blocking = problems = run_problems(context)
+        if edit:  # Session 56: the paint runs; only the Apply is skipped, said here
+            problems = problems + [f'Apply will be skipped: {line}' for line in apply_problems(context)]
         row = layout.row()
         row.scale_y = 1.4
-        row.enabled = not problems
-        row.operator('fss.ao_run', icon='PLAY')
+        row.enabled = not blocking
+        row.operator('fss.ao_run', icon='PLAY', **({'text': 'Run: Paint Selected Faces'} if edit else {}))
         for line in problems[:4]:
             layout.label(text=line, icon='INFO')
         if len(problems) > 4:
@@ -3554,6 +3731,7 @@ def _on_load_post(*_args):
         read_index_on_open()
     except AttributeError:
         pass
+    subscribe_mode()  # decision 64, Session 56: a file load clears the message bus subscriptions
 
 
 CLASSES = (FSS_AOBakeSettings, FSS_AOMeshSettings, FSS_AOOccluderRef, FSS_AOObjectSettings, FSS_AOApplySettings,
@@ -3574,6 +3752,7 @@ def register():
     bpy.types.WindowManager.fss_ao_bake_state = bpy.props.PointerProperty(type=FSS_AOBakeState)
     if _on_load_post not in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.append(_on_load_post)
+    subscribe_mode()  # decision 64, Session 56: the paint ticks cleared at every entry into Edit Mode
     for handlers in (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post, bpy.app.handlers.load_post):
         if _forget_highlight_objects not in handlers:
             handlers.append(_forget_highlight_objects)
@@ -3590,6 +3769,7 @@ def unregister():
         _highlight_handle = None
     _highlight.update(names=frozenset(), key=None, batch=None, objs=None)
     bpy.types.UI_MT_button_context_menu.remove(_detected_menu)
+    bpy.msgbus.clear_by_owner(_mode_owner)
     if _on_load_post in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(_on_load_post)
     for handlers in (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post, bpy.app.handlers.load_post):
