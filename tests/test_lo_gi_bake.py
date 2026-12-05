@@ -638,20 +638,25 @@ def test_left_out():
     tb.refresh()
     assert store._state['excluded'].get('DECAL') == store.DECAL, store._state['excluded']
     assert 'DECAL' not in store._state['by_object']
+    # undenoised, so the texels under the decal are independent samples: the noise of their mean is measured from them
+    raw = {'FSS_LO_BAKE_NO_DENOISE': '1'}
     decal.hide_set(True)
-    _m, base = floor_mean()
-    _m, base2 = floor_mean({'FSS_AO_BAKE_SEED_OFFSET': 1})
+    _m, base = floor_mean(raw)
+    _m, base2 = floor_mean({**raw, 'FSS_AO_BAKE_SEED_OFFSET': 1})
     decal.hide_set(False)
-    _m, with_d = floor_mean()
+    _m, with_d = floor_mean(raw)
     P, ins = base['P'], base['inside']
     under = ins & (np.abs(P[..., 0]) < 0.08) & (np.abs(P[..., 1]) < 0.08)
     near = ins & (np.maximum(np.abs(P[..., 0]), np.abs(P[..., 1])) > 0.12) & (
         np.maximum(np.abs(P[..., 0]), np.abs(P[..., 1])) < 0.25)
     du = abs(float(with_d['lo'][under].mean()) - float(base['lo'][under].mean()))
     nu = abs(float(base2['lo'][under].mean()) - float(base['lo'][under].mean()))
+    # the noise of a difference of two bakes' means under the decal: the two seeds' texel differences' spread over
+    # the root of their count (one seed difference alone, nu, can land near 0 and made `du < nu` a coin toss)
+    sigma = float(np.std(base2['lo'][under] - base['lo'][under])) / np.sqrt(int(under.sum()))
     rg = lambda r: float((tint(r['gi'])[near][:, 0] - tint(r['gi'])[near][:, 1]).mean())  # noqa: E731
     t_base, t_base2, t_dec = rg(base), rg(base2), rg(with_d)
-    assert du < nu, (du, nu)
+    assert du < 3 * sigma, (du, sigma, nu)
     assert t_dec - t_base > 10 * abs(t_base2 - t_base) and t_dec > 0, (t_base, t_base2, t_dec)
     folder = store.bake_folder()
     stem = core.safe_stem('object', 'DECAL')
@@ -669,7 +674,8 @@ def test_left_out():
     decal.hide_set(False)
     s.bake_ao, s.bake_lo, s.bake_gi, s.lo_samples = False, True, True, 1024
     del ceil
-    FOUND['5 decal'] = (f"LO under the decal ({int(under.sum())} texels) |d| {du:.2e} against two seeds {nu:.2e}; "
+    FOUND['5 decal'] = (f"LO under the decal ({int(under.sum())} texels, undenoised) |d| {du:.2e} against 3 sigma "
+                        f"{3 * sigma:.2e} of the mean (two seeds {nu:.2e}); "
                         f"tint R - G next to it {t_dec:.4f} (without {t_base:.4f}, another seed {t_base2:.4f}); no "
                         f"file of the decal's stem; Refresh: '{store.DECAL}'; the floor's AO with and without it "
                         f"differs by {ao_d} steps")
