@@ -129,7 +129,7 @@ def register():
     bpy.types.Material.msfs_detail_uv_scale = bpy.props.FloatProperty(
         name=MSFS2024_MaterialProperties.DETAILUVSCALE.property_name(),
         min=0.01,
-        max=100.0,
+        max=1000.0,  # FSS: Asobo's 100 is a UI limit only (the glTF schema has none); dense masks such as LCD subpixels need more
         default=MSFS2024_MaterialProperties.DETAILUVSCALE.default_value(),
         update=MSFS2024_MaterialPropUpdate.update_detail_uv,
         precision=3
