@@ -9,11 +9,14 @@ minimum factor (uv_marks.density) x the island's visibility (decisions 82 and 11
 factor, moved towards lo by the island's facing (hi = lo + facing x (top - lo)): an island facing the cameras can reach
 the top of the object's range, one facing away stays at its minimum. An island the artist set by hand (the face attribute
 uv_marks.OVERRIDE_KEY, the highest value of its faces) has lo = hi = target density x that multiplier: no marks, visibility
-or facing, and t does not move it. One t holds for the whole set (decision 156, replacing the search of 113): 1, the
+or facing, and t does not move it. Visibility never takes an island so low that its thinnest face is under
+MIN_FACE_TEXELS on the texture at the bottom of its range (decision 160): its factor rises to what that face needs,
+at most to 1.0. One t holds for the whole set (decision 156, replacing the search of 113): 1, the
 top of every range; islands outside the texture then go into its free space (uv_fill.repair); with some still outside,
 0, the bottom of every range, repaired again; still outside: overflow, the islands left lying beyond the right edge
 (decision 112: nothing is squeezed). With Keep Pinned Islands (decision 157) an island with a pinned UV keeps its UVs and
-the others are packed around it. When written, the layout moves as one block to the
+the others are packed around it. Then each island with a face that holds no texel centre moves by less than a texel to
+where the most of its faces hold one (decision 161, align_to_texels). When written, the layout moves as one block to the
 scene's corner (decision 123, aligned_to_corner); k, the gaps and the densities are measured before that and do not
 change, and a layout that does not fit then spills past the edges opposite that corner.
 
@@ -52,6 +55,15 @@ FACE_AREA_MIN_CM2 = 1e-6  # world-space face area in cm^2 at or below which a fa
 # no gap in the distribution above it; leaving out the faces with such triangles takes Cockpit_STD from k 2.51 to
 # 1.16, wider thresholds (1e-3 and 0.1 px^2) to no less
 UV_TRI_AREA_MIN_PX2 = 1e-6
+# Decision 160: an island's density is raised until its thinnest face is this many texels thick on the texture, never
+# above its density at visibility 1.0. 0 switches the floor off (the rule before it, for the locked test values)
+MIN_FACE_TEXELS = 1.0
+# Decision 161: after placement an island moves by less than a texel, in steps of 1 / ALIGN_STEPS texel in x and y, so
+# that as many of its faces as can hold a texel centre. 0 switches it off
+ALIGN_STEPS = 8
+ALIGN_HEADROOM = 0.5 * MARGIN_EXTRA  # px: a moved island keeps the margin and this (float32 UVs round)
+ALIGN_TRIES = 4  # moves tried per island before it stays where it was
+SURE_CENTRE = math.sqrt(2.0)  # px: a triangle holding a disk this wide holds a texel centre wherever it lies
 
 
 def next_pow2(x):
@@ -162,6 +174,38 @@ def box_pairs(lo, hi, pad=0.0):
     a = np.concatenate(ia)
     b = np.concatenate(ib)
     return np.minimum(a, b), np.maximum(a, b)
+
+
+def centre_rows(T):
+    """The rows of texel centres (y = j + 0.5) that 2D triangles (n, 3, 2) in pixels span, and each triangle's span on
+    its rows: (triangle of each row, left x, right x). Exact, edges included."""
+    n = len(T)
+    y = T[:, :, 1]
+    j0 = np.ceil(y.min(1) - 0.5) if n else np.zeros(0)
+    count = np.maximum(np.floor(y.max(1) - 0.5) - j0 + 1, 0).astype(np.int64) if n else np.zeros(0, np.int64)
+    total = int(count.sum())
+    ti = np.repeat(np.arange(n), count)
+    row_y = j0[ti] + (np.arange(total) - np.repeat(np.cumsum(count) - count, count)) + 0.5
+    xl = np.full(total, np.inf)
+    xr = np.full(total, -np.inf)
+    for e in range(3):
+        a, b = T[ti, e], T[ti, (e + 1) % 3]
+        dy = b[:, 1] - a[:, 1]
+        on = (np.minimum(a[:, 1], b[:, 1]) <= row_y) & (row_y <= np.maximum(a[:, 1], b[:, 1])) & (dy != 0.0)
+        slope = np.divide(b[:, 0] - a[:, 0], dy, out=np.zeros_like(dy), where=dy != 0.0)
+        x = a[:, 0] + (row_y - a[:, 1]) * slope
+        xl = np.where(on, np.minimum(xl, x), xl)
+        xr = np.where(on, np.maximum(xr, x), xr)
+    return ti, xl, xr
+
+
+def texel_centres_hit(T, dx=0.0):
+    """Per 2D triangle (n, 3, 2) in pixels, moved by dx in x: True where a texel centre (i + 0.5, j + 0.5) lies inside
+    it or on its edge (decision 161)."""
+    ti, xl, xr = centre_rows(T)
+    out = np.zeros(len(T), bool)
+    out[ti[np.ceil(xl + dx - 0.5) <= np.floor(xr + dx - 0.5)]] = True
+    return out
 
 
 def _grouped(ids, n):
@@ -293,13 +337,13 @@ class MeshData:
     def face_uv_areas(self):
         return np.bincount(self.TP, weights=tri_area(self.UV[self.TL]), minlength=self.nf)
 
-    def uv_zero_faces(self, matrix_world, size, cm2_per_bu2):
-        """Per face: True where a triangle has 3D area (above FACE_AREA_MIN_CM2) but no UV area, a needle in UV
-        (decision 118): at most UV_TRI_AREA_MIN_PX2 on a texture of `size` px, or a line, at most FLAT_RATIO x its
-        longest UV edge squared (the islands' rule). A triangle without 3D area is the geometry's fault (Find Faces
-        Without Area); re-unwrapping does not give it UV area. Nor does a triangle that is a line in 3D too (at most
-        FLAT_RATIO x its longest 3D edge squared): an n-gon with a vertex on a straight edge triangulates into one, it
-        covers no pixel and its UVs are right (decision 153)."""
+    def tri_flags(self, matrix_world, size, cm2_per_bu2):
+        """Per triangle: (has 3D area, is a needle in UV, thickness in px). Has 3D area: above FACE_AREA_MIN_CM2 and
+        not a line in 3D (at most FLAT_RATIO x its longest 3D edge squared: an n-gon with a vertex on a straight edge
+        triangulates into one, it covers no pixel and its UVs are right, decision 153). A needle in UV (decision 118):
+        at most UV_TRI_AREA_MIN_PX2 on a texture of `size` px, or a line, at most FLAT_RATIO x its longest UV edge
+        squared (the islands' rule). Thickness on that texture as the UVs sit now: 2 x UV area / longest UV edge
+        (decision 160)."""
         T = self.UV[self.TL] * size
         a_uv = tri_area(T)
         edge2 = np.max([((T[:, (i + 1) % 3] - T[:, i]) ** 2).sum(1) for i in range(3)], axis=0)
@@ -307,12 +351,29 @@ class MeshData:
         M = np.array(matrix_world, dtype=np.float64)
         P = (self.CO @ M[:3, :3].T + M[:3, 3])[self.tri_verts]
         edge3 = np.max([((P[:, (i + 1) % 3] - P[:, i]) ** 2).sum(1) for i in range(3)], axis=0) * cm2_per_bu2
+        with_3d = (a3 > FACE_AREA_MIN_CM2) & (a3 > FLAT_RATIO * edge3)
         # near zero: also a line whose float32 UVs were rotated (a packed needle is a few 1e-3 px wide, not 0)
-        tri = (a3 > FACE_AREA_MIN_CM2) & (a3 > FLAT_RATIO * edge3) & (
-            (a_uv <= UV_TRI_AREA_MIN_PX2) | (a_uv <= FLAT_RATIO * edge2))
+        needle = (a_uv <= UV_TRI_AREA_MIN_PX2) | (a_uv <= FLAT_RATIO * edge2)
+        return with_3d, needle, 2.0 * a_uv / np.maximum(np.sqrt(edge2), 1e-30)
+
+    def uv_zero_faces(self, matrix_world, size, cm2_per_bu2, flags=None):
+        """Per face: True where a triangle has 3D area but no UV area, a needle in UV (decision 118, tri_flags). A
+        triangle without 3D area is the geometry's fault (Find Faces Without Area); re-unwrapping does not give it UV
+        area."""
+        with_3d, needle, _thick = flags if flags is not None else self.tri_flags(matrix_world, size, cm2_per_bu2)
         faces = np.zeros(self.nf, bool)
-        faces[self.TP[tri]] = True
+        faces[self.TP[with_3d & needle]] = True
         return faces
+
+    def face_thickness(self, flags):
+        """Per face: how thick it is on the texture as the UVs sit now, in px: the thickest of its triangles that have
+        3D area and are no needle (decision 160; one thin triangle of an n-gon's fan does not make the face thin); NaN
+        where none of its triangles counts."""
+        with_3d, needle, thick = flags
+        counted = with_3d & ~needle
+        face = np.full(self.nf, -np.inf)
+        np.maximum.at(face, self.TP[counted], thick[counted])
+        return np.where(np.isfinite(face), face, np.nan)
 
     def island_uv_extent(self, faces, isl, size):
         """Per island of a face subset: UV area in px^2 and UV bounding-box diagonal in px on a texture of `size`."""
@@ -550,6 +611,9 @@ class TextureSet:
         overrides = []  # per part and island: the multiplier set by hand, 0 for none
         pinned = []  # per part and island: a UV of it is pinned
         override_mixed = []  # per part and island: its faces do not all have that value
+        thins = []  # per part and island: its thinnest face in px as the UVs sit now (decision 160)
+        raised_parts = []  # per part and island: the visibility factor the thinnest face raised it to, 0 for none
+        self.tri_counted_parts = []  # per part, per triangle of its mesh: has 3D area and is no needle
         n_isl = 0
         for pi, (md, users, faces) in enumerate(parts):
             isl, bl, bl_isl = part_islands(md, faces)
@@ -564,7 +628,17 @@ class TextureSet:
             Mw = np.array(users[0].matrix_world, dtype=np.float64)
             Wc = (md.CO @ Mw[:3, :3].T + Mw[:3, 3])[md.LV[lsel]] * bu_cm
             p_3d = _bbox_diag(Wc, isl[loc[md.loop_face[lsel]]], ni)
-            uv_zero.append(np.bincount(isl, weights=md.uv_zero_faces(Mw, self.size, cm2)[faces], minlength=ni) > 0)
+            flags = md.tri_flags(Mw, self.size, cm2)
+            uv_zero.append(np.bincount(isl, weights=md.uv_zero_faces(Mw, self.size, cm2, flags)[faces], minlength=ni) > 0)
+            self.tri_counted_parts.append(flags[0] & ~flags[1])  # per triangle of the mesh: counts for texel centres
+            # the thinnest face of each island as the UVs sit now, in px (decision 160); inf: no face counts
+            face_thick = md.face_thickness(flags)[faces]
+            thin = np.full(ni, np.inf)
+            counted = np.isfinite(face_thick)
+            np.minimum.at(thin, isl[counted], face_thick[counted])
+            thins.append(thin)
+            # islands the floor does not apply to: no UV area, no 3D area, collapsed (as set below for the whole set)
+            no_floor = without_uv_area(uv_a, p_uv) | ~np.isfinite(thin) | (thin <= 0.0)
             pins = np.zeros(md.nl, bool)
             if len(md.uv_layer.pin):  # the pin layer exists only once something was pinned
                 md.uv_layer.pin.foreach_get('value', pins)
@@ -618,19 +692,32 @@ class TextureSet:
                 (flo, fhi), _source = uv_marks.density(u, scene)
                 use = uv_marks.uses_visibility(u)  # users of one mesh can differ
                 u_vis, u_facing = (vis, facing) if use else (np.ones(ni), np.ones(ni))
-                lo = target * flo * material_factor * u_vis
-                hi = lo + u_facing * target * (fhi - flo) * material_factor * u_vis
+                cur_u = np.sqrt(uv_a / np.maximum(a3, 1e-30))
+                # decision 160: the visibility factor at which the bottom of the range makes the thinnest face
+                # MIN_FACE_TEXELS thick (thickness grows with the density), never above 1.0 and never below the
+                # visibility itself; an island set by hand keeps its value (below)
+                used = u_vis
+                if MIN_FACE_TEXELS > 0.0:
+                    bottom = target * flo * material_factor  # the bottom of the range at visibility 1.0
+                    diag_q = p_uv / np.maximum(p_3d, 1e-30) / np.maximum(cur_u, 1e-30)
+                    skip = no_floor | (a3 <= 1e-12) | (diag_q > COLLAPSE_Q) | (bottom <= 0.0)
+                    need_f = MIN_FACE_TEXELS * cur_u / np.where(skip, 1.0, thin) / max(bottom, 1e-30)
+                    used = np.where(skip, u_vis, np.maximum(u_vis, np.minimum(1.0, need_f)))
+                lo = target * flo * material_factor * used
+                hi = lo + u_facing * target * (fhi - flo) * material_factor * used
                 lo = np.where(override > 0.0, target * override, lo)
                 hi = np.where(override > 0.0, target * override, hi)
-                need = lo / np.maximum(np.sqrt(uv_a / np.maximum(a3, 1e-30)), 1e-30)
-                row = (need, a3, lo, hi)
+                raised = (used > u_vis * (1.0 + 1e-9)) & (override <= 0.0)
+                need = lo / np.maximum(cur_u, 1e-30)
+                row = (need, a3, lo, hi, np.where(raised, used, 0.0))
                 if best is None:
                     best = first = row
                 else:
                     take = need > best[0]
                     best = tuple(np.where(take, r1, r0) for r0, r1 in zip(best, row))
                     self.linked_range_differs += int((np.abs(need - first[0]) > 1e-6 * first[0]).sum())
-            _need, a3, lo, hi = best
+            _need, a3, lo, hi, raised_to = best
+            raised_parts.append(raised_to)
             direction = uv_marks.direction(users[0])[0]
             for k in range(ni):
                 rows.append((pi, uv_a[k], a3[k], lo[k], hi[k], direction, p_uv[k], p_3d[k]))
@@ -651,6 +738,9 @@ class TextureSet:
         self.facing = np.concatenate(facings) if facings else np.zeros(0)
         self.override = np.concatenate(overrides) if overrides else np.zeros(0)
         self.override_mixed = np.concatenate(override_mixed) if override_mixed else np.zeros(0, bool)
+        self.thin_px = np.concatenate(thins) if thins else np.zeros(0)  # thinnest face now, px; inf: none counts
+        self.raised_to = np.concatenate(raised_parts) if raised_parts else np.zeros(0)  # decision 160, 0: not raised
+        self.raised = self.raised_to > 0.0
         self.fill_density = np.where(self.override > 0.0, self.lo, self.lo / max(scene_low, 1e-12))
         self.dirs = np.array([r[5] for r in rows])
         self.cur = np.sqrt(self.a_uv / np.maximum(self.a3, 1e-30))  # px/cm as the UVs sit on the texture
@@ -741,12 +831,14 @@ class TextureSet:
         # triangles: the source meshes' own triangulation (a concave or folded UV n-gon has a different area under
         # another triangulation), mapped to the layout's loops
         tl_all, ti_all, bl_t, bl_i = [], [], [], []
+        self.fmask_tri = []  # per part: the mesh's triangles that belong to the set
         off = 0
         for pi, lsel in enumerate(self.loop_src):
             md, _users, faces = self.parts[pi]
             fm = np.zeros(md.nf, bool)
             fm[faces] = True
             tm = fm[md.TP]
+            self.fmask_tri.append(tm)
             tl_all.append(np.searchsorted(lsel, md.TL[tm]) + off)
             fi = np.full(md.nf, -1, np.int64)
             fi[faces] = self.face_isl[pi]
@@ -759,6 +851,10 @@ class TextureSet:
             off += len(lsel)
         self.TLt = np.concatenate(tl_all)
         self.tri_isl = np.concatenate(ti_all)
+        self.tri_face = self.loop_face_t[self.TLt[:, 0]]  # the layout's face of each triangle
+        # per triangle: has 3D area and is no needle, so its face counts for texel centres (decision 161)
+        self.tri_counted = np.concatenate([counted[self.fmask_tri[pi]] for pi, counted in
+                                           enumerate(self.tri_counted_parts)]) if self.parts else np.zeros(0, bool)
         self.seg_loops = np.concatenate(bl_t) if bl_t else np.zeros((0, 2), np.int64)
         self.seg_isl = np.concatenate(bl_i) if bl_i else np.zeros(0, np.int64)
         if self.fixed.any() and self.overflow_at is not None:
@@ -1110,6 +1206,150 @@ def _search_scale(ts, run, fits, packs):
     return good, len(packs), 'scaled'
 
 
+def _face_hits(ts, T, tri):
+    """Per face of the layout: a texel centre lies in one of the triangles `tri` (indices) of layout triangles T."""
+    hit = np.zeros(len(ts.face_island), bool)
+    hit[ts.tri_face[tri[texel_centres_hit(T[tri])]]] = True
+    return hit
+
+
+def _gap_offenders(ts, Q, moved):
+    """Per island: named in a gap below the margin + ALIGN_HEADROOM or an overlap, among the islands of `moved` and
+    their neighbours (layout_metrics on those only)."""
+    px = ts.px(Q)
+    laid = ~ts.off
+    lo = np.full((ts.n, 2), np.inf)
+    hi = np.full((ts.n, 2), -np.inf)
+    np.minimum.at(lo, ts.loop_isl, px)
+    np.maximum.at(hi, ts.loop_isl, px)
+    ids = np.flatnonzero(laid)
+    a, b = box_pairs(lo[ids], hi[ids], pad=0.5 * ts.margin_px + 1.0)
+    a, b = ids[a], ids[b]
+    near = moved[a] | moved[b]
+    subset = moved.copy()
+    subset[a[near]] = True
+    subset[b[near]] = True
+    kt = subset[ts.tri_isl]
+    ks = subset[ts.seg_isl]
+    _m, offenders = layout_metrics(px[ts.TLt][kt], ts.tri_isl[kt], px[ts.seg_loops][ks], ts.seg_isl[ks], ts.n,
+                                   ts.margin_px + ALIGN_HEADROOM + GAP_TOL)
+    found = np.zeros(ts.n, bool)
+    found[list(offenders)] = True
+    return found
+
+
+def align_to_texels(ts, res):
+    """Decision 161: each island of the chosen layout with a face that holds no texel centre moves by less than a texel
+    (steps of 1 / ALIGN_STEPS texel, -1/2 to just under +1/2 in x and y) to where the most of its faces hold one; ties:
+    the smallest move. Its density does not change. Not moved: kept pinned islands, islands left out or left outside,
+    a move that would take an island inside the area out of it, and an island that would then come closer than the
+    margin + ALIGN_HEADROOM to another or overlap it (layout_metrics): its next best move that does not go the same
+    way, at most ALIGN_TRIES moves, else it stays where it was. Faces count when a triangle has 3D area and is no
+    needle (tri_flags). Returns res with the UVs moved and the counts."""
+    px = ts.px(res['Q'])
+    T = px[ts.TLt]
+    laid = ~ts.off
+    counted = ts.tri_counted & laid[ts.tri_isl]
+    nf = len(ts.face_island)
+    face_counted = np.bincount(ts.tri_face[counted], minlength=nf) > 0
+    # a triangle holding a disk SURE_CENTRE wide holds a centre wherever it lies: its face needs no search
+    perimeter = sum(np.linalg.norm(T[:, (i + 1) % 3] - T[:, i], axis=1) for i in range(3))
+    sure = counted & (4.0 * tri_area(T) >= SURE_CENTRE * perimeter + 1e-9)
+    face_sure = np.bincount(ts.tri_face[sure], minlength=nf) > 0
+    open_tri = np.flatnonzero(counted & ~face_sure[ts.tri_face])
+    hit0 = face_sure | _face_hits(ts, T, open_tri)
+    missing0 = face_counted & ~hit0
+    stats = {'texel_faces': int(face_counted.sum()), 'texel_faces_before': int(missing0.sum()),
+             'texel_faces_after': int(missing0.sum()), 'texel_shifted': 0, 'texel_kept_for_margin': 0}
+    steps = int(ALIGN_STEPS)
+    outside = res.get('outside_isl')
+    movable = laid & ~ts.fixed & (np.ones(ts.n, bool) if outside is None else ~outside)
+    cand = np.zeros(ts.n, bool)
+    cand[ts.face_island[missing0]] = True
+    cand &= movable
+    if steps <= 0 or not cand.any():
+        return dict(res, **stats)
+    ids = np.flatnonzero(cand)
+    local = np.full(ts.n, -1, np.int64)
+    local[ids] = np.arange(len(ids))
+    tri = open_tri[cand[ts.tri_isl[open_tri]]]
+    grid = (np.arange(steps) - steps // 2) / steps
+    shifts = np.array([(dx, dy) for dy in grid for dx in grid])
+    # a move must keep an island that lies inside the area inside it
+    lo = np.full((ts.n, 2), np.inf)
+    hi = np.full((ts.n, 2), -np.inf)
+    np.minimum.at(lo, ts.loop_isl, px)
+    np.maximum.at(hi, ts.loop_isl, px)
+    eps = 1e-6
+    inside = ((lo >= -eps) & (hi <= ts.area_px + eps)).all(1)[ids]
+    score = np.zeros((len(ids), len(shifts)))
+    tri_face = ts.tri_face[tri]
+    for gy, dy in enumerate(grid):  # the rows once per step in y, the steps in x on their spans
+        ti, xl, xr = centre_rows(T[tri] + np.array([0.0, dy]))
+        for gx, dx in enumerate(grid):
+            s = gy * steps + gx
+            face_hit = np.zeros(nf, bool)
+            face_hit[tri_face[ti[np.ceil(xl + dx - 0.5) <= np.floor(xr + dx - 0.5)]]] = True
+            score[:, s] = np.bincount(local[ts.face_island[np.flatnonzero(face_hit)]], minlength=len(ids))
+            d = shifts[s]
+            stays = ((lo[ids] + d >= -eps) & (hi[ids] + d <= ts.area_px + eps)).all(1)
+            score[~stays & inside, s] = -1.0
+    zero = int(np.flatnonzero((shifts == 0.0).all(1))[0])
+    # per island its moves best first: the most faces; between equal counts the smallest move (a move is under 0.71 px,
+    # so it never outweighs a face). Every move ranked above no move gains a face
+    order = np.argsort(-(score - 0.5 * np.hypot(shifts[:, 0], shifts[:, 1])[None]), axis=1, kind='stable')
+    rank = np.argsort(order, axis=1)  # per island and move: its place in the island's order
+    alive = rank < rank[:, zero][:, None]  # the moves that gain a face
+    tried = np.zeros(len(ids), np.int64)
+    choice = np.full(len(ids), zero)
+    changed = order[:, 0] != zero
+    choice[changed] = order[changed, 0]
+    Q = res['Q'].copy()
+    for _round in range(ALIGN_TRIES):
+        if not changed.any():
+            break
+        lc = np.zeros(ts.n, bool)
+        lc[ids[changed]] = True
+        loops = lc[ts.loop_isl]
+        Q[loops] = res['Q'][loops] + shifts[choice[local[ts.loop_isl[loops]]]] / ts.size
+        # an island that came closer than the margin to another, or overlaps one: its next best move, or none
+        bad = np.flatnonzero(changed & _gap_offenders(ts, Q, lc)[ids])
+        changed[:] = False
+        tried[bad] += 1
+        for i in bad.tolist():  # the next best move that does not go the failed move's way (dot product above 0)
+            alive[i] &= shifts @ shifts[choice[i]] <= 0.0
+            left = order[i][alive[i][order[i]]]
+            choice[i] = left[0] if len(left) and tried[i] < ALIGN_TRIES else zero
+        lc[:] = False
+        lc[ids[bad]] = True
+        loops = lc[ts.loop_isl]
+        Q[loops] = res['Q'][loops] + shifts[choice[local[ts.loop_isl[loops]]]] / ts.size
+        changed[bad[choice[bad] != zero]] = True
+    else:
+        if changed.any():  # still too close after the last try: back where it was
+            choice[changed] = zero
+    gone = choice == zero
+    back = np.zeros(ts.n, bool)
+    back[ids[gone]] = True
+    Q[back[ts.loop_isl]] = res['Q'][back[ts.loop_isl]]
+    moved = np.zeros(ts.n, bool)
+    moved[ids[~gone]] = True
+    while moved.any():  # an island put back can be too close to a neighbour's move: measured once over all moves
+        bad = moved & _gap_offenders(ts, Q, moved)
+        if not bad.any():
+            break
+        Q[bad[ts.loop_isl]] = res['Q'][bad[ts.loop_isl]]
+        moved &= ~bad
+    kept = int(((order[:, 0] != zero) & ~moved[ids]).sum())
+    hit = face_sure | _face_hits(ts, ts.px(Q)[ts.TLt], open_tri)
+    stats.update(texel_faces_after=int((face_counted & ~hit).sum()), texel_shifted=int(moved.sum()),
+                 texel_kept_for_margin=kept)
+    out = dict(res, Q=Q, **stats)
+    if not res.get('outside'):  # as search does: with islands left outside, k stays the whole layout's
+        out['k'], out['ext'] = ts._extent(Q)
+    return out
+
+
 def pack_set(ts, progress=None):
     """The search of decision 156, then the measure of the chosen layout. The raster keeps the gap by construction, so
     there is one round (Blender's Pack Islands needed proxy islands and an AABB fallback). Returns (chosen pack, mode,
@@ -1125,6 +1365,9 @@ def pack_set(ts, progress=None):
         pinned_violations, pinned_overlaps = base['margin_violations'], base['overlap_tri_pairs']
     res, packs, mode = search(ts, progress)
     if progress is not None:
+        progress('Moving small islands onto texel centres', PROGRESS_MEASURE)
+    res = align_to_texels(ts, res)
+    if progress is not None:
         progress('Measuring the layout', PROGRESS_MEASURE)
     row, _offenders = evaluate(ts, res)
     row.update(mode=mode, packs=packs, scale_fill=ts.scale_fill, scale=ts.scale,
@@ -1134,7 +1377,10 @@ def pack_set(ts, progress=None):
                pinned_aside=int(ts.aside.sum()), area=list(ts.area),
                overflow_at=None if ts.overflow_at is None else ts.overflow_at.tolist(),
                pinned_conflicts=int(pinned_violations + pinned_overlaps), fallbacks=ts.fallbacks,
-               straightened_islands=int(((ts.base != 0.0) & ~ts.aligned).sum()), priority=ts.priority, priority_groups=ts.groups)
+               straightened_islands=int(((ts.base != 0.0) & ~ts.aligned).sum()), priority=ts.priority, priority_groups=ts.groups,
+               texel_faces=res['texel_faces'], texel_faces_before=res['texel_faces_before'],
+               texel_faces_after=res['texel_faces_after'], texel_shifted=res['texel_shifted'],
+               texel_kept_for_margin=res['texel_kept_for_margin'])
     return res, mode, row
 
 
@@ -1318,7 +1564,8 @@ def object_islands(obj, scene, view_layer):
                          'factor': float(ts.vis[k]), 'low': float(ts.lo[k]), 'high': float(ts.hi[k]),
                          'now': float(ts.cur[k]), 'seen': None if seen is None else float(seen[k]), 'status': status,
                          'facing': None if no_facing else float(ts.facing[k]),
-                         'override': float(ts.override[k]), 'override_mixed': bool(ts.override_mixed[k])})
+                         'override': float(ts.override[k]), 'override_mixed': bool(ts.override_mixed[k]),
+                         'raised': float(ts.raised_to[k])})
     return rows, users, stale
 
 
@@ -1387,6 +1634,8 @@ def _run(material, write, progress=None, vis_cache=None):
             'no_facing_meshes': len(set(ts.no_facing_meshes)),
             'linked_users_range_differs': ts.linked_range_differs, 'quarter': ts.quarter,
             'upright_islands': int(ts.upright.sum()),
+            'raised_islands': int((ts.raised & ~ts.off & ~ts.fixed).sum()),
+            'raised_objects': ts.objects_of(ts.raised & ~ts.off & ~ts.fixed),
         })
         if write:
             if progress is not None:
@@ -1556,6 +1805,14 @@ def _set_block(r, selected=None):
                         f"{'at the overflow position' if r.get('overflow_at') else 'beyond the right edge'} "
                         f"({r['outside_area_pct']:.1f} % of the {'target area' if has_area(r) else 'texture'}'s area)"
                         if r['outside_islands'] else ''))
+    if r.get('raised_islands'):
+        lines.append(f"  Raised above their visibility so that the thinnest face is {MIN_FACE_TEXELS:g} px thick (at most "
+                     f"to x1.00): {r['raised_islands']} island(s) of {_names(r['raised_objects'])}")
+    if r.get('texel_faces_before'):
+        lines.append(f"  Faces without a texel centre: {r['texel_faces_before']} of {r['texel_faces']} as placed, "
+                     f"{r['texel_faces_after']} after {r['texel_shifted']} island(s) moved by less than a texel"
+                     + (f"; {r['texel_kept_for_margin']} left in place for the margin" if r.get('texel_kept_for_margin')
+                        else ''))
     if r.get('corner', 'BOTTOM_LEFT') != 'BOTTOM_LEFT':
         lines.append(f"  Layout moved to the corner {uv_marks.corner_label(r['corner'])}")
     if r['zero_area_islands']:

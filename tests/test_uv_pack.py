@@ -2337,7 +2337,227 @@ def test_partly_seen():
     print("PASS: test_partly_seen (1 whole island, 0.75 and 0.25 biased, 0.5 the seen share, 0 only seen whole; the minimum holds; the list and Pack follow)")
 
 
+def strip_obj(name, m, uv_pts, xyz_scale=0.01):
+    """One island: a row of quads sharing their edges. uv_pts: the lower corners then the upper corners in texture
+    pixels of a 256 texture (UV = px / 256); 3D: the same points x xyz_scale metres in the XY plane."""
+    n = len(uv_pts) // 2
+    verts = [(x * xyz_scale, y * xyz_scale, 0.0) for x, y in uv_pts]
+    me = bpy.data.meshes.new(name)
+    me.from_pydata(verts, [], [(i, i + 1, n + i + 1, n + i) for i in range(n - 1)])
+    layer = me.uv_layers.new(name='UVMap')
+    lv = np.zeros(len(me.loops), np.int64)
+    me.loops.foreach_get('vertex_index', lv)
+    layer.data.foreach_set('uv', (np.array(uv_pts, np.float64) / 256.0)[lv].ravel())
+    me.materials.append(m)
+    return quad_obj(name, None, mesh=me)
+
+
+def centre_faces_brute(q_px, face_tris):
+    """How many faces hold a texel centre: every lattice point (i + .5, j + .5) of each triangle's box tested by the
+    signs of its edges (independent of uv_pack.texel_centres_hit). q_px: loop positions; face_tris: per face its
+    triangles as loop index triples."""
+    count = 0
+    for tris in face_tris:
+        found = False
+        for tri in tris:
+            t = q_px[list(tri)]
+            lo, hi = t.min(0), t.max(0)
+            for x in np.arange(math.ceil(lo[0] - 0.5), math.floor(hi[0] - 0.5) + 1) + 0.5:
+                for y in np.arange(math.ceil(lo[1] - 0.5), math.floor(hi[1] - 0.5) + 1) + 0.5:
+                    d = [(t[(i + 1) % 3, 0] - t[i, 0]) * (y - t[i, 1]) - (t[(i + 1) % 3, 1] - t[i, 1]) * (x - t[i, 0])
+                         for i in range(3)]
+                    if min(d) >= -1e-9 or max(d) <= 1e-9:
+                        found = True
+        count += found
+    return count
+
+
+def face_tris_of(obj):
+    me = obj.data
+    me.calc_loop_triangles()
+    tris = {}
+    for lt in me.loop_triangles:
+        tris.setdefault(lt.polygon_index, []).append(tuple(lt.loops))
+    return [tris[i] for i in range(len(me.polygons))]
+
+
+def test_thin_face_floor():
+    """Decision 160: low visibility never makes an island's thinnest face thinner than 1 texel at the bottom of its
+    range; the floor stops at visibility 1.0, an island set by hand keeps its value, MIN_FACE_TEXELS = 0 is the old rule."""
+    reset(1.0, 1.0)
+    m = mat('THIN')  # 4096, target 20.48 px/cm
+    # three islands of one object (UV = 3D x 0.1): 10 x 0.1 cm, 10 x 0.02 cm and 10 x 10 cm; one 10 x 0.02 cm set by hand
+    rects = [(0, 0, 0.1, 0.001), (0, 0.01, 0.1, 0.0002), (0, 0.02, 0.1, 0.1)]
+    quad_obj('THIN', rects, mats=[m] * 3)
+    hand = quad_obj('THIN_HAND', [(0, 0.2, 0.1, 0.0002)], mats=[m])
+    uv_marks.set_face_overrides(hand.data, np.array([0]), 0.05)
+    folder = Path(tempfile.mkdtemp(prefix='fss_thin_'))
+    bpy.ops.wm.save_as_mainfile(filepath=str(folder / 'thin.blend'))
+    m = bpy.data.materials['THIN']
+    scene = bpy.context.scene
+    view_layer = bpy.context.view_layer
+
+    def stand_in(user, uv_name=None, vis_path=None, use_cache=True):
+        n = len(user.data.polygons)
+        return {'stale': False, 'face_scores': np.full(n, 0.2, np.float32),
+                'orig_areas': np.array([p.area for p in user.data.polygons], np.float32), 'vis_omega': None,
+                'unocc_omega': None, 'object_score': 0.2, 'island_values': {}, 'face_facing': None,
+                'island_percentile': 1.0, 'ambient': 0.1}
+
+    def texture_set():
+        parts, _conflicts = uv_pack.gather(view_layer, m)
+        ts = uv_pack.TextureSet(m, parts, scene, {})
+        by_part = {p[1][0].name: i for i, p in enumerate(parts)}
+        isl = {name: ts.face_isl[i] for name, i in by_part.items()}
+        return ts, [isl['THIN'][0], isl['THIN'][1], isl['THIN'][2], isl['THIN_HAND'][0]]
+
+    real = visibility_core.get_object_visibility
+    visibility_core.get_object_visibility = stand_in
+    try:
+        target = uv_marks.target_density(scene)  # 20.48 as a float32
+        ts, (a, b, c, h) = texture_set()
+        assert np.allclose(ts.vis[[a, b, c]], 0.2), ts.vis
+        # a: 0.1 cm thick needs 10 px/cm, x0.49 of the target; b: 0.02 cm would need x2.44, stops at x1.00
+        # thinnest face 2 x area / longest edge of a triangle: 0.4096 px now (at 4.096 px/cm)
+        assert abs(ts.thin_px[a] - 0.4096) < 1e-3 and abs(ts.cur[a] - 4.096) < 1e-6, (ts.thin_px[a], ts.cur[a])
+        assert abs(ts.lo[a] - 4.096 / ts.thin_px[a]) < 1e-6 and abs(ts.lo[a] - 10.0) < 2e-3, ts.lo[a]
+        assert abs(ts.raised_to[a] - ts.lo[a] / target) < 1e-9, (ts.lo[a], ts.raised_to[a])
+        assert abs(ts.lo[b] - target) < 1e-6 and ts.raised_to[b] == 1.0, (ts.lo[b], ts.raised_to[b])
+        assert abs(ts.lo[c] - 0.2 * target) < 1e-6 and not ts.raised[c], ts.lo[c]  # thick enough at x0.20
+        assert abs(ts.lo[h] - 0.05 * target) < 1e-6 and not ts.raised[h], ts.lo[h]  # set by hand: final
+        # the heatmap reads the same range
+        values = uv_pack.face_densities([bpy.data.objects['THIN']], scene, view_layer)['THIN'][0]
+        assert abs(values[0] - ts.lo[a]) < 1e-6 and abs(values[1] - target) < 1e-6, values
+        r = uv_pack.pack(m)
+        assert ok(r) and r['raised_islands'] == 2, r
+        report = chr(10).join(uv_pack._set_block(r))
+        assert 'Raised above their visibility so that the thinnest face is 1 px thick' in report and '2 island(s) of THIN' in report, report
+        q = uvs(bpy.data.objects['THIN']).reshape(-1, 4, 2) * 4096
+        d = [quad_density(q[0], 10, 0.1), quad_density(q[1], 10, 0.02), quad_density(q[2], 10, 10)]
+        thick = [min(np.linalg.norm(p[1] - p[0]), np.linalg.norm(p[2] - p[1])) for p in q]
+        assert abs(d[0] - 10.0) < 3e-3 and thick[0] >= 1.0 - 1e-4, (d, thick)  # 1 texel thick
+        assert abs(d[1] - target) < 1e-3 * target and thick[1] < 1.0, (d, thick)  # at most visibility 1.0
+        assert abs(d[2] - 0.2 * target) < 1e-3, d
+        qh = uvs(bpy.data.objects['THIN_HAND']).reshape(-1, 4, 2) * 4096
+        assert abs(quad_density(qh[0], 10, 0.02) - 0.05 * target) < 1e-3, quad_density(qh[0], 10, 0.02)
+        # The switch off: the old rule
+        uv_pack.MIN_FACE_TEXELS = 0.0
+        try:
+            ts, (a, b, c, h) = texture_set()
+            assert np.allclose(ts.lo[[a, b, c]], 0.2 * target) and not ts.raised.any(), ts.lo
+            assert abs(ts.lo[h] - 0.05 * target) < 1e-6
+        finally:
+            uv_pack.MIN_FACE_TEXELS = 1.0
+    finally:
+        visibility_core.get_object_visibility = real
+    print(f"PASS: test_thin_face_floor (0.1 cm face at visibility 0.2 raised to {d[0]:.2f} px/cm, {thick[0]:.3f} px "
+          f"thick; 0.02 cm stops at {d[1]:.2f} px/cm, x1.00; a thick island and one set by hand unchanged; switch off: "
+          "the old densities)")
+
+
+def test_texel_alignment():
+    """Decision 161: an island with faces between texel centres moves by less than a texel so that its faces hold one;
+    the smallest move between equal counts, the margin kept (else the next best move), the density unchanged, kept
+    pinned islands not moved; ALIGN_STEPS = 0 moves nothing; after Pack the count agrees with a brute-force count."""
+    reset()
+    m = mat('ALIGN', size=256, margin=2)
+    m.fss_uv_keep_pinned = True
+    # a strip of four quads, 1 x 0.5 px each, y 10.7 to 11.2: no row of centres (10.5, 11.5) inside
+    strip = strip_obj('STRIP', m, [(10 + i, 10.7) for i in range(5)] + [(10 + i, 11.2) for i in range(5)])
+    # the same strip pinned (Keep Pinned Islands on: kept), far from it
+    pinned = strip_obj('PINNED', m, [(100 + i, 100.7) for i in range(5)] + [(100 + i, 101.2) for i in range(5)])
+    me = pinned.data
+    me.attributes.new(name='.pn.' + me.uv_layers.active.name, type='BOOLEAN', domain='CORNER')
+    me.uv_layers.active.pin.foreach_set('value', np.ones(len(me.loops), bool))
+    view_layer = bpy.context.view_layer
+    scene = bpy.context.scene
+
+    def aligned(steps=8):
+        parts, _conflicts = uv_pack.gather(view_layer, m)
+        ts = uv_pack.TextureSet(m, parts, scene, {})
+        ts.build_layout()
+        Q = ts.uv0 - ts.origin
+        k, ext = ts._extent(Q)
+        res = {'Q': Q, 'k': k, 'ext': ext, 'outside': 0, 'outside_isl': None, 't': 1.0}
+        old = uv_pack.ALIGN_STEPS
+        uv_pack.ALIGN_STEPS = steps
+        try:
+            out = uv_pack.align_to_texels(ts, res)
+        finally:
+            uv_pack.ALIGN_STEPS = old
+        moves = {}
+        for pi, (_md, users, _faces) in enumerate(parts):
+            loops = ts.part_of[ts.loop_isl] == pi
+            delta = (out['Q'][loops] - Q[loops]) * 256
+            assert np.allclose(delta, delta[0], atol=1e-9), "a move is a translation of the whole island"
+            moves[users[0].name] = tuple(np.round(delta[0], 6))
+        return out, moves, ts
+
+    out, moves, ts = aligned()
+    assert moves['STRIP'] == (0.0, -0.25) and moves['PINNED'] == (0.0, 0.0), moves
+    assert out['texel_faces'] == 8 and out['texel_faces_before'] == 8 and out['texel_faces_after'] == 4, out
+    assert out['texel_shifted'] == 1 and out['texel_kept_for_margin'] == 0, out
+    # switched off: nothing moves, the counts stay
+    out, moves, _ts = aligned(0)
+    assert moves['STRIP'] == (0.0, 0.0) and out['texel_faces_after'] == 8, (moves, out)
+    # a square 2.1 px below the strip (margin 2): the moves down break the margin, the strip goes up 3/8 instead
+    below = strip_obj('BELOW', m, [(10, 2.6), (14, 2.6), (10, 8.6), (14, 8.6)])
+    out, moves, ts = aligned()
+    assert moves['STRIP'] == (0.0, 0.375) and moves['BELOW'] == (0.0, 0.0), moves
+    assert out['texel_faces_after'] == 4, out
+    px = ts.px(out['Q'])
+    kt = ~ts.off[ts.tri_isl]
+    ks = ~ts.off[ts.seg_isl]
+    metrics, _offenders = uv_pack.layout_metrics(px[ts.TLt][kt], ts.tri_isl[kt], px[ts.seg_loops][ks], ts.seg_isl[ks],
+                                                 ts.n, 2)
+    assert metrics['margin_violations'] == 0 and metrics['overlap_tri_pairs'] == 0 and metrics['min_gap_px'] >= 2.0, metrics
+    for name in ('BELOW', 'PINNED', 'STRIP'):
+        bpy.data.objects.remove(bpy.data.objects[name])
+
+    # Pack: rings of thin walls (16 quads, 0.5 px thick, 3 px across); the count after the move agrees with a brute
+    # force count of the written UVs, the margin holds, the density is as asked
+    reset(target=2.0)
+    m = mat('RINGS', size=1024, margin=4)
+    uv_pack.MIN_FACE_TEXELS = 0.0  # the walls stay thin: this tests the move alone
+    try:
+        rings = []
+        for k in range(6):
+            angles = np.linspace(0.0, 2 * math.pi, 17)[:-1] + 0.1 * k
+            inner = [(0.75 * math.cos(t), 0.75 * math.sin(t)) for t in angles]
+            outer = [(1.0 * math.cos(t), 1.0 * math.sin(t)) for t in angles]
+            verts = [(x * 0.01 + 0.05 * k, y * 0.01, 0.0) for x, y in inner + outer]  # radius 0.75 to 1 cm
+            me = bpy.data.meshes.new(f'RING{k}')
+            me.from_pydata(verts, [], [(i, (i + 1) % 16, 16 + (i + 1) % 16, 16 + i) for i in range(16)])
+            layer = me.uv_layers.new(name='UVMap')
+            lv = np.zeros(len(me.loops), np.int64)
+            me.loops.foreach_get('vertex_index', lv)
+            layer.data.foreach_set('uv', (np.array(verts)[:, :2] * 0.1)[lv].ravel())
+            me.materials.append(m)
+            rings.append(quad_obj(f'RING{k}', None, mesh=me))
+        r = uv_pack.pack(m)
+        assert ok(r) and (r['min_gap_px'] is None or r['min_gap_px'] >= 4.0), r
+        assert r['texel_faces'] == 96 and r['texel_faces_before'] > 0 and r['texel_shifted'] > 0, r
+        assert r['texel_faces_after'] < r['texel_faces_before'], r
+        brute = sum(16 - centre_faces_brute(uvs(o) * 1024, face_tris_of(o)) for o in rings)
+        assert brute == r['texel_faces_after'], (brute, r['texel_faces_after'])
+        report = chr(10).join(uv_pack._set_block(r))
+        assert f"Faces without a texel centre: {r['texel_faces_before']} of 96 as placed" in report, report
+        for o in rings:  # 2 px/cm: the wall area 16 x 0.25 x ... measured over the ring
+            q = uvs(o) * 1024
+            area_px = sum(uv_pack.tri_area(q[list(t)][None])[0] for tris in face_tris_of(o) for t in tris)
+            area_cm2 = sum(p.area for p in o.data.polygons) * 1e4
+            assert abs(math.sqrt(area_px / area_cm2) - 2.0) < 2e-4 * 2.0, math.sqrt(area_px / area_cm2)
+    finally:
+        uv_pack.MIN_FACE_TEXELS = 1.0
+    print(f"PASS: test_texel_alignment (strip moved 0, -1/4 px, 8 faces without a centre to 4; with a square below, "
+          f"+3/8 px and the 2 px margin kept; pinned not moved; off: nothing; 6 rings packed: "
+          f"{r['texel_faces_before']} of 96 faces without a centre to {r['texel_faces_after']} after "
+          f"{r['texel_shifted']} moved, brute force agrees, smallest gap {r['min_gap_px']})")
+
+
 def main():
+    test_thin_face_floor()
+    test_texel_alignment()
     test_pack_progress()
     test_partly_seen()
     test_island_list()

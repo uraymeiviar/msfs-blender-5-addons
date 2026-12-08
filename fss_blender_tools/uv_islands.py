@@ -57,6 +57,7 @@ class FSS_UvIslandRow(bpy.types.PropertyGroup):
     ticked: bpy.props.BoolProperty(name='Tick', description='Set and Clear below act on the ticked islands')
     override: bpy.props.FloatProperty()  # the multiplier set by hand, 0 for none
     override_mixed: bpy.props.BoolProperty()  # the island's faces do not all have that multiplier
+    raised: bpy.props.FloatProperty()  # the visibility factor its thinnest face raised it to (decision 160), 0 for none
 
 
 def _key(obj, scene):
@@ -121,6 +122,7 @@ def sync(obj, scene, view_layer, wm):
             item.status = row['status']
             item.override = row['override']
             item.override_mixed = row['override_mixed']
+            item.raised = row['raised']
             item.ticked = len(row['faces']) > 0 and int(row['faces'][0]) in ticked and can_override(item)
             if row['number'] == active:
                 index = position
@@ -457,7 +459,8 @@ def _draw_details(layout, row):
         labelled(details, 'Set by hand').label(text=f'x{row.override:.3f}: final for Pack')
     if row.override_mixed:
         details.label(text='Its faces have different values: the highest counts', icon='ERROR')
-    labelled(details, 'Visibility').label(text=f'x{row.factor:.2f}')
+    labelled(details, 'Visibility').label(text=f'x{row.factor:.2f}' + (f', x{row.raised:.2f} for its thinnest face'
+                                                                       if row.raised > 0.0 else ''))
     labelled(details, 'Seen').label(text='no data' if row.seen < 0 else f'{row.seen * 100:.0f} % of its surface')
     labelled(details, 'Facing').label(text='no data: top of the range' if row.facing < 0 else f'{row.facing:.2f}')
     if row.status not in NO_AREA:

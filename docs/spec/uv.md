@@ -287,11 +287,18 @@ its own and can be repeated, none requires another to have run (UV 7, 42). Artis
 - **Status:** implemented
 - **Requirement:** An island's density range is target density × the object's density range × the island's
   visibility value (UV-VIS-003), where visibility is never below 0.1 (also for never-seen islands) and is 1.0 without
-  data (UV-VIS-008). Islands scale continuously inside their range; there are no tiers.
+  data (UV-VIS-008). Islands scale continuously inside their range; there are no tiers. Visibility never makes the
+  island's thinnest face thinner than 1 texel at the bottom of its range: the visibility value rises to what that face
+  needs, at most to 1.0. A face's thickness is that of its thickest triangle, 2 × UV area / longest UV edge; triangles
+  without 3D area and needles (UV-PCK-013) do not count, nor do islands without UV or 3D area or collapsed ones. An
+  island set by hand keeps its value; Scale to Fill follows the raised range. The Packing Report counts the raised
+  islands; the Islands list shows the raised value.
 - **Data:** DAT-023, DAT-036
-- **Decision:** UV 74, 81, 108, 111, 113
-- **Test:** `tests/test_density_marks.py::test_visibility_floor`, `tests/test_uv_pack.py::test_exact_density`
-- **Code:** `uv_marks.py`, `uv_pack.py`
+- **Decision:** UV 74, 81, 108, 111, 113, 160
+- **Test:** `tests/test_density_marks.py::test_visibility_floor`, `tests/test_uv_pack.py::test_exact_density`,
+  `tests/test_uv_pack.py::test_thin_face_floor`
+- **Code:** `uv_marks.py`, `uv_pack.py` (`MIN_FACE_TEXELS`, `MeshData.face_thickness`), `uv_islands.py`
+- **Notes:** the panel's density chain (UV-DEN-005) does not show the raise; it reads the visibility data alone.
 
 ### UV-DEN-005: The density chain in the panel
 
@@ -503,6 +510,22 @@ its own and can be repeated, none requires another to have run (UV 7, 42). Artis
 - **Test:** `tests/test_uv_pack.py::test_layout_corner`, `tests/test_panels.py::test_layout`
 - **Code:** `uv_pack.py` (`aligned_to_corner`), `uv_marks.py` (`_PackingAdvanced`)
 - **Notes:** the most accurate corner for 16-bit UVs is not confirmed; the default stays until it is.
+
+### UV-PCK-017: Islands on texel centres
+
+- **Status:** implemented
+- **Requirement:** After placement, each island with a face that holds no texel centre (a point (i + 0.5, j + 0.5) in
+  pixels of the set's texture, inside the face or on its edge) moves by less than a texel, in steps of 1/8 texel from
+  -1/2 to +3/8 in x and y, to where the most of its faces hold one; between equal counts the smallest move. The
+  density does not change. A move must keep the island at least the margin (plus 0.05 px) from every other island and
+  inside the texture or Target Area when it was inside; otherwise the next best move that does not go the same way,
+  at most 4 moves, else the island stays. Kept pinned islands, islands left out (no UV area, set aside) and islands
+  left outside are not moved. Faces count as in UV-DEN-004. The layout corner (UV-PCK-016) moves by whole pixels and
+  keeps the centres. The Packing Report gives the faces without a centre before and after, the islands moved and those
+  left in place for the margin.
+- **Decision:** UV 161
+- **Test:** `tests/test_uv_pack.py::test_texel_alignment`
+- **Code:** `uv_pack.py` (`align_to_texels`, `texel_centres_hit`, `ALIGN_STEPS`)
 
 ### UV-PCK-020: Packing picked per material
 

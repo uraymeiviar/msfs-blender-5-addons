@@ -142,6 +142,7 @@ Based on Asobo's MSFS 2024 exporter 8.4.2 for Blender 5.2; FSS changes live in F
 | Visibility Scoring: artist cameras, Look Around or Fixed View, 2 to 10 animation steps, `.visibility` file, per-face sums, seen-face island values, floor 0.1 | implemented | UV 67, 72 to 74, 77 to 80, 82, 83, 86, 111 | UV-VIS-001 to UV-VIS-008 |
 | Density: scene target (px/cm), density freedom, multiplying density marks with presets, the chain shown live | implemented | UV 105, 106, 108, 109 | UV-DEN-001 to UV-DEN-005 |
 | Packing per texture set (panel UV Auto Packing; Blender's Pack Islands with our scaling): density first, spill and needed size, one common position, square sizes 256 to 8192, margin in px, direction marks, Keep UVs, Check All, texture set list, also in the UV Editor | implemented | UV 100, 107, 110, 112 to 116, 119 to 121; material management journal, decision 26 (panel) | UV-PCK-001 to UV-PCK-015 |
+| Minimum density from the thinnest face (visibility never makes a face thinner than 1 texel, at most x1.00) and islands moved by less than a texel onto texel centres | implemented (0.183.0) | UV 160, 161 | UV-DEN-004, UV-PCK-017 |
 | Packing picked per material directly instead of through the object selection | wish (waits for artists' feedback) | UV journal Session 102, open item 2 | UV-PCK-020 |
 | Add to Layout: pack new islands into free space with the rest pinned | wish | UV journal Session 99 | UV-PCK-021 |
 | Ignore short needles in the checks | wish (waits for artists' feedback) | UV journal Session 100 | UV-PCK-022 |
