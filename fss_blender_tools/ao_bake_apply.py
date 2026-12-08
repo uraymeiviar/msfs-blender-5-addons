@@ -493,29 +493,46 @@ class PreviewTarget:
         return 'memory'
 
 
-def channel_problem(folder, stem, entry, kind, material, ev):
+def _hashes(ev):
+    """(mesh_hash, topo_hash) of an evaluated mesh, computed once (bake decision 117)."""
+    if '_hashes' not in ev:
+        ev['_hashes'] = (core.mesh_hash(ev), core.topo_hash(ev))
+    return ev['_hashes']
+
+
+def mesh_state(rec, ev, item, tris_rec=None):
+    """Bake decision 117: core.mesh_state of a layer's record against the mesh as Apply evaluates it now."""
+    mh, th = _hashes(ev)
+    return core.mesh_state(rec, mh, th, (item or {}).get('tris_now'), tris_rec)
+
+
+def channel_problem(folder, stem, entry, kind, material, ev, item=None):
     """Decision 82: why a master's channel is not applied to these faces ('' when it is): missing, or skipped for this
-    texture set (no Principled BSDF); 'mesh changed' when stale (decision 85: applied anyway, reported)."""
+    texture set (no Principled BSDF); 'mesh changed' when stale (decision 85: applied anyway, reported); 'shape
+    changed' (decision 117: the same triangles; copied, reported)."""
     c = ((entry or {}).get('channels') or {}).get(kind)
     _img, mp, npz = core.master_paths(folder, stem)
     if not c or not all(os.path.isfile(p) for p in core.channel_paths(folder, stem, kind) + [mp, npz]):
         return 'missing'
     if material.name in (c.get('skipped') or ()):
         return 'no Principled BSDF'
-    if c.get('mesh_hash') != core.mesh_hash(ev):
-        return 'mesh changed'
+    state = mesh_state(c, ev, item, (entry or {}).get('tris'))  # decision 117
+    if state != 'SAME':
+        return 'mesh changed' if state == 'MESH' else 'shape changed'
     return ''
 
 
-def lo_problem(folder, stem, entry, kind, ev):
+def lo_problem(folder, stem, entry, kind, ev, item=None):
     """Light-occlusion journal decision 16: why a master's LO or GI is not shown on these faces ('' when it is):
-    missing; 'mesh changed' when baked for another mesh (shown anyway, as a channel)."""
+    missing; 'mesh changed' when baked for another mesh (shown anyway, as a channel); 'shape changed' (bake decision
+    117: the same triangles)."""
     lay = (((entry or {}).get('lo') or {}).get('layers') or {}).get(kind)
     _img, mp, npz = core.master_paths(folder, stem, 'lo')
     if not lay or not all(os.path.isfile(p) for p in core.lo_paths(folder, stem, kind) + [mp, npz]):
         return 'missing'
-    if lay.get('mesh_hash') != core.mesh_hash(ev):
-        return 'mesh changed'
+    state = mesh_state(lay, ev, item, ((entry or {}).get('lo') or {}).get('tris'))  # decision 117
+    if state != 'SAME':
+        return 'mesh changed' if state == 'MESH' else 'shape changed'
     return ''
 
 
@@ -618,6 +635,20 @@ def copy_workers(threads):
 def _share(v):
     """A worker's progress: a float, or the C++ run's (a one-element array it writes)."""
     return float(v[0]) if isinstance(v, np.ndarray) else float(v)
+
+
+def _pad_key(steps, dist=None):
+    """Auto-bake decision 118: padding texels' priority keys between masters (fss_ao_copy_run's pend_step with
+    rule.touch): step x PAD_KEY + sub, sub a touched texel's distance to its face in 1 / PAD_KEY px (at most
+    PAD_KEY - 2), PAD_KEY - 1 for the others. The smaller key wins: the smaller step, at step 1 a touched texel before
+    another master's untouched one, the nearer face of two touching. dist: (n,) the distance, -1 where not touched
+    (None: none touched, the rule before decision 118)."""
+    K = core.native_copy().PAD_KEY
+    key = np.asarray(steps).astype(np.int64) * K + (K - 1)
+    if dist is not None:
+        t = dist >= 0
+        key[t] += np.minimum(K - 2, np.floor(dist[t] * K)).astype(np.int64) - (K - 1)
+    return key.astype(np.int32)
 
 
 def _quantize(values):
@@ -840,7 +871,7 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
     white_m = np.zeros((H, W), bool) if kind == 'lo' else None  # light-occlusion journal decision 49
     owner = np.zeros((H, W), np.uint16) if in_memory and len(stems) < 65535 else None  # decision 55
     cover = np.zeros((H, W), bool)
-    pad_step = np.full((H, W), 1 << 30, np.int32)
+    pad_step = np.full((H, W), np.iinfo(np.int32).max, np.int32)  # the padding's priority keys (_pad_key)
     alpha = chan and target.alpha  # decision 111: the albedo's alpha too, where a master has it
     if alpha:
         comps = comps + core.CHANNEL_EXTRA[kind]
@@ -922,8 +953,11 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
                 aid, rec = core.layer_source(folder, stem, entry, kind)
                 if aid:
                     src, entry = core.layout_stem(stem, aid), rec
-            why = (lo_problem(folder, stem, entry, kind, ev) if lo
-                   else channel_problem(folder, src, entry, kind, material, ev))
+            why = (lo_problem(folder, stem, entry, kind, ev, item) if lo
+                   else channel_problem(folder, src, entry, kind, material, ev, item))
+            if why == 'shape changed':  # bake decision 117: the same triangles: copied, re-bake recommended
+                ops.append(('append_new', 'shape_changed', item['name']))
+                why = ''
             if why == 'mesh changed' and outdated == 'KEEP':  # decision 57: the texture's pixels kept
                 ops.append(('append_new', 'kept_outdated', item['name']))
                 mine, why = False, ''
@@ -953,11 +987,13 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
                 why = (core.REBAKE if unreadable else 'missing' if entry is None or not there
                        else 'no curvature baked')
                 ops.append(('append', 'white', (item['name'], why, int(len(np.unique(ev['poly'][tri_ids]))))))
-            elif entry.get('mesh_hash') != core.mesh_hash(ev) and outdated == 'KEEP' and not in_memory:
+            elif mesh_state(entry, ev, item) == 'MESH' and outdated == 'KEEP' and not in_memory:
                 ops.append(('append_new', 'kept_outdated', item['name']))  # decision 57: the texture's pixels kept
                 mine = False
-            elif entry.get('mesh_hash') != core.mesh_hash(ev):
+            elif mesh_state(entry, ev, item) == 'MESH':
                 ops.append(('append', 'mesh_changed', item['name']))
+            elif mesh_state(entry, ev, item) == 'SHAPE':  # bake decision 117: the same triangles: copied
+                ops.append(('append_new', 'shape_changed', item['name']))
         flatten = None
         baked_w = None
         if mine and usable:
@@ -1100,6 +1136,8 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
                         mesh, rule, cjob, errors)
                 except nat.StopCopy:
                     raise StopCopy() from None
+                if not rule.touch:  # the rule before decision 118: the steps, as keys
+                    pstep = _pad_key(pstep)
                 del keep, rule
                 ops.append(('copies', 'native', T_all))
                 ops.append(('add', 'stacked_px', int(counts[2])))
@@ -1138,8 +1176,9 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
                 vals = [_quantize(o_[inside]) for o_ in outs[:len(Qs)]]
                 padm = (owner_c < 0) & (steps > 0) & (steps <= pad) & (out >= 0)
                 jj, ii = np.nonzero(padm)
+                dist = info.get('touch_dist')  # decision 118
                 pend = (((jj + yb) * W + ii + x0, [_quantize(o_[jj, ii]) for o_ in outs],
-                         steps[jj, ii].astype(np.int32)) if len(jj) else None)
+                         _pad_key(steps[jj, ii], None if dist is None else dist[r][jj, ii])) if len(jj) else None)
                 ops.append(('band', yb, yb1, x0, w, inside, vals, len(outs) == len(Qs), pend))
                 del out, outs, owner_c, steps, count_c, padm
             ops.append(('append', 'copied', name))
@@ -1248,7 +1287,8 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
         stop_flag[0] = 1
         stop.set()
         pool.shutdown(wait=True, cancel_futures=True)  # the workers close their masters
-    # padding only where no face of the set lies (P47), the nearest island's first
+    # padding only where no face of the set covers the centre (P47), the nearest island's first (the smallest key:
+    # decision 118's touched texels before another master's step 1, the nearer of two touching faces)
     flat_cover, flat_step, flat_w = cover.ravel(), pad_step.ravel(), written.ravel()
     flat_qs = [q_.ravel() for q_ in Qs]
     flat_wa = written_a.ravel() if alpha else None
@@ -1271,7 +1311,7 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
         ids = np.where(white_m, np.maximum(owner.astype(np.int32) - 1, 0) if owner is not None else 0, -1).astype(
             np.int32)
         own, st = core.dilate_ids(ids, pad, threads=threads)
-        take = (own >= 0) & ~white_m & ~cover & (st > 0) & (st < pad_step)
+        take = (own >= 0) & ~white_m & ~cover & (st > 0) & (st < pad_step // core.native_copy().PAD_KEY)
         for q_ in Qs:
             q_[take] = fill
         written |= take
@@ -1309,7 +1349,8 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
             px=int(both.sum()), ao_alone_px=int((aoval & ~both).sum()), seconds=round(time.time() - t_c, 3),
             lo_white=list(lo_rep.get('lo_white', ())),
             lo_missing=[(n, why) for n, why, _f in lo_rep.get('white', ())],
-            lo_stale=list(lo_rep.get('mesh_changed', ())), lo_flat=list(lo_rep.get('lo_flat', ())),
+            lo_stale=list(lo_rep.get('mesh_changed', ())), lo_shape=list(lo_rep.get('shape_changed', ())),
+            lo_flat=list(lo_rep.get('lo_flat', ())),
             lo_seconds=lo_rep.get('seconds'))
         del lo_v, both, lo_t
     if chan:  # decision 82: the components into their columns of the target, the rest as it was
@@ -1459,12 +1500,11 @@ def outdated_layers(context, materials, objects=None):
                 aid, rec = core.layer_source(folder, stem, entry, g)
                 if rec is None:
                     continue
-                mh = ((rec.get('channels') or {}).get(g) or {}).get('mesh_hash') if g in core.CHANNEL_GROUPS else (
-                    rec.get('mesh_hash'))
-                if aid or mh != item['mesh_hash']:
+                sub = ((rec.get('channels') or {}).get(g) or {}) if g in core.CHANNEL_GROUPS else rec
+                if store.mesh_state(sub, item, rec.get('tris')) == 'MESH':  # decision 117: SHAPE copied, not asked
                     got.append(g)
             lay = (((entry or {}).get('lo') or {}).get('layers') or {}).get('lo')
-            if occ and lay and lay.get('mesh_hash') != item['mesh_hash']:
+            if occ and lay and store.mesh_state(lay, item, ((entry or {}).get('lo') or {}).get('tris')) == 'MESH':
                 got.append('lo')
             if got:
                 have = out.setdefault(item['name'], [])
@@ -1541,6 +1581,9 @@ def report_lines(rep):
         lines.append('  mesh changed since its bake, applied anyway: ' + ', '.join(rep['mesh_changed']))
     if rep.get('kept_outdated'):  # light-occlusion journal decision 57
         lines.append('  mesh changed since its bake, skipped: ' + ', '.join(rep['kept_outdated']))
+    if rep.get('shape_changed'):  # bake decision 117
+        lines.append('  shape changed since its bake (the same triangles), re-bake recommended: '
+                     + ', '.join(rep['shape_changed']))
     if rep['outdated']:
         lines.append('  surroundings changed, re-bake recommended: ' + ', '.join(rep['outdated']))
     for name, k, n, share, need in rep.get('narrow', ()):
@@ -1563,6 +1606,9 @@ def report_lines(rep):
             lines.append('  no LO, the AO alone: ' + ', '.join(f'{n} ({why})' for n, why in occ['lo_missing']))
         if occ['lo_stale']:
             lines.append('  LO: mesh changed since its bake, applied anyway: ' + ', '.join(occ['lo_stale']))
+        if occ.get('lo_shape'):  # bake decision 117
+            lines.append('  LO: shape changed since its bake (the same triangles), re-bake recommended: '
+                         + ', '.join(occ['lo_shape']))
         if occ['lo_flat']:
             lines.append('  LO flattened to its mean (Flatten LO): ' + ', '.join(occ['lo_flat']))
         if occ.get('lo_white'):  # decision 49

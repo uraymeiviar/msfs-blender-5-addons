@@ -37,11 +37,15 @@ repository's enabled). The light comes in through objects tagged Light Portal (t
    alone (left out by the AO's rule), over a floor whose AO is Self Only, darkens the floor's LO as an ordinary plane.
 15. decision 42 (test_bake_keeps_copies): an LO and GI bake drops only the baked sets' LO and GI copies and makes
    the Preview's copies as its last step, before it reports done and before Run's Apply.
+18. decision 67 (test_preview_memory): the Preview's memory: pictures made from the copies when shown, grey copies
+   one channel, a set without a master a tiny magenta picture (not copied), Preview Depth 8-bit, 16-bit and Float
+   (no copy; 8-bit shows within 3/255 of Float), Auto depth and Auto resolution, no copy in memory after Preview Off.
 16. decision 47 (test_lo_poses): the LO's own pose count (LO Poses), apart from the AO's, and its grade.
 17. decision 57 (test_new_layout): each layer its own layout: a bake for a changed mesh moves the layers it does
    not bake into an older layout (Mesh Changed, applied from there); baking them again deletes it.
-12. decision 37 (test_preview_kept): Preview Off keeps the copies in memory, so showing again copies nothing; a
-   setting the copy uses, a mesh edit, a Refresh, a bake and Update copy again.
+12. decision 37 (test_preview_kept): showing again copies nothing (decision 67: Preview Off drops the copies from
+   memory, the next preview reads them from the bake folder); a setting the copy uses, a mesh edit, a Refresh, a bake
+   and Update copy again.
 11. decision 36 (test_loss_scale): Loss Scale 50 % brightens the LO and bakes as the colours whose loss is halved with
    their hue kept, set by hand at 100 %, within the noise; 100 % adds no setting, another value is Settings Changed.
 14. Session 34 (test_apply_occlusion, finish lines 2 to 6): Apply AO with each Occlusion combination writes, on the
@@ -75,6 +79,7 @@ import test_ao_bake as tb  # noqa: E402  (the deployed add-ons purged, this repo
 from test_ao_bake import bpy, np, core, store, tags  # noqa: E402
 from fss_blender_tools import ao_bake_preview as preview  # noqa: E402
 from fss_blender_tools import ao_bake_apply as apply_mod  # noqa: E402
+from fss_blender_tools import ao_bake_preview_files as pfiles  # noqa: E402
 
 WORK = REPO_ROOT / 'tests' / '_work' / 'lo_gi_suite'
 _baker_arg = next((a[6:] for a in sys.argv[sys.argv.index('--') + 1:] if a.startswith('baker=')), '') \
@@ -715,7 +720,7 @@ def test_copies_poses():
     mv = plane('MV', grey, size=0.2, location=(4.0, 0, 0))
     plane('PLATE', grey, size=1.2, sv=0.5, location=(4.3, 0, -0.05))  # within the AO distance: MV moves against it
     plane('CEIL3', grey, size=0.4, location=(3.95, 0, 0.12))  # over MV at the start of its path
-    mv.fss_ao_bake.lo_flatten = 'OFF'  # decision 49: Auto would take a mover's LO as White (no LO bake)
+    mv.fss_ao_bake.lo_flatten = 'OFF'  # as baked (decision 73: the default)
     mv.keyframe_insert('location', frame=1)
     mv.location.x = 4.6
     mv.keyframe_insert('location', frame=50)
@@ -746,6 +751,15 @@ def test_copies_poses():
         spread = float(np.abs(Y[0] - Y[1])[ok].max())
         assert d <= 5e-4 and spread > 0.05, (combine, d, spread)
         seen[combine] = f'within {d:.1e} of the views\' {combine.lower()} (views differ up to {spread:.3f})'
+    # decision 74: a shared mesh's copies are baked in the highest LO Poses among them; the settings stay their own
+    c2.fss_ao_bake.lo_poses = 3
+    tb.refresh()
+    item_c = store._state['items'][store._state['by_object']['C1']]
+    counts = [len(c.get('lo_poses') or []) for c in item_c['copies']]
+    assert counts == [3, 3] and me_obj.fss_ao_bake.lo_poses == 0, (counts, me_obj.fss_ao_bake.lo_poses)
+    assert store.lo_pose_count_shared(me_obj, bpy.context.scene) == 3
+    c2.fss_ao_bake.lo_poses = 0
+    seen['shared'] = 'LO Poses 3 on C2 alone: both copies in 3 poses'
     # the mover: 5 LO poses (decision 47: its own LO Poses), Most Lit
     dump = WORK / 'copies_dump_mover'
     if dump.exists():
@@ -812,7 +826,8 @@ def test_staleness():
         seen.append(prop)
     p.data.vertices[0].co.z += 0.01
     p.data.update()
-    assert grades() == {'lo': 'MESH', 'gi': 'MESH'}, grades()
+    # bake decision 117: the same triangles, SHAPE (re-bake recommended; a bake of the stale ones takes it)
+    assert grades() == {'lo': 'SHAPE', 'gi': 'SHAPE'}, grades()
     s.lo_bounces = 3
     bake(['P'], scope='AUTO')
     assert grades() == {'lo': 'UP_TO_DATE', 'gi': 'UP_TO_DATE'}, grades()
@@ -831,7 +846,7 @@ def test_staleness():
     s.lo_density = '4'
     seen.append('lo_density 1/1 baked at the AO density')
     s.lo_bounces, s.lo_samples = 8, 1024
-    FOUND['7'] = (f"Settings Changed by each of {', '.join(seen)} and back up to date; Mesh Changed by a moved vertex; "
+    FOUND['7'] = (f"Settings Changed by each of {', '.join(seen)} and back up to date; Shape Changed by a moved vertex; "
                   f"Bake Selected: up to date")
     print(f"PASS: test_staleness ({time.time() - t0:.1f} s; {FOUND['7']})")
 
@@ -926,6 +941,7 @@ def test_preview():
     r = lo_read('PV')
     assert (r['W'], r['H']) == (68, 68) or abs(r['entry']['lo']['density'] - 256.0) < 1e-6, (r['W'], r['H'])
     s.preview_resolution = str(RES)
+    s.preview_depth = 'FLOAT'  # decision 67: the 16-bit values exactly
     colour = (0.6, 0.4, 0.3)
     group, ao_value = fake_apply_ao(bpy.data.materials['PV_M'], colour)  # Session 15: for Full Material
     work_files = {str(p.relative_to(WORK)): tb.file_hash(p) for p in sorted(WORK.glob('preview*/**/*'))
@@ -1203,6 +1219,7 @@ def test_preview_kept():
     s = bpy.context.scene.fss_ao_bake
     s.bake_ao, s.lo_samples = True, 64
     s.preview_resolution = str(RES)  # decision 55: the bake's last step stores its LO copy at this size
+    s.preview_depth = 'FLOAT'  # decision 67: the 16-bit values exactly
     bake(['KP'])
     calls = []
     real = apply_mod.apply_set_steps
@@ -1229,10 +1246,10 @@ def test_preview_kept():
         got, first = on('AO_LO_MIX')
         assert sorted(got) == ['ao'], got  # decision 55: the LO the bake's last step stored is read, not copied
         off()
-        assert {k[1] for k in preview._copies} == {'ao', 'lo'}, preview._copies.keys()
+        assert not preview._copies, preview._copies.keys()  # decision 67: Preview Off drops them from memory
         got, again = on()
         assert got == [] and np.array_equal(first, again), (got, float(np.abs(first - again).max()))
-        seen.append('off and on: no copy, the same pixels')
+        seen.append('off (no copy left in memory) and on: no copy (read from the bake folder), the same pixels')
         off()
         gn = bpy.data.node_groups.new('KP_GN', 'GeometryNodeTree')  # Session 37: a modifier evaluated again
         gn.interface.new_socket('Geometry', in_out='INPUT', socket_type='NodeSocketGeometry')
@@ -1328,6 +1345,7 @@ def test_bake_keeps_copies():
     s.bake_ao, s.lo_samples = True, 64
     bake(['KB1', 'KB2'])
     s.preview_resolution = str(RES)
+    s.preview_depth = 'FLOAT'  # decision 67: the 16-bit values exactly
     calls, events = [], []
     real_steps, real_bake_steps = apply_mod.apply_set_steps, preview.bake_steps
     real_apply = tb.ao_bake._start_queued_apply
@@ -1367,15 +1385,14 @@ def test_bake_keeps_copies():
         assert st['state'] == 'done' and all(r['status'] == 'baked' for r in st['results']), st['results']
         assert [r['name'] for r in st['results']] == ['KB1'], st['results']
         assert calls == [('KB_A', 'lo')], ('the step: the LO of the baked set, its AO kept', calls)
-        keys = set(preview._copies)
-        assert keys == set(before), (sorted(keys), sorted(before))
-        for key in keys:
-            same = preview._copies[key] is before[key]
-            assert same == (key != ('KB_A', 'lo', RES)), (key, same)
+        # decision 67: without a preview the step's copies are stored, not held in memory
+        assert not before and not preview._copies, (sorted(before), sorted(preview._copies))
+        rec = pfiles.read_record(pfiles.base_path(store.bake_folder(), 'KB_A', 'lo', RES))
+        assert rec is not None and rec['kind'] == 'lo', rec
         assert [e[0] for e in events] == ['copy', 'copied', 'apply'], events
         assert events[0][1] and events[1][1] and not events[2][1] and events[2][2] == ['KB1'], events
-        seen.append("an LO bake of KB1: its LO copy made by the bake (one copy), its AO and KB2's copies kept; the "
-                    "bake reported done after the step, then Run's Apply")
+        seen.append("an LO bake of KB1: its LO copy made by the bake (one copy) and stored, none held in memory "
+                    "(decision 67); the bake reported done after the step, then Run's Apply")
         calls.clear()
         tb.select(['KB1'])
         assert bpy.ops.fss.ao_preview() == {'FINISHED'}
@@ -1412,6 +1429,101 @@ def test_bake_keeps_copies():
     print(f"PASS: test_bake_keeps_copies ({time.time() - t0:.1f} s; {FOUND['42']})")
 
 
+def test_preview_memory():
+    """Light-occlusion journal decision 67: the Preview's memory. Its pictures are made from the copies when shown (no
+    float copy kept in the entries); a grey kind's copy is one channel; a set without a master of the layer is a TINY px
+    magenta picture and is not copied; Preview Depth 8-bit (a byte image), 16-bit (float, half on the GPU) and Float,
+    changed without a copy, the marks (magenta, the combination's flags) held at 8-bit: what the material shows at
+    8-bit within 3/255 of Float; Auto depth 8-bit with an 8-bit ORM PNG, else 16-bit; Preview Resolution Auto each set
+    at its Texture Size; Preview Off leaves no copy in memory."""
+    t0 = time.time()
+    RES = 512
+    blend = new_scene('preview_memory')
+    ma, mb = material('PM_A', (0.5, 0.5, 0.5), size=RES), material('PM_B', (0.6, 0.6, 0.6), size=RES)
+    plane('PM', ma, size=0.3, n=4)
+    plane('PM2', mb, size=0.3, n=4, location=(0.6, 0, 0))
+    tb.cube('PM_OCC', (0.05, 0.05, 0.05), material('PM_OCC_M', (0.5, 0.5, 0.5)), 0, size=0.05)
+    hemisphere()
+    save(blend)
+    s = bpy.context.scene.fss_ao_bake
+    s.bake_ao, s.lo_samples = True, 64
+    bake(['PM'])
+    calls = []
+    real = apply_mod.apply_set_steps
+
+    def counted(*a, **kw):
+        calls.append((a[1].name, kw.get('kind')))
+        return real(*a, **kw)
+
+    def image(m):
+        return bpy.data.images[preview.PREFIX + m]
+    faces_a, faces_b = tb.faces_mask('PM', RES, RES), tb.faces_mask('PM2', RES, RES)
+    apply_mod.apply_set_steps = counted
+    seen = []
+    orm = None
+    try:
+        s.preview_resolution, s.preview_depth, s.preview_layer = str(RES), 'FLOAT', 'AO_LO_MIX'
+        assert bpy.ops.fss.ao_preview_all() == {'FINISHED'}
+        assert sorted(calls) == [('PM_A', 'ao'), ('PM_A', 'lo')], ('only the set with masters copied', calls)
+        entry = preview._state['sets']['PM_B']
+        assert entry.get('tiny') and tuple(image('PM_B').size) == (preview.TINY,) * 2, (entry, image('PM_B').size)
+        assert all('images' not in e for e in preview._state['sets'].values()), 'a float copy kept in an entry'
+        lo_rows = preview._copies[('PM_A', 'lo', RES)]['rows']
+        assert lo_rows.shape == (RES, RES, 1) and preview._copies[('PM_A', 'ao', RES)]['rows'].shape[2] == 1, (
+            lo_rows.shape)
+        ref = bake_shown('PM', 'PM_A', RES)
+        mag = bake_shown('PM2', 'PM_B', RES)
+        assert np.abs(mag[faces_b] - np.array([1.0, 0.0, 1.0])).max() <= 1e-3, 'the tiny picture not magenta'
+        held = sum(c['rows'].nbytes for c in preview._copies.values()) / 2 ** 20
+        seen.append(f'Preview All: PM_B (no master) a {preview.TINY} px magenta picture, not copied; PM_A\'s AO and LO '
+                    f'copies one channel each ({held:.1f} MB)')
+        for depth, is_float, half in (('8', False, None), ('16', True, True), ('FLOAT', True, False)):
+            calls.clear()
+            s.preview_depth = depth  # made again from the copies
+            img = image('PM_A')
+            assert calls == [] and img.is_float == is_float, (depth, calls, img.is_float)
+            assert half is None or img.use_half_precision == half, (depth, img.use_half_precision)
+            got = bake_shown('PM', 'PM_A', RES)
+            d = float(np.abs(got[faces_a] - ref[faces_a]).max())
+            assert d <= 3.0 / 255.0, (depth, d * 255.0)
+            if depth == '8':
+                d8 = d
+                mag8 = bake_shown('PM2', 'PM_B', RES)
+                assert np.abs(mag8[faces_b] - np.array([1.0, 0.0, 1.0])).max() <= 1e-3, '8-bit: not magenta'
+        seen.append(f'Depth 8-bit (byte image), 16-bit (half on the GPU), Float: no copy; 8-bit shows within '
+                    f'{d8 * 255:.2f}/255 of Float, magenta held')
+        assert preview.set_depth(ma, 'AO_LO_MIX', 'AUTO') == '16', 'no ORM file: 16-bit'
+        orm = bpy.data.images.new('PM_ORM8', 8, 8)
+        orm.filepath_raw = str(WORK / 'pm_orm8.png')
+        orm.file_format = 'PNG'
+        orm.save()
+        setattr(ma, apply_mod.P_ORM, orm)
+        assert preview.set_depth(ma, 'AO_LO_MIX', 'AUTO') == '8' and preview.set_depth(ma, 'ALBEDO', 'AUTO') == '16'
+        calls.clear()
+        s.preview_depth = 'AUTO'
+        assert calls == [] and not image('PM_A').is_float and image('PM_B').is_float, 'Auto: PM_A 8-bit, PM_B 16'
+        seen.append('Auto depth: 8-bit with an 8-bit ORM PNG, 16-bit without one')
+        ma.fss_uv_texture_size = str(RES // 2)
+        calls.clear()
+        s.preview_resolution = 'AUTO'  # copied at once (a background Blender)
+        assert preview._state['size'] == 'AUTO' and tuple(image('PM_A').size) == (RES // 2,) * 2, image('PM_A').size
+        assert sorted(calls) == [('PM_A', 'ao'), ('PM_A', 'lo')], calls
+        assert set(preview._copies) == {('PM_A', 'ao', RES // 2), ('PM_A', 'lo', RES // 2)}, preview._copies.keys()
+        seen.append(f'Resolution Auto: PM_A at its Texture Size {RES // 2} px')
+        assert bpy.ops.fss.ao_preview_off() == {'FINISHED'}
+        assert not preview._copies and not preview.present(), (preview._copies.keys(), preview.present())
+        seen.append('Preview Off: no copy left in memory')
+    finally:
+        apply_mod.apply_set_steps = real
+        if preview._state['on'] or preview.present():
+            bpy.ops.fss.ao_preview_off()
+        if orm is not None:
+            setattr(ma, apply_mod.P_ORM, None)
+        s.preview_depth, s.preview_resolution = 'FLOAT', str(RES)
+    FOUND['67'] = '; '.join(seen)
+    print(f"PASS: test_preview_memory ({time.time() - t0:.1f} s; {FOUND['67']})")
+
+
 def test_flatten():
     """Decisions 24, 49 and 54: how a moving object's LO is used. Flatten LO Auto: the moving plate White (a bake
     records it without rays; LO 1 in the Preview, red 2 marking it; the AO alone in Apply's Occlusion), the static
@@ -1441,8 +1553,13 @@ def test_flatten():
     save(blend)
     found = {}
     try:
-        bake(['FL_FLOOR', 'FL_PLATE'])
         scene = bpy.context.scene
+        # decision 73: Off by default (Auto removed), the moving plate as baked; White chosen on the plate
+        assert plate.fss_ao_bake.lo_flatten == 'OFF' and floor.fss_ao_bake.lo_flatten == 'OFF'
+        assert store.lo_flatten(plate, scene) is None and store.lo_flatten(floor, scene) is None
+        assert 'AUTO' not in {i.identifier for i in plate.fss_ao_bake.bl_rna.properties['lo_flatten'].enum_items}
+        plate.fss_ao_bake.lo_flatten = 'WHITE'
+        bake(['FL_FLOOR', 'FL_PLATE'])
         assert store.lo_flatten(plate, scene) == 'WHITE' and store.lo_flatten(floor, scene) is None
         items = store._state['items']
         grades = {n: items[store._state['by_object'][n]].get('lo_grades') for n in ('FL_FLOOR', 'FL_PLATE')}
@@ -1454,7 +1571,8 @@ def test_flatten():
         assert entry['lo'].get('flatten') == 'WHITE' and not entry['lo'].get('layers'), entry['lo']  # decision 54
         assert items[stem]['lo_flat'] == 'WHITE', items[stem].get('lo_flat')
         assert 'FL_PLATE: Flatten LO White recorded (no rays)' in log_tail(), log_tail()
-        found['bake'] = 'Auto: the moving plate White, recorded by the bake without rays, the floor baked'
+        found['bake'] = ('Off by default, the moving plate as baked (decision 73); White on it recorded by the '
+                          'bake without rays, the floor baked')
         dg = bpy.context.evaluated_depsgraph_get()
 
         def texels(obj):
@@ -1468,18 +1586,21 @@ def test_flatten():
             img = tb.pv_image('FL_M', RES)[..., 0].astype(np.float64) * 65535.0
             return img[t_floor], img[t_plate]
         s.preview_layer, s.preview_resolution = 'LO', str(RES)
+        s.preview_depth = 'FLOAT'  # decision 67: the 16-bit values exactly
         tb.select(['FL_FLOOR', 'FL_PLATE'])
         assert bpy.ops.fss.ao_preview() == {'FINISHED'}
         f_auto, p_auto = shown()
-        assert np.all(p_auto == 2.0 * 65535.0), (p_auto.min(), p_auto.max())  # decision 49: White's marker
+        # decision 49: White's marker; decision 67: yellow (red 1, blue 0), so an 8-bit picture holds it
+        blue = tb.pv_image('FL_M', RES)[..., 2].astype(np.float64)
+        assert np.all(p_auto == 65535.0) and np.all(blue[t_plate] == 0.0), (p_auto.min(), p_auto.max())
         assert np.ptp(f_auto) > 1000 and f_auto.max() <= 65535.0, np.ptp(f_auto)  # the floor as baked
         lit = bake_shown('FL_PLATE', 'FL_M', RES)[..., 0]  # what the material shows: LO 1 on the plate
         assert np.abs(lit[t_plate] - 1.0).max() <= 1e-3, (lit[t_plate].min(), lit[t_plate].max())
         found['preview'] = (f"the Preview's LO: the plate {lit[t_plate].min():.4f} to {lit[t_plate].max():.4f} "
                             f"shown, the floor as baked (spread {np.ptp(f_auto):.0f})")
         s.preview_layer = 'AO_LO_MIX'  # the combination: the AO alone on the plate
-        inp = tb.pv_image('FL_M', RES)[..., :2].astype(np.float64)
-        assert np.all(inp[..., 0][t_plate] == 2.0), 'the marker in the composite'
+        inp = tb.pv_image('FL_M', RES)[..., :3].astype(np.float64)
+        assert np.all(inp[..., 2][t_plate] == preview.FLAG_WHITE), 'the marker in the composite (decision 67: blue)'
         mix = core.srgb_encode(np.clip(bake_shown('FL_PLATE', 'FL_M', RES), 0, 1))[..., 0]  # as test_preview
         d_mix = float(np.abs(mix[t_plate] - inp[..., 1][t_plate]).max())
         assert d_mix <= 2e-3 and inp[..., 1][t_plate].min() < 0.95, (d_mix, inp[..., 1][t_plate].min())
@@ -1505,9 +1626,10 @@ def test_flatten():
         assert items[f_stem]['lo_grades'] == {'lo': 'WHITE', 'gi': 'WHITE'}, items[f_stem]['lo_grades']
         assert bpy.ops.fss.ao_preview() == {'FINISHED'}
         f_white, _p = shown()
-        assert np.all(f_white == 2.0 * 65535.0), (f_white.min(), f_white.max())
-        # back to Auto (as baked): Flatten LO Changed, the floor White until a bake records it, again without rays
-        floor.fss_ao_bake.lo_flatten = 'AUTO'
+        blue = tb.pv_image('FL_M', RES)[..., 2].astype(np.float64)  # decision 67: White yellow (red 1, blue 0)
+        assert np.all(f_white == 65535.0) and np.all(blue[t_floor] == 0.0), (f_white.min(), f_white.max())
+        # back to Off (as baked): Flatten LO Changed, the floor White until a bake records it, again without rays
+        floor.fss_ao_bake.lo_flatten = 'OFF'
         assert items[f_stem]['lo_grades'] == {'lo': 'FLATTEN', 'gi': 'FLATTEN'}, items[f_stem]['lo_grades']
         assert bpy.ops.fss.ao_preview() == {'FINISHED'}
         assert np.array_equal(shown()[0], f_white), 'the floor changed before a bake'
@@ -1519,7 +1641,7 @@ def test_flatten():
         assert bpy.ops.fss.ao_preview() == {'FINISHED'}
         assert np.array_equal(shown()[0], f_auto), 'the floor not as baked again'
         found['record'] = ("decision 54: White on the floor Flatten LO Changed, the Preview as baked until Bake "
-                           "Selected recorded it (no rays, its LO master untouched), then White; Auto again the same "
+                           "Selected recorded it (no rays, its LO master untouched), then White; Off again the same "
                            "way back")
         assert bpy.ops.fss.ao_preview_off() == {'FINISHED'}
 
@@ -1570,7 +1692,7 @@ def test_flatten():
         found['mean'] = (f"Mean: the plate flat at its mean LO {mean / 65535.0:.4f}; Off: Mean kept until a bake "
                          f"recorded Off (no rays), then its spread {np.ptp(p_off):.0f}")
     finally:
-        plate.fss_ao_bake.lo_flatten = floor.fss_ao_bake.lo_flatten = 'AUTO'
+        plate.fss_ao_bake.lo_flatten = floor.fss_ao_bake.lo_flatten = 'OFF'
         for k, v in keep.items():
             setattr(s, k, v)
     FOUND['flatten'] = '; '.join(found.values())
@@ -1619,6 +1741,7 @@ def occlusion_numpy(ao, lo, formula, level, contrast, pivot, base):
     return np.rint(np.clip(v, 0.0, 1.0) * 65535.0)
 
 
+@tb.old_mesh_rule  # bake decision 117: written for the rule before it
 def test_apply_occlusion():
     """Session 34, finish lines 2 to 6: Apply AO's Occlusion (decision 39). A plane with AO and LO masters and a plane
     with an AO master only, one texture set; Apply into a separate greyscale file at the Preview's size."""
@@ -1662,6 +1785,7 @@ def test_apply_occlusion():
         assert 'occlusion' not in rep0, rep0
         # the Preview's own inputs at the same size (test_preview's way): LO in red, AO in green
         s.preview_resolution, s.preview_layer = str(RES), 'AO_LO_MIX'
+        s.preview_depth = 'FLOAT'  # decision 67: the 16-bit values exactly
         tb.select(['OC', 'OC_AO'])
         assert bpy.ops.fss.ao_preview() == {'FINISHED'}
         inp = np.rint(tb.pv_image('OC_M', RES)[..., :3].astype(np.float64) * 65535.0)
@@ -1748,7 +1872,7 @@ def test_lo_poses():
     mv = plane('MV', grey, size=0.2, location=(0.0, 0, 0))
     plane('PLATE', grey, size=1.2, sv=0.5, location=(0.3, 0, -0.05))  # MV moves against it: the AO's poses
     plane('CEIL', grey, size=0.4, location=(-0.05, 0, 0.12))  # over MV at the start of its path
-    mv.fss_ao_bake.lo_flatten = 'OFF'  # decision 49: Auto would take a mover's LO as White (no LO bake)
+    mv.fss_ao_bake.lo_flatten = 'OFF'  # as baked (decision 73: the default)
     mv.keyframe_insert('location', frame=1)
     mv.location.x = 0.6
     mv.keyframe_insert('location', frame=50)
@@ -1807,6 +1931,7 @@ def test_lo_poses():
     print(f"PASS: test_lo_poses ({time.time() - t0:.1f} s; {FOUND['16']})")
 
 
+@tb.old_mesh_rule  # bake decision 117: written for the rule before it
 def test_new_layout():
     """Decision 57: each layer keeps its own layout. A bake of Albedo alone for a changed mesh gives the albedo a new
     layout; the AO and curvature move with the old layout into <stem>.o1, graded Mesh Changed, and Apply finds them
@@ -1875,9 +2000,169 @@ def test_new_layout():
     print(f"PASS: test_new_layout ({time.time() - t0:.1f} s; {FOUND['17']})")
 
 
+def _blend_expect(mode, weight, old, new, take_new=None):
+    a, b = old.astype(np.float32) / 65535.0, new.astype(np.float32) / 65535.0
+    if take_new is not None and mode != 'AVERAGE':
+        out = np.where(take_new, b, a)
+    elif mode == 'LIGHTEST':
+        out = np.maximum(a, b)
+    elif mode == 'DARKEST':
+        out = np.minimum(a, b)
+    elif mode == 'MULTIPLY':
+        out = a * b
+    else:
+        out = a * (1.0 - weight) + b * weight
+    return core.quantize16(out)
+
+
+def ab_report():
+    from fss_blender_tools import ao_bake as ab
+    return ab._state(bpy.context).report
+
+
+def _blend_run(names, keep):
+    """A Blend Run of these objects through Run (hidden, waiting), its scratch folder copied to keep before the mix
+    removes it. Returns Run's result."""
+    from fss_blender_tools import ao_bake_blend as blend_mod
+    tb.select(names)
+    real = shutil.rmtree
+
+    def keeping(path, *a, **k):
+        if os.path.basename(str(path)) == blend_mod.SCRATCH and os.path.isdir(path) and keep is not None:
+            if os.path.isdir(keep):
+                real(keep)
+            shutil.copytree(path, keep)
+        return real(path, *a, **k)
+    shutil.rmtree = keeping
+    try:
+        return bpy.ops.fss.ao_run(hidden=True, wait=True)
+    finally:
+        shutil.rmtree = real
+
+
+def test_blend_run():
+    """Decision 70: Blend Run. A floor baked (Replace) with a plate over its left end at frame 1; at frame 50 the
+    plate is over its right end and a Blend Run mixes the new pose into the AO, LO and GI masters: every texel the
+    mode's formula on the master before and the scratch bake (Most Lit, Darkest, Multiply, Average 0.3; GI by the
+    LO's choice, Average by the weight) within one 16-bit step; the bake in one view, at the current frame; the
+    blends recorded, the grades and the bake's records as before; Undo Blend puts every image back byte for byte and
+    the records as they were. A shared mesh: one selected copy bakes that copy alone, two selected their average; an
+    object without a master is refused and nothing is baked."""
+    from fss_blender_tools import ao_bake_blend as blend_mod
+    t0 = time.time()
+    blend = new_scene('blend_run')
+    grey = material('GREY_M', (0.5, 0.5, 0.5))
+    floor = plane('FLOOR', grey, size=1.2, sv=0.5, location=(0, 0, 0))
+    mv = plane('MV', grey, size=0.3, location=(-0.4, 0, 0.06))
+    mv.keyframe_insert('location', frame=1)
+    mv.location.x = 0.4
+    mv.keyframe_insert('location', frame=50)
+    me_t = plane('T1', grey, size=0.3, location=(0, 0.6, 0)).data
+    t2 = bpy.data.objects.new('T2', me_t)
+    bpy.context.scene.collection.objects.link(t2)
+    t2.location = (0.0, -0.6, 0.0)
+    plane('LID', grey, size=0.4, location=(0, -0.6, 0.05))  # over T2 only: the copies differ
+    plane('LONE', grey, size=0.2, location=(0, 1.5, 0))
+    gl = plane('GL', grey, size=0.3, location=(1.2, 1.0, 0))  # decision 75: four faces of a glass material
+    gl.data.materials.append(material('BR_MAT_GLASS', (0.5, 0.5, 0.5)))
+    for poly in list(gl.data.polygons)[:4]:
+        poly.material_index = 1
+    bpy.context.scene.frame_set(1)
+    hemisphere()
+    save(blend)
+    s = bpy.context.scene.fss_ao_bake
+    s.bake_ao, s.distance, s.poses, s.lo_poses, s.lo_samples = True, 0.15, 1, 1, 64
+    tb.refresh()
+    bake(['FLOOR', 'T1', 'T2', 'GL'])
+    tb.refresh()
+    # light-occlusion journal decision 75: an object with faces of a former skip material is up to date after its
+    # bake (its mesh key the bake's own; its master holds every face)
+    git = store._state['items'][store._state['by_object']['GL']]
+    n_gl = len(gl.data.polygons) * 2
+    assert git.get('all_tris') == n_gl == entry_of('GL')[0]['tris'], (git.get('all_tris'), n_gl)
+    assert git['grade'] == 'UP_TO_DATE' and git['lo_base'].get('lo') == 'UP_TO_DATE', (git['grade'], git['lo_base'])
+    folder = store.bake_folder()
+    entry0, stem = entry_of('FLOOR')
+    kinds = ['ao', 'lo', 'gi_r', 'gi_g', 'gi_b']
+
+    def images(st):
+        return {k: core.jxl().read_whole(core.image_paths(folder, st, k)[0]) for k in kinds}
+    before = images(stem)
+    files0 = {k: Path(core.image_paths(folder, stem, k)[0]).read_bytes() for k in kinds}
+    grades0 = (store._state['items'][stem]['lo_grades'], store._state['items'][stem]['grade'])
+    bpy.context.scene.frame_set(50)
+    s.run_kind = 'BLEND'
+    keep = str(WORK / 'blend_run_scratch')
+    got = {}
+    for mode, weight in (('LIGHTEST', 0.5), ('DARKEST', 0.5), ('MULTIPLY', 0.5), ('AVERAGE', 0.3)):
+        s.blend_mode, s.blend_weight = mode, weight
+        res = _blend_run(['FLOOR'], keep)
+        assert res == {'FINISHED'}, (mode, res)
+        job = __import__('json').loads(Path(keep, 'job.json').read_text(encoding='utf-8'))
+        assert all(it.get('poses') is None for it in job['items']) and len(job['items']) == 2, job['items']
+        assert not any(it.get('cm') or it.get('channels') for it in job['items']), job['items']
+        new = {k: core.jxl().read_whole(core.image_paths(keep, stem, k)[0]) for k in kinds}
+        after = images(stem)
+        take = None
+        if mode == 'LIGHTEST':
+            take = new['lo'] > before['lo']
+        elif mode in ('DARKEST', 'MULTIPLY'):
+            take = new['lo'] < before['lo']
+        worst = 0
+        for k in kinds:
+            want = _blend_expect(mode, weight, before[k], new[k], take if k.startswith('gi') else None)
+            worst = max(worst, int(np.abs(after[k].astype(np.int64) - want).max()))
+        assert worst <= 1, (mode, worst)
+        changed = int((after['lo'] != before['lo']).sum())
+        assert changed > 0, mode
+        e, _s = entry_of('FLOOR')
+        assert e['ao_blends'][-1]['mode'] == mode and e['lo']['blends'][-1]['groups'] == ['lo', 'gi'], e['lo']
+        assert e['ao_blends'][-1]['frame'] == 50.0, e['ao_blends']
+        assert e['baked_at'] == entry0['baked_at'] and e['lo']['layers'] == entry0['lo']['layers'], 'records changed'
+        tb.refresh()
+        assert store._state['items'][stem]['lo_grades'] == grades0[0], store._state['items'][stem]['lo_grades']
+        tb.select(['FLOOR'])
+        assert bpy.ops.fss.ao_blend_undo() == {'FINISHED'}
+        assert all(Path(core.image_paths(folder, stem, k)[0]).read_bytes() == files0[k] for k in kinds), mode
+        e, _s = entry_of('FLOOR')
+        assert 'ao_blends' not in e and 'blends' not in e['lo'], (e.get('ao_blends'), e['lo'].get('blends'))
+        got[mode] = (changed, worst)
+    assert not os.path.isdir(blend_mod.scratch_folder(folder)), 'scratch left'
+    # a shared mesh: the selected copies only
+    tstem = store._state['by_object']['T1']
+    for sel, want in ((['T2'], ['T2']), (['T1', 'T2'], ['T1', 'T2'])):
+        s.blend_mode = 'LIGHTEST'
+        assert _blend_run(sel, keep) == {'FINISHED'}, sel
+        job = __import__('json').loads(Path(keep, 'job.json').read_text(encoding='utf-8'))
+        for it in job['items']:
+            assert it['key'] == tstem and [c['object'] for c in it['copies']] == want, it
+            assert it['combine'] == 'AVERAGE' and all(c.get('poses') is None for c in it['copies']), it
+        e, _s = entry_of('T1')
+        assert e['ao_blends'][-1].get('copies') == want, e['ao_blends']
+    # decision 75: the object with glass faces is blended, not refused as changed
+    s.blend_mode = 'LIGHTEST'
+    assert _blend_run(['GL'], keep) == {'FINISHED'}, ab_report()
+    e, _s = entry_of('GL')
+    assert e['ao_blends'][-1]['mode'] == 'LIGHTEST' and e['lo']['blends'][-1]['groups'] == ['lo', 'gi'], e['lo']
+    # refused: no master
+    s.bake_ao = True
+    res = _blend_run(['LONE'], None)
+    assert res == {'CANCELLED'}, res
+    from fss_blender_tools import ao_bake as ab
+    report = ab._state(bpy.context).report
+    assert 'LONE: not blended: AO: no AO master yet' in report, report
+    s.run_kind, s.blend_mode, s.blend_weight, s.lo_samples = 'REPLACE', 'LIGHTEST', 0.5, 1024
+    bpy.context.scene.frame_set(1)
+    FOUND['19'] = (f"Blend Run on a floor at frame 50 over its frame-1 bake: "
+                   + ', '.join(f'{m} {c} LO texels changed, worst {w} step(s)' for m, (c, w) in got.items())
+                   + "; Undo Blend byte for byte; a shared mesh's selected copies only; LONE refused")
+    print(f"PASS: test_blend_run ({time.time() - t0:.1f} s; {FOUND['19']})")
+
+
 TESTS = ('test_calibration', 'test_box', 'test_colour', 'test_left_out', 'test_own_blockers', 'test_copies_poses',
          'test_staleness', 'test_preview', 'test_flatten', 'test_loss_scale', 'test_preview_kept', 'test_fallback',
-         'test_apply_occlusion', 'test_bake_keeps_copies', 'test_lo_poses', 'test_new_layout')
+         'test_apply_occlusion', 'test_bake_keeps_copies', 'test_preview_memory', 'test_lo_poses', 'test_new_layout',
+         'test_blend_run')
 
 if __name__ == '__main__':
     t0 = time.time()

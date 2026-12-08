@@ -23,7 +23,10 @@ one call (`fss_ao_copy_run`), `soften_context` (`fss_ao_soften_build`), `copy_co
 window; the padding's hinge and Soften's candidate edges by default in C++ too (`ao_bake_core.COPY_FIT` and
 `SOFTEN_KD`), whose last bits differ from numpy's `lstsq` and mathutils' KD-tree. Since interface version 12 it
 also does the Bake Preview's passes over every texel (the images' scale and RGBA, the stored copies' grey to RGB and
-owner bits; performance-pass journal). Each part was bit-identical to the Python code it replaced
+owner bits; performance-pass journal). Since interface version 13 the copy fills every texel a face touches
+(auto-bake decision 118, the rule's `touch`): a texel whose centre no face covers is padding step 1 with the value of
+the touching face nearest its centre, the padding grows from it too, and `fss_ao_copy_run`'s padding steps are
+priority keys between masters. Each part was bit-identical to the Python code it replaced
 (byte-identical files); decision 6 removed that code: the DLL and libjxl are required (without them the AO Bake panel
 says why, its operators and Apply refuse, a job fails with the reason), and the tests compare the DLL with the values
 the Python code gave, recorded before it was removed (`tests/data/ao_native_reference.json`,
@@ -86,8 +89,8 @@ Output: `fss_blender_tools/lib/ao_copy/windows-x64/fss_ao_copy.dll` (committed);
 
 | Function | Does |
 | :--- | :--- |
-| `fss_ao_copy_version` | the interface version (12) |
-| `fss_ao_copy_window` | `copy_master`'s body for one window and the components of one layout: the raster, the inside pixels' levels and blocks, their reads, Soften's points, the dilation, the padding's sources (its own triangle, or the neighbour hinged across the nearest edge, decision 78's folds), its reads; the hinge by a caller's function (the Python fit) or in C++; bit-identical to the numpy code with the Python fit |
+| `fss_ao_copy_version` | the interface version (13) |
+| `fss_ao_copy_window` | `copy_master`'s body for one window and the components of one layout: the raster, the inside pixels' levels and blocks, their reads, Soften's points, the dilation, the padding's sources (its own triangle, or the neighbour hinged across the nearest edge, decision 78's folds), its reads; the hinge by a caller's function (the Python fit) or in C++; bit-identical to the numpy code with the Python fit; with the rule's `touch` (decision 118) the texels a face overlaps whose centre no face covers are step 1, each the touching face nearest its centre (its distance out in `dist`), read flat on it, and the padding grows from them too |
 | `fss_ao_copy_run`, `fss_ao_copy_result_take`, `fss_ao_copy_result_free` | one master of `apply_set_steps`: its crop's bands, each copied with its halo by the window's code, LO's mean, AO Strength, the values quantized; out the inside texels (mask and values) and the padding texels (target index, step, values); a flag stops it at the next band or stage of a band (`-9`), its progress written per band, a band's threads from the workers copying now |
 | `fss_ao_soften_build`, `fss_ao_soften_take`, `fss_ao_soften_free` | `soften_context`: the folds in `edge_groups`' order (their edges, directions, heights, convexity) and each triangle's width, bit-identical to the numpy code; with `kd` 1 the candidate edges of each triangle (a kd-tree of the edges' points, a range search in float64; mathutils' tree is float32) |
 | `fss_ao_copy_neighbours` | `copy_context`'s neighbours (`_neighbours`: `edge_groups`' first other triangle) |

@@ -1883,8 +1883,8 @@ def denoise_master_oidn(folder, stem, pos, tris, cn, opts, device='GPU', on_band
 
 def copy_rule(pos, tris, uvpx, ctx, padding, kmax, blend, edge_filter, fold_cos, chunk, soften, surface_cos, errors):
     """copy_master's rule as the C++ copy reads it (fss_ao_copy_rule): with COPY_FIT 'PYTHON' the hinge called back
-    (_hinged_uv, kept in ctx['hinged']), else the C++ fit. The rule holds the callback and the soften struct; keep it
-    until the call returns."""
+    (_hinged_uv, kept in ctx['hinged']), else the C++ fit; TOUCH_FILL (decision 118). The rule holds the callback and
+    the soften struct; keep it until the call returns."""
     nat = native_copy()
     soft_cos = SURFACE_COS if surface_cos is None else surface_cos
     ss = nat.soften_struct(soften, soft_cos)[0] if soften is not None else None
@@ -1894,7 +1894,7 @@ def copy_rule(pos, tris, uvpx, ctx, padding, kmax, blend, edge_filter, fold_cos,
         hinge = nat.python_hinge(lambda t, k_, u: _hinged_uv(pos, tris, wt, uvpx, t, k_, u),
                                  ctx.setdefault('hinged', {}), errors)
     rule = nat.rule_struct(padding, kmax, blend, BLEND_MIN_LEVEL, EDGE_FILTERS.get(edge_filter, 0) if blend else 0,
-                           PADDING_FOLD_COS if fold_cos is None else fold_cos, chunk, ss, hinge)
+                           PADDING_FOLD_COS if fold_cos is None else fold_cos, chunk, ss, hinge, touch=TOUCH_FILL)
     rule._keep = (hinge, ss)  # the callback and the struct live while the rule does
     return rule
 
@@ -1908,7 +1908,11 @@ def copy_master(pos, tris, uvpx, tisl, master, crop, k, padding=8, outside_mode=
     the neighbour, the rule before decision 78). blend (decision 108; None: APPLY_BLEND): an inside pixel's sub-samples
     each read on the face covering it and all averaged (at least BLEND_MIN_LEVEL per axis), else only the owner's;
     edge_filter (decision 109, with the blend): 'BOX' equal weights, 'ADAPTIVE' a pixel across several faces weights its
-    sub-samples by a tent toward its centre, as sharp as the largest angle between those faces (90 degrees: full). ctx:
+    sub-samples by a tent toward its centre, as sharp as the largest angle between those faces (90 degrees: full).
+    TOUCH_FILL (decision 118, padding > 0): a pixel a face touches but whose centre no face covers is padding step 1
+    with the value of the touching face nearest its centre (read clamped onto that face), and the padding grows from
+    it too; info['touched_px'] counts them and info['touch_dist'] (h, w) holds each one's distance to its face (-1
+    elsewhere). ctx:
     copy_context (computed here when None); chunk: the sub-samples of a
     block of inside pixels of one
     level (the result does not depend on it). master['image'], ['filled'] and ['face_map'] may be arrays or PagedArray
@@ -1942,8 +1946,8 @@ def copy_master(pos, tris, uvpx, tisl, master, crop, k, padding=8, outside_mode=
     errors = nat.HingeError()
     rule = copy_rule(pos, tris, uvpx, ctx, padding, kmax, blend, edge_filter, fold_cos, chunk, soften, surface_cos,
                      errors)
-    out, owner_c, steps, count_c, st, levels = nat.window([prep], ctx['tri_normal'], surface_cos, [surface_read], mesh,
-                                                          rule, crop, threads, errors)
+    out, owner_c, steps, count_c, st, levels, dist = nat.window([prep], ctx['tri_normal'], surface_cos, [surface_read],
+                                                                mesh, rule, crop, threads, errors)
     del keep, rule
     out = out[0]
     info = dict(k_min=k, k_max=kmax, k_levels={int(L): int(levels[L]) for L in np.nonzero(levels)[0]},
@@ -1953,6 +1957,8 @@ def copy_master(pos, tris, uvpx, tisl, master, crop, k, padding=8, outside_mode=
                 stacked_px=int((count_c > 1).sum()), softened_px=int(st[7]), copy='native',
                 copy_threads=nat.threads_of(threads), blend=blend,
                 edge_filter=edge_filter if blend else None)
+    if TOUCH_FILL and padding > 0:  # decision 118 (the old rule's info as it was)
+        info.update(touched_px=int(st[9]), touch_dist=dist)
     return out, info, owner_c, steps, count_c
 
 
@@ -1970,6 +1976,10 @@ FOLD_SPLIT = 30.0  # P18, degrees
 SURFACE_DEG = 30.0  # the copy's surface-aware read
 SURFACE_COS = math.cos(math.radians(SURFACE_DEG))
 PADDING_FOLD_COS = SURFACE_COS  # decision 78: padding beyond a sharper fold continues its own face (copy_master)
+# decision 118: every texel a face touches is filled (padding step 1, the touching face's value; the padding's further
+# steps grow from it too). False: only the texels whose centre a face covers and their padding, as before it (the
+# tests' locked reference cases)
+TOUCH_FILL = True
 APPLY_BLEND = True  # decision 108: an inside pixel across several faces averages each face's sub-samples (copy_master)
 BLEND_MIN_LEVEL = 4  # decision 108: at least 4 x 4 sub-samples per pixel when blending
 EDGE_FILTERS = {'BOX': 0, 'ADAPTIVE': 1, 'WIDE': 2}  # decision 109 (Wide: light-occlusion journal decision 29)
@@ -2066,6 +2076,11 @@ TILE_SIZES = (2048, 1024, 512)
 # Cycles bake's time does not grow with the tile (Session 38, GPU: 2.2 s for a 0.8 Mpx tile, 2.8 s for 4 Mpx), so
 # fewer, larger tiles are faster there: up to 8192 px when the budget allows
 TILE_SIZES_VIEWS = (8192, 4096, 2048, 1024, 512)
+# decision 66: a last column or row of tiles narrower than this joins the one before it (a 2 px column cost a whole
+# tile's setup, about 2 s with Cycles); for tiles under 2 x TILE_FOLD (tests force small tiles), half the tile
+# FSS_AO_TILE_FOLD (tests): another value, 0 the rule before decision 66 (no fold), read here and in the second
+# Blender, which inherits the environment
+TILE_FOLD = int(os.environ.get('FSS_AO_TILE_FOLD', 256))
 
 
 # The memory model of the bake in tiles and pages (Sessions 20 and 23): per tile pixel Cycles' bake data and the tile's
@@ -2152,9 +2167,9 @@ def memory_budget(override_gb=None):
 
 def estimate(W, H, size, in_use):
     """The peak working set of a bake in tiles of `size` px (Session 23's model): in_use (Blender, the scene, the
-    layout) + the overhead + one tile + one band of the master's width."""
-    return (in_use + TILE_OVERHEAD + BYTES_PER_TILE_PX * min(size, W) * min(size, H)
-            + BYTES_PER_BAND_PX * W * min(size, H))
+    layout) + the overhead + the largest tile + the tallest band, of the master's width."""
+    tw, th = largest_tile(W, H, size)
+    return in_use + TILE_OVERHEAD + BYTES_PER_TILE_PX * tw * th + BYTES_PER_BAND_PX * W * th
 
 
 def choose_tile(W, H, budget, in_use, views=1):
@@ -2174,10 +2189,41 @@ def choose_tile(W, H, budget, in_use, views=1):
     return int(s), estimate(W, H, s, in_use), False
 
 
-def tile_grid(W, H, size):
-    """Tiles (x0, y0, w, h) of at most size x size px over a W x H master, row by row from the bottom left."""
+def tile_starts(n, size):
+    """The first pixel of each tile along a side of n px: every size px from 0, but a last tile narrower than the
+    fold (decision 66: TILE_FOLD, or half the tile for a tile under 2 x TILE_FOLD) joins the one before it."""
     size = max(1, int(size))
-    return [(x0, y0, min(size, W - x0), min(size, H - y0)) for y0 in range(0, H, size) for x0 in range(0, W, size)]
+    starts = list(range(0, n, size))
+    if len(starts) > 1 and n - starts[-1] < min(TILE_FOLD, size // 2):
+        starts.pop()
+    return starts
+
+
+def tile_spans(n, size):
+    """(start, length) of each tile along a side of n px (tile_starts)."""
+    starts = tile_starts(n, size)
+    return [(a, b - a) for a, b in zip(starts, starts[1:] + [n])]
+
+
+def tile_grid(W, H, size):
+    """Tiles (x0, y0, w, h) of size x size px over a W x H master, row by row from the bottom left; the last column
+    and row are what is left, a leftover under the fold joined to the tile before it (decision 66)."""
+    xs, ys = tile_spans(W, size), tile_spans(H, size)
+    return [(x0, y0, w, h) for y0, h in ys for x0, w in xs]
+
+
+def largest_tile(W, H, size):
+    """(w, h) of tile_grid's widest column and tallest row: size, or a column or row with a leftover joined."""
+    return max(w for _x, w in tile_spans(W, size)), max(h for _y, h in tile_spans(H, size))
+
+
+def fit_tile_pixels(W, H, size, limit):
+    """The tile size halved down to TILE_MIN until tile_grid's largest tile has at most limit pixels (FSS OptiX's
+    largest tile; 0 no limit)."""
+    size = int(size)
+    while limit and size > TILE_MIN and largest_tile(W, H, size)[0] * largest_tile(W, H, size)[1] > limit:
+        size //= 2
+    return size
 
 
 def tile_seed(base, i, n):
@@ -2447,13 +2493,14 @@ def bake_paged(m, tile, bake_tile, write_rows, counts, on_strip=None, threads=No
     (compose_block; compose_by says how many)."""
     W, H = m['W'], m['H']
     tiles = tile_grid(W, H, tile)
-    ntx, nb = -(-W // tile), -(-H // tile)
+    ys = tile_spans(H, tile)  # the bands (decision 66: a short leftover band joined to the one below it)
+    ntx, nb = len(tile_spans(W, tile)), len(ys)
     bands = Bands(W)
     rest = {}  # band index: the top of its strips not composed yet
     kw = dict(threads=threads, layout=compose_layout(m))
     for kb in range(nb - 1, -1, -1):
-        yb0 = kb * tile
-        _y0, band_v, band_b = bands.add(kb, yb0, min(tile, H - yb0))
+        yb0, hb = ys[kb]
+        _y0, band_v, band_b = bands.add(kb, yb0, hb)
         for tx in range(ntx):
             i = kb * ntx + tx
             x0, y0, w, h = tiles[i]
@@ -2816,14 +2863,15 @@ def bake_paged_multi(m, tile, n, bake_tile, write_rows, threads=None):
     Returns the composition's counts of each image."""
     W, H = m['W'], m['H']
     tiles = tile_grid(W, H, tile)
-    ntx, nb = -(-W // tile), -(-H // tile)
+    ys = tile_spans(H, tile)
+    ntx, nb = len(tile_spans(W, tile)), len(ys)
     bands = [Bands(W) for _ in range(n)]
     rest = [dict() for _ in range(n)]
     counts = [dict() for _ in range(n)]
     kw = dict(threads=threads, layout=compose_layout(dict(m, corner_pairs=None)))
     for kb in range(nb - 1, -1, -1):
-        yb0 = kb * tile
-        views = [b.add(kb, yb0, min(tile, H - yb0)) for b in bands]
+        yb0, hb = ys[kb]
+        views = [b.add(kb, yb0, hb) for b in bands]
         for tx in range(ntx):
             i = kb * ntx + tx
             x0, y0, w, h = tiles[i]
@@ -3212,10 +3260,51 @@ def open_master(folder, stem, cache_bytes=PAGE_CACHE_BYTES, kind='ao', threads=N
 # Evaluated triangles and their hash (bpy imported only here)
 # ---------------------------------------------------------------------------------------------------------------------
 
+def has_animation(idb):
+    """Light-occlusion journal decision 17: an action that is not empty, an unmuted NLA strip on an unmuted track, or a
+    driver. A muted track or strip, or an empty action, is no animation, so an object under a muted animation alone
+    stands still and is an ordinary occluder."""
+    ad = getattr(idb, 'animation_data', None)
+    if ad is None:
+        return False
+    act = ad.action
+    if act is not None and not getattr(act, 'is_empty', False):
+        return True
+    if any(not s.mute for t in ad.nla_tracks if not t.mute for s in t.strips):
+        return True
+    return bool(len(ad.drivers))
+
+
+def deformers(obj):
+    """Light-occlusion journal decision 68: what bends the object's mesh by animation: the armature objects of its
+    shown Armature modifiers that are animated (themselves or through a parent), and its mesh's shape keys when they
+    are animated. The object's own placement need not change (a skinned cable)."""
+    out = []
+    for md in getattr(obj, 'modifiers', ()):
+        if md.type == 'ARMATURE' and md.show_render and md.object is not None:
+            a = md.object
+            while a is not None:
+                if has_animation(a):
+                    out.append(md.object)
+                    break
+                a = a.parent
+    keys = getattr(getattr(obj, 'data', None), 'shape_keys', None)
+    if keys is not None and has_animation(keys):
+        out.append(keys)
+    return out
+
+
 def evaluated_triangles(obj, depsgraph, uv_names=()):
     """The object's evaluated mesh (modifiers applied, current pose) as loop triangles, in object space:
     dict(co (V,3), tris (T,3) vertex ids, loops (T,3), poly (T,), mat (T,) material index, cn (T,3,3) corner normals,
-    uv {name: (T,3,2)}, matrix (4,4) world). Leaves no datablock behind."""
+    uv {name: (T,3,2)}, matrix (4,4) world). Leaves no datablock behind. Light-occlusion journal Session 63: for a
+    bent object (deformers), also own_co (V0,3): its mesh's own vertex positions, unbent, which its mesh_hash reads."""
+    own_co = None
+    if deformers(obj):
+        me0 = obj.data
+        own_co = np.empty(len(me0.vertices) * 3, dtype=np.float32)
+        me0.vertices.foreach_get('co', own_co)
+        own_co = own_co.reshape(-1, 3)
     ev = obj.evaluated_get(depsgraph)
     me = ev.to_mesh(preserve_all_data_layers=True, depsgraph=depsgraph)
     try:
@@ -3245,17 +3334,62 @@ def evaluated_triangles(obj, depsgraph, uv_names=()):
             uvs[name] = a.reshape(-1, 2)[loops].reshape(nt, 3, 2).astype(np.float64)
     finally:
         ev.to_mesh_clear()
-    return dict(co=co.reshape(-1, 3).astype(np.float64), tris=verts.reshape(nt, 3), loops=loops.reshape(nt, 3),
-                poly=poly, mat=mat, cn=cn.astype(np.float64), uv=uvs,
-                matrix=np.array(obj.matrix_world, dtype=np.float64))
+    out = dict(co=co.reshape(-1, 3).astype(np.float64), tris=verts.reshape(nt, 3), loops=loops.reshape(nt, 3),
+               poly=poly, mat=mat, cn=cn.astype(np.float64), uv=uvs,
+               matrix=np.array(obj.matrix_world, dtype=np.float64))
+    if own_co is not None:
+        out['own_co'] = own_co
+    return out
 
 
 def mesh_hash(ev, threads=None):
     """Mesh changed (decision 17): the evaluated triangles, their positions and their corner normals, object space:
     the first 20 hex digits of the SHA-1 of the triangles as int32, the positions as float32 and the corner normals
     rounded to 4 decimals (np.round(x, 4) + 0.0) as float32, computed by the C++ DLL (bake-post-native journal Session
-    5: the bytes and digests of the Python code it replaced)."""
+    5: the bytes and digests of the Python code it replaced).
+    Light-occlusion journal Session 63: a bent object's (ev['own_co'], evaluated_triangles) is taken from its unbent
+    mesh, the same at every frame: the SHA-1 of 'bent', the evaluated triangles as int32 and its own vertex positions as
+    float32. A modifier's settings (other than the triangles it makes) do not change it."""
+    if ev.get('own_co') is not None:
+        h = hashlib.sha1(b'bent')
+        h.update(np.ascontiguousarray(ev['tris'], dtype=np.int32).tobytes())
+        h.update(np.ascontiguousarray(ev['own_co'], dtype=np.float32).tobytes())
+        return h.hexdigest()[:20]
     return native_copy().mesh_hash(ev['tris'], ev['co'], ev['cn'], threads)[:20]
+
+
+SHAPE_RULE = True  # bake decision 117 (False: any change of the mesh is MESH, as before it; for the tests' old cases)
+
+
+def topo_hash(ev):
+    """Bake decision 117: the triangles alone, which vertices each evaluated triangle joins, in order (the first 20 hex
+    digits of the SHA-1 of 'topo' and ev['tris'] as int32): what decides which triangle of the mesh a master's
+    triangle is copied onto. Moved vertices, other normals and other UVs leave it as it is; faces added, removed or
+    rebuilt change it, and so does a moved vertex that turns a quad's diagonal (Blender splits a quad along its
+    shorter one)."""
+    h = hashlib.sha1(b'topo')
+    h.update(np.ascontiguousarray(ev['tris'], dtype=np.int32).tobytes())
+    return h.hexdigest()[:20]
+
+
+def mesh_state(rec, mesh_hash, topo, tris_now, tris_rec=None):
+    """Bake decision 117: a baked layer's record against the mesh now. 'SAME': baked for this mesh (mesh_hash);
+    'SHAPE': the same triangles (topo_hash), moved, or with other normals or UVs: the layer still lands on the right
+    faces, its values traced for the old shape; 'MESH': other triangles, it does not. A record from before decision
+    110 holds no topo_hash: told by its triangle count (its own 'tris', else tris_rec, its layout's) against
+    tris_now, the triangles a bake would take now."""
+    rec = rec or {}
+    if rec.get('mesh_hash') == mesh_hash:
+        return 'SAME'
+    if not SHAPE_RULE:
+        return 'MESH'
+    topo_rec = rec.get('topo_hash')
+    if topo_rec is not None:
+        return 'SHAPE' if topo is not None and topo_rec == topo else 'MESH'
+    n = rec.get('tris')
+    if n is None:
+        n = tris_rec
+    return 'SHAPE' if n is not None and tris_now is not None and int(n) == int(tris_now) else 'MESH'
 
 
 def matrix_key(matrix):

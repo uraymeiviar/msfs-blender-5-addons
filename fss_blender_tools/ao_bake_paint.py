@@ -14,8 +14,9 @@ channel's Custom value or colour into the masters of the objects in Edit Mode, o
   the selected objects: its selected faces (update_from_editmode), its evaluated triangles, its master by the last
   Refresh's item. A channel is refused, with the reason, without a master of it, when the mesh changed since that
   channel's bake (its mesh hash against the mesh now, or the layer in an older layout, decision 57), or when a modifier
-  adds or removes faces (the selected faces cannot be found among the evaluated ones). An object without a selected
-  face is skipped and named; one refused does not stop the others. A shared mesh's master is painted once, with the
+  adds or removes vertices (the selected faces cannot be found among the evaluated ones; Session 62: a modifier that
+  only splits faces, Triangulate, is followed, each triangle in the face that holds its vertices). An object without a
+  selected face is skipped and named; one refused does not stop the others. A shared mesh's master is painted once, with the
   values of its active copy in Edit Mode (else the first by name); the report names its copies.
 - All or nothing per object (Session 56): every image of its master is encoded to a temporary file first; then each
   image in place is moved aside and the new one moved in; when any step fails, the images moved aside are put back
@@ -125,6 +126,53 @@ def own_faces(obj, ev):
     me.polygons.foreach_get('loop_total', totals)
     n = np.bincount(ev['poly'], minlength=len(totals)) if len(ev['poly']) else np.zeros(len(totals), np.int64)
     return len(n) == len(totals) and np.array_equal(n, totals - 2)
+
+
+def triangle_faces(obj, ev):
+    """Light-occlusion journal Session 62: the mesh's own face of each evaluated triangle (int64 per triangle), or None
+    when one cannot be found. The evaluated faces' own when they are the mesh's (own_faces); else by the vertices: a
+    modifier that splits faces without adding vertices (Triangulate) keeps the vertex indices, so a triangle lies in the
+    one face of the mesh that holds its three vertices. None when the vertex counts differ (a modifier adds or removes
+    vertices) or a triangle lies in no face or in more than one."""
+    if own_faces(obj, ev):
+        return ev['poly']
+    me = obj.data
+    nv, nt = len(me.vertices), len(ev['tris'])
+    if len(ev['co']) != nv:
+        return None
+    if not nt:
+        return np.zeros(0, np.int64)
+    starts = np.zeros(len(me.polygons), np.int64)
+    totals = np.zeros(len(me.polygons), np.int64)
+    me.polygons.foreach_get('loop_start', starts)
+    me.polygons.foreach_get('loop_total', totals)
+    lv = np.zeros(len(me.loops), np.int64)
+    me.loops.foreach_get('vertex_index', lv)
+    poly_of_loop = np.repeat(np.arange(len(starts), dtype=np.int64), totals)
+    offs = np.arange(int(totals.sum()), dtype=np.int64) - np.repeat(np.cumsum(totals) - totals, totals)
+    vert_of_loop = lv[np.repeat(starts, totals) + offs]  # each face's corners, the faces in order
+    keys = np.unique(poly_of_loop * nv + vert_of_loop)  # (face, vertex) pairs, sorted
+    # the faces of each vertex (sorted by vertex), the candidates of a triangle's first vertex
+    by_v = np.argsort(vert_of_loop, kind='stable')
+    v_sorted, p_sorted = vert_of_loop[by_v], poly_of_loop[by_v]
+    tris = np.asarray(ev['tris'], np.int64)
+    a = tris[:, 0]
+    lo, hi = np.searchsorted(v_sorted, a, 'left'), np.searchsorted(v_sorted, a, 'right')
+    deg = hi - lo
+    t_of = np.repeat(np.arange(nt, dtype=np.int64), deg)
+    cand = p_sorted[np.repeat(lo, deg) + (np.arange(len(t_of)) - np.repeat(np.cumsum(deg) - deg, deg))]
+
+    def holds(p, v):
+        k = p * nv + v
+        i = np.minimum(np.searchsorted(keys, k), len(keys) - 1)
+        return keys[i] == k
+    ok = holds(cand, tris[t_of, 1]) & holds(cand, tris[t_of, 2])
+    # each (triangle, face) once (a face that repeats a vertex lists it twice among the candidates)
+    pairs = np.unique(t_of[ok] * len(starts) + cand[ok])
+    t_ok = pairs // len(starts)
+    if len(t_ok) != nt or not np.array_equal(t_ok, np.arange(nt)):  # a triangle in no face, or in more than one
+        return None
+    return pairs % len(starts)
 
 
 def texel_mask(map_path, sel_t, W, H):
@@ -256,8 +304,9 @@ def _paint_master(out, stem, lst, obj, names, sel, masters, groups, modes, folde
     """One master painted (paint's loop body): its report line, or None when refused (out['refused'] says why)."""
     item = store._state['items'].get(stem) or {}
     ev = core.evaluated_triangles(obj, dg)
-    if not own_faces(obj, ev):
-        out['refused'].append((names, 'a modifier adds or removes faces: the selected faces are not found in its '
+    faces = triangle_faces(obj, ev)  # Session 62: a Triangulate modifier's triangles found in their own faces
+    if faces is None:
+        out['refused'].append((names, 'a modifier adds or removes vertices: the selected faces are not found in its '
                                       'master'))
         return None
     mh = core.mesh_hash(ev, threads)
@@ -278,7 +327,7 @@ def _paint_master(out, stem, lst, obj, names, sel, masters, groups, modes, folde
     if len(tri_src) and int(tri_src.max()) >= len(ev['tris']):
         out['refused'].append((obj.name, 'its triangles changed since the bake'))
         return None
-    sel_tri = sel[ev['poly']]
+    sel_tri = sel[faces]
     sel_t = sel_tri[tri_src]
     if not sel_t.any():
         out['refused'].append((obj.name, 'none of the selected faces is in its master (no texture set)'))

@@ -62,15 +62,17 @@ the file, the textures or the export.
   every glTF export (merge.glTF2ExportUserExtension.pre_export_hook: the plain exporter and every export the MSFS
   multi-exporter runs, its material copies included), shown again by a timer once the export has finished (not in a
   background Blender, which runs no timers: there Update shows it again); load_post, for a file saved with
-  leftovers. The pixels are kept in memory (_state['sets']), so showing again copies nothing.
+  leftovers. The copies stay referenced by _state['sets'], so showing again copies nothing (decision 67: the pictures
+  are made again from them).
 - The copies kept (decision 37): each layer's copy of a set (_copies, per set, Apply's kind and resolution) stays in
-  memory after Preview Off, so Preview Selected again, or a layer that reuses one of the two copies of a combination,
-  only shows it. Never in the file. Only the copies the last preview used are kept. They are dropped by what makes the
-  copy different: a setting the copy uses (on_copy_setting), a finished bake, a Refresh (its time is part of the key),
-  a change of a mesh's own data (Session 37: its vertices, faces or UV maps against a fingerprint taken with the copy,
-  checked on the depsgraph's update of that mesh; a modifier added, changed or evaluated again changes nothing, as a
-  geometry-nodes modifier is when the preview changes its material's nodes), undo and redo, opening a file; Update
-  copies again.
+  memory while the preview is shown, so a layer that reuses one of the two copies of a combination only shows it.
+  Never in the file. Only the copies the shown preview uses are kept; decision 67: Preview Off, Cancel and the bake's
+  last step without a preview drop them (the next preview reads the copies stored in the bake folder). They are
+  dropped by what makes the copy different: a setting the copy uses (on_copy_setting), a finished bake, a Refresh
+  (its time is part of the key), a change of a mesh's own data (Session 37: its vertices, faces or UV maps against a
+  fingerprint taken with the copy, checked on the depsgraph's update of that mesh; a modifier added, changed or
+  evaluated again changes nothing, as a geometry-nodes modifier is when the preview changes its material's nodes),
+  undo and redo, opening a file; Update copies again.
 - While a copy runs, the panel shows "Preview is updating ..." in place of Preview Selected and Preview Off
   (Session 37), with its progress and Cancel (Session 40).
 - The copy in steps (Session 40, decision 43): from a button (Preview Selected, Update) and for the automatic update
@@ -87,6 +89,11 @@ the file, the textures or the export.
   baked sets' copies of the kinds the Preview Layer needs (LO when it uses neither LO nor GI) are made at Preview
   Resolution (bake_copies: in steps in a window, its progress and Cancel in the bake's box); the bake reports done
   after it, then Run's Apply starts; with the preview on, its sets are shown again from the copies.
+- Memory (decision 67): a set's pictures are made from its copies each time it is shown and only Blender's image
+  holds them; a grey kind's copy is one channel. Preview Resolution Auto: each set at its Texture Size. Preview
+  Depth (fss_ao_bake.preview_depth): 8-bit (a byte image), 16-bit (float, half float on the GPU and in Cycles), Float;
+  Auto 8-bit when the layer's texture (DEPTH_SLOTS) is an 8-bit PNG, else 16-bit. The marks are values from 0 to 1
+  (_values), so every depth holds them. A set without a master of the layer is a TINY px magenta picture, not copied.
 The panel only reads; the operators change data.
 """
 
@@ -139,8 +146,26 @@ REC709 = np.array([0.2126, 0.7152, 0.0722])
 KINDS = {key: kind for key, _n, kind, _i in LAYERS}
 NAMES = {key: name for key, name, _k, _i in LAYERS}
 LAYER_OF_GROUP = {kind: key for key, _n, kind, _i in LAYERS}
-RESOLUTION_ITEMS = [(str(r), f'{r} px', f'The preview images are {r} x {r} px, whatever the textures\' size')
-                    for r in (512, 1024, 2048, 4096)]
+# decision 67: Auto, each set at its own Texture Size (numbers keep the stored choices' meaning)
+RESOLUTION_ITEMS = ([('AUTO', 'Auto', "Each texture set's preview at its own Texture Size (the UV packing's), so it "
+                      "shows every texel the texture has and no more", 4)]
+                    + [(str(r), f'{r} px', f'The preview images are {r} x {r} px, whatever the textures\' size. Memory '
+                        f'per texture set: about {r * r * 4 // 2 ** 20} MB at 8-bit, {r * r * 16 // 2 ** 20} MB at '
+                        f'16-bit or Float', i) for i, r in enumerate((512, 1024, 2048, 4096))])
+# decision 67: the preview image's depth in memory (Blender keeps an image as 8-bit or 32-bit float only)
+DEPTH_ITEMS = [
+    ('AUTO', 'Auto', "Each texture set at its layer's texture's depth: 8-bit when that file (the ORM's for AO, LO, "
+     "roughness and metal; the base colour's for albedo and GI; the emissive's) is an 8-bit PNG, else 16-bit", 0),
+    ('8', '8-bit', 'The preview as an 8-bit texture shows it: a quarter of the memory of 16-bit or Float, dark '
+     'gradients in visible steps', 1),
+    ('16', '16-bit', 'Float in memory (Blender has no 16-bit image), half float on the GPU and in Cycles: half the '
+     'video memory of Float', 2),
+    ('FLOAT', 'Float', '32-bit float in memory and on the GPU: the 16-bit values exactly; the most memory', 3)]
+# decision 67: the flags in a picture's blue channel (LO and AO combinations) and the white LO's colour (LO layer):
+# values from 0 to 1, so an 8-bit image holds them too
+FLAG_WHITE, FLAG_MISSING = 0.5, 1.0
+WHITE_RGB = (1.0, 1.0, 0.0)
+TINY = 4  # decision 67: the side of a set's picture without a master of the layer (magenta on every face)
 
 # need (decision 56): {set: [stems]} the objects Preview Selected shows, None for Preview All
 _state = dict(on=False, layer='', size=0, sets={}, notes=[], suspended='', need=None)
@@ -249,14 +274,50 @@ def current_layer(settings):
     return value if value in keys else (keys[0] if keys else None)
 
 
+def size_setting(settings):
+    """Preview Resolution: its pixels (int), or 'AUTO' (decision 67)."""
+    value = settings.preview_resolution
+    return value if value == 'AUTO' else int(value)
+
+
+def set_size(material, size):
+    """Decision 67: a set's preview size: Auto its Texture Size, else the setting's."""
+    return int(store.texture_size(material)) if size == 'AUTO' else int(size)
+
+
+def size_text(size):
+    return 'Auto size' if size == 'AUTO' else f'{int(size)} px'
+
+
+# decision 67: the texture slot whose file's depth Auto follows, per Apply's kind (the curvature has none: 16-bit)
+DEPTH_SLOTS = {'ao': apply_mod.P_ORM, 'lo': apply_mod.P_ORM, 'rough': apply_mod.P_ORM, 'metal': apply_mod.P_ORM,
+               'albedo': apply_mod.P_BASE, 'gi': apply_mod.P_BASE, 'emis': apply_mod.P_EMIS}
+
+
+def set_depth(material, layer, depth):
+    """Decision 67: a set's picture depth ('8', '16' or 'FLOAT'); Auto: '8' when the layer's texture (its first part's,
+    DEPTH_SLOTS) is an 8-bit PNG, else '16'. Reads only the file's header."""
+    if depth != 'AUTO':
+        return depth
+    prop = DEPTH_SLOTS.get(layer_kinds(layer)[0]) if layer in KINDS else None
+    image = getattr(material, prop, None) if prop else None
+    path = apply_mod.image_path(image) if isinstance(image, bpy.types.Image) else ''
+    info = apply_mod.core.png_info(path) if path and os.path.isfile(path) else None
+    return '8' if info is not None and info[2] <= 8 else '16'
+
+
 # ---------------------------------------------------------------------------------------------------------------------
 # The copy
 # ---------------------------------------------------------------------------------------------------------------------
 
 def set_uv(material):
-    """(UV map name, note): the active UV map of the set's objects (the one Apply writes into, each item's first
-    user as Apply takes it); with several names the most common one and a note."""
-    counts = {}
+    """(UV map found, note). Light-occlusion journal decision 72: the Preview's images are read through each object's
+    render UV map (the UV Map node left empty), as the material's own texture nodes and the export read them, so an
+    object whose UV map has another name shows too. The note names the objects whose active UV map (the one Apply
+    writes the texture through, each item's first user) is not their render UV map: there the texture is written in
+    one layout and read in the other."""
+    found = ''
+    differ = []
     row = store._state['sets'].get(material.name) or {}
     for stem in row.get('items', ()):
         item = store._state['items'].get(stem) or {}
@@ -264,16 +325,19 @@ def set_uv(material):
             obj = bpy.data.objects.get(name) if name else None
             if obj is None or obj.type != 'MESH' or obj.data is None:
                 continue
-            uv = obj.data.uv_layers.active.name if obj.data.uv_layers.active else item.get('uv')
-            if uv:
-                counts[uv] = counts.get(uv, 0) + 1
+            layers = obj.data.uv_layers
+            active = layers.active.name if layers.active else ''
+            render = next((u.name for u in layers if u.active_render), active)
+            found = found or render or item.get('uv') or ''
+            if active and render and active != render:
+                differ.append(f'{obj.name} ({active}, render {render})')
             break
-    if not counts:
-        return '', ''
-    best = max(sorted(counts), key=lambda n: counts[n])
-    note = (f"{material.name}: its objects' active UV maps differ ({', '.join(sorted(counts))}); shown on {best}"
-            if len(counts) > 1 else '')
-    return best, note
+    note = ''
+    if differ:
+        more = f' and {len(differ) - 3} more' if len(differ) > 3 else ''
+        note = (f"{material.name}: active UV map not the render one on {', '.join(sorted(differ)[:3])}{more}: Apply "
+                f"writes through the active one, the preview and the export read the render one")
+    return found, note
 
 
 def _stamp():
@@ -320,10 +384,10 @@ def start(materials, layer, size, gen=None, origin='preview', then=None, need=No
     names = [m.name for m in materials]
     _want.update(names=None, need=None)
     _job.update(gen=gen if gen is not None else run_steps(bpy.context, materials, layer, size, poll=0.0, need=need),
-                names=names, mats=list(materials), layer=layer, size=int(size), done=0.0, what='Starting', t0=time.monotonic(),
+                names=names, mats=list(materials), layer=layer, size=size, done=0.0, what='Starting', t0=time.monotonic(),
                 stamp=store._state['refreshed'], prints=_set_prints(set(names)), restart='', drawn=0.0,
                 origin=origin, then=then, need=need)
-    print(f"Bake Preview: copying {len(names)} texture set(s), {NAMES.get(layer, layer)}, {int(size)} px"
+    print(f"Bake Preview: copying {len(names)} texture set(s), {NAMES.get(layer, layer)}, {size_text(size)}"
           + (' (the bake\'s last step)' if origin == 'bake' else ''))
     if bpy.app.timers.is_registered(_tick):
         bpy.app.timers.unregister(_tick)
@@ -582,8 +646,10 @@ def _copy_steps(context, material, kind, size, ctx_cache, poll=None, need=None):
     for every item of the set. Decision 37: a kept copy of the same set, kind, size and stamp that holds them is
     returned as it is (callers do not change it). Decision 55: else the kept or stored copy, the items whose stem_sig
     differs copied again into it, the result kept and stored. Session 40: a copy closed before its end keeps
-    nothing."""
-    key = (material.name, kind, int(size))
+    nothing. size: pixels or 'AUTO' (decision 67, the set's Texture Size). Decision 67: the rows of a grey kind
+    (pfiles.GREY) are kept as one channel."""
+    size = set_size(material, size)
+    key = (material.name, kind, size)
     _used.add(key)
     row = store._state['sets'].get(material.name) or {}
     stems = list(row.get('items', ()))
@@ -642,7 +708,9 @@ def _copy_steps(context, material, kind, size, ctx_cache, poll=None, need=None):
         if have is not None:
             target = apply_mod.PreviewTarget(material, kind, size)
             blank = target.blank()
-            base = have['rows'][:, :, :blank.shape[2]].copy()
+            held = have['rows']  # decision 67: a grey kind's one channel, the target's R = G = B
+            base = (np.repeat(held[:, :, :1], blank.shape[2], axis=2) if held.shape[2] < blank.shape[2]
+                    else held[:, :, :blank.shape[2]].copy())
             clear = np.isin(have['owner'], drop) if drop else None
             if clear is not None:
                 base[clear] = blank[clear]
@@ -668,9 +736,10 @@ def _copy_steps(context, material, kind, size, ctx_cache, poll=None, need=None):
             _copies.pop(key, None)
             return None, None, rep
         rows = target.rows[::-1]  # Blender's pixels: the bottom row first
-        if rows.shape[2] == 1:
-            rows = np.repeat(rows, 3, axis=2)
+        if kind in pfiles.GREY:  # decision 67: one channel kept (the AO's and the curvature's R = G = B)
+            rows = rows[:, :, :1]
         rows = np.ascontiguousarray(rows)
+        target.rows = None
         owner = target.owner
         missing = target.missing
         white = target.white if target.white is not None else np.zeros(missing.shape, bool)
@@ -731,15 +800,19 @@ def bake_steps(context, materials, kinds, size, poll=None):
             if rows is None:
                 lines.append(f"{material.name}, {kind.upper()}: {rep['error']}")
             else:
-                made.add((material.name, kind, int(size)))
-    mb = sum(sum(a.nbytes for a in (c['rows'], c['missing']) if a is not None) for c in _copies.values()) / 2 ** 20
+                made.add((material.name, kind, set_size(material, size)))
     lines.append(f"the preview's copies made for {len(materials)} texture set(s) ({', '.join(k.upper() for k in kinds)}"
-                 f", {int(size)} px); kept copies {len(_copies)}, {mb:.0f} MB")
+                 f", {size_text(size)})")
+    shown = []
     if _state['on'] and not _state['suspended']:  # shown again from the copies
         shown = [bpy.data.materials[nm] for nm in sorted(_state['sets']) if nm in bpy.data.materials]
         layer, size_on = _state['layer'], _state['size']
         if shown and layer:
-            lines += yield from run_steps(context, shown, layer, size_on, poll, keep=made)
+            lines += yield from run_steps(context, shown, layer, size_on, poll)
+    if not (shown and _state['on']):  # decision 67: copies kept in memory only while a preview is shown
+        invalidate()
+    mb = sum(sum(a.nbytes for a in (c['rows'], c['missing']) if a is not None) for c in _copies.values()) / 2 ** 20
+    lines.append(f"kept copies {len(_copies)}, {mb:.0f} MB")
     return lines
 
 
@@ -750,12 +823,12 @@ def bake_copies(materials, layer, size, then):
     kinds = bake_kinds(layer)
     if bpy.app.background or not len(getattr(bpy.context.window_manager, 'windows', ())):
         try:
-            lines = apply_mod._finish(bake_steps(bpy.context, materials, kinds, int(size)))
+            lines = apply_mod._finish(bake_steps(bpy.context, materials, kinds, size))
         except Exception as exc:  # the bake's report says it; the masters are baked
             lines = [f"the preview's copy failed ({type(exc).__name__}: {exc})"]
         then(lines)
         return
-    start(materials, '+'.join(kinds), size, gen=bake_steps(bpy.context, materials, kinds, int(size), poll=0.0),
+    start(materials, '+'.join(kinds), size, gen=bake_steps(bpy.context, materials, kinds, size, poll=0.0),
           origin='bake', then=then)
 
 
@@ -843,11 +916,6 @@ def _native():
     return None if nat.unavailable() else nat
 
 
-def _scene_threads():
-    scene = getattr(bpy.context, 'scene', None)
-    return int(scene.fss_ao_bake.threads) if scene is not None else 0
-
-
 def _scaled(rows, scale, threads=0):
     """rows * scale (float32), on the Threads setting's threads in C++ when the DLL is loaded (the same floats)."""
     nat = _native()
@@ -856,46 +924,96 @@ def _scaled(rows, scale, threads=0):
     return nat.preview_scale(rows, scale, threads)
 
 
-def _images(got, layer, missing, n_missing, threads=0):
-    """build's images (float32 (H, W, 3), the bottom row first) from its copies (numpy and the C++ DLL only: a thread
-    may run it). Light-occlusion journal decision 49: Flatten LO White's texels hold LO 2 (the nodes show 1, and the AO
-    alone)."""
-    rows = got[0][0]
+def _grey3(rows, threads=0):
+    """Decision 67: a grey kind's one channel as R = G = B (uint16 (H, W, 3)); three channels as they are."""
+    if rows.shape[2] == 3:
+        return rows
+    nat = _native()
+    return nat.preview_grey3(rows, threads) if nat is not None else np.repeat(rows[:, :, :1], 3, axis=2)
+
+
+def _tiny_values(layer):
+    """Decision 67: the pictures of a set without a master of the layer: TINY x TINY px, magenta on every face."""
+    shape = (TINY, TINY, 3)
+    if layer in LO_AO_LAYERS:
+        px = np.zeros(shape, np.float32)
+        px[..., 2] = FLAG_MISSING
+        return [(px, None)]
+    if layer == 'ALBEDO_GI':  # the GI's alpha 0: missing
+        return [(np.ones(shape, np.float32), None), (np.zeros(shape, np.float32), np.zeros(shape[:2], bool))]
+    return [(np.broadcast_to(np.array(MAGENTA, np.float32) / 65535.0, shape).copy(), None)]
+
+
+def _values(entry, threads=0):
+    """The pictures' values from the set's copies (decision 67: made each time the set is shown, never kept): a list of
+    (float32 (H, W, 3) the bottom row first, alpha bool (H, W) or None for 1) (numpy and the C++ DLL only: a thread may
+    run it). All values from 0 to 1, so an 8-bit picture holds them too:
+    - a layer's own picture: its values, magenta on faces without a master; the LO layer's Flatten LO White texels
+      (decision 49) WHITE_RGB (the nodes show 1);
+    - the LO and AO combinations (Session 15): LO in red, AO in green, the flags in blue (FLAG_WHITE: the AO alone;
+      FLAG_MISSING: magenta);
+    - Albedo + GI: the albedo, and the stored GI whose alpha is 0 on faces without a master.
+    The first picture's alpha: the shown objects' pixels (decision 56), None for all."""
+    layer = entry['layer']
+    if entry.get('tiny'):
+        return _tiny_values(layer)
+    got, missing, sel = entry['got'], entry['miss'], entry.get('alpha')
+    any_miss = missing is not None and bool(missing.any())
     scale = np.float32(1.0 / 65535.0)
     white = (got[0][2] or {}).get('white_mask') if layer in M_LAYERS else None
-    if layer in LO_AO_LAYERS:  # Session 15: LO in red, AO in green
-        px = np.zeros(rows.shape, np.float32)
-        px[..., 0] = got[0][0][..., 0] * scale
+    if layer in LO_AO_LAYERS:
+        rows = got[0][0]
+        px = np.zeros(rows.shape[:2] + (3,), np.float32)
+        px[..., 0] = rows[..., 0] * scale
         px[..., 1] = got[1][0][..., 0] * scale
         if white is not None:
-            px[white, 0] = 2.0
-        images = [px]
-    elif layer == 'ALBEDO_GI':  # the albedo, and the stored GI
-        images = [_scaled(got[0][0], scale, threads), _scaled(got[1][0], scale, threads)]
-    else:
-        if n_missing:
-            rows = rows.copy()  # decision 37: the kept copy unchanged
-            rows[missing] = MAGENTA
-        images = [_scaled(rows, scale, threads)]
-        if white is not None:  # decision 49: the LO layer
-            images[0][white] = 2.0
-    if layer in INPUT_LAYERS and n_missing:
-        images[-1][missing, 0] = -1.0
-    return images
+            px[white, 2] = FLAG_WHITE
+        if any_miss:
+            px[missing, 2] = FLAG_MISSING
+        return [(px, sel)]
+    if layer == 'ALBEDO_GI':
+        return [(_scaled(_grey3(got[0][0], threads), scale, threads), sel),
+                (_scaled(_grey3(got[1][0], threads), scale, threads), ~missing if any_miss else None)]
+    rows = _grey3(got[0][0], threads)
+    if any_miss:
+        if rows is got[0][0]:
+            rows = rows.copy()  # the kept copy unchanged
+        rows[missing] = MAGENTA
+    px = _scaled(rows, scale, threads)
+    del rows
+    if white is not None:  # decision 49: the LO layer
+        px[white] = WHITE_RGB
+    return [(px, sel)]
+
+
+def _pixels(entry, threads=0):
+    """The pictures' pixels (float32 (H, W, 4)), one picture at a time (a thread may run it)."""
+    out = []
+    for values, alpha in _values(entry, threads):
+        out.append(_rgba(values, alpha, threads))
+        del values
+    return out
 
 
 def build_steps(context, material, layer, size, ctx_cache=None, on_step=None, poll=None, need=None):
     """The preview of one texture set, in steps (Session 40; on_step(part, parts, step) turns each copy's step into
-    what is yielded, else the step itself; poll as apply_set_steps', 0 also makes the images on a thread): dict(images=[float32 (H, W, 3)], the bottom row first, layer, missing (the
-    pixel count of faces without a master), report, uv, note), or dict(error=...). A layer's image holds its values,
-    magenta on faces without a master; a live layer's (Session 15) its inputs, red -1 there. need (decision 56): the
-    item stems shown, None for all; entry['alpha'] then marks their pixels (bool (H, W), None: every pixel)."""
+    what is yielded, else the step itself; poll as apply_set_steps'): dict(got=[(rows, missing, report)] its copies
+    per part, miss (the faces without a master of any part, bool (H, W) or None), layer, missing (their pixel count),
+    report, uv, note, alpha), or dict(error=...). Decision 67: the pictures are made from got when shown (_values),
+    never kept; got holds the kept copies themselves (no memory of its own). A set without a master of the layer on
+    any of its objects (Preview All, or every object shown): no copy, dict(tiny=True, ...) shown as a TINY picture.
+    need (decision 56): the item stems shown, None for all; entry['alpha'] then marks their pixels (bool (H, W), None:
+    every pixel)."""
     parts = COMPOSITES.get(layer, (layer,))
     row = store._state['sets'].get(material.name)
     if row is None:
         return dict(error='not in the last Refresh (press Refresh)')
     if any(KINDS[p] in ('ao', 'curv', 'lo', 'gi') for p in parts) and row.get('channels_only'):
         return dict(error='its objects skip the AO bake: no AO or curvature')  # auto-bake decision 110: no AO
+    stems = list(row.get('items', ()))
+    if (need is None or set(need) >= set(stems)) and not _any_master(stems, parts):  # decision 67
+        uv, note = set_uv(material)
+        return dict(tiny=True, got=None, miss=None, layer=layer, missing=0, report={}, uv=uv, note=note, alpha=None)
     got = []
     for j, p in enumerate(parts):
         sub = _copy_steps(context, material, KINDS[p], size, ctx_cache, poll, need)
@@ -924,16 +1042,24 @@ def build_steps(context, material, layer, size, ctx_cache=None, on_step=None, po
             if rp.get('owner') is not None:
                 alpha |= np.isin(rp['owner'], idx)
     n_missing = int((missing & alpha).sum() if alpha is not None else missing.sum()) if missing is not None else 0
-    sub = _threaded(_images, got, layer, missing, n_missing, int(context.scene.fss_ao_bake.threads), poll=poll)
-    while True:
-        try:
-            step = next(sub)
-        except StopIteration as stop:
-            images = stop.value
-            break
-        yield on_step(len(parts) - 1, len(parts), step) if on_step is not None else step
     uv, note = set_uv(material)
-    return dict(images=images, layer=layer, missing=n_missing, report=rep, uv=uv, note=note, alpha=alpha)
+    return dict(got=got, miss=missing, layer=layer, missing=n_missing, report=rep, uv=uv, note=note, alpha=alpha)
+
+
+def _lacks(item, part):
+    """Decision 67: whether an item of the last Refresh has no master of the layer part (its faces magenta). LO and
+    GI: their grade MISSING (WHITE is a master: Flatten LO White)."""
+    kind = KINDS[part]
+    if kind in ('lo', 'gi'):
+        grades = item.get('lo_base') or item.get('lo_grades') or {}
+        return grades.get(kind, 'MISSING') == 'MISSING'
+    return part not in _item_layers(item)
+
+
+def _any_master(stems, parts):
+    """Decision 67: whether some item has a master of every part (a texel not magenta)."""
+    items = store._state.get('items') or {}
+    return any(not any(_lacks(items.get(s) or {}, p) for p in parts) for s in stems)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -961,13 +1087,16 @@ def _rgba(values, alpha=None, threads=0):
     return px
 
 
-def _image(material, values, suffix='', px=None, alpha=None):
-    H, W = values.shape[:2]
-    image = bpy.data.images.new(PREFIX + material.name + suffix, W, H, alpha=True, float_buffer=True)
+def _image(material, px, suffix='', depth='FLOAT'):
+    """The preview image of a picture's pixels (float32 (H, W, 4)). Decision 67: depth '8' a byte image, '16' a float
+    one Blender gives the GPU and Cycles as half float, 'FLOAT' 32-bit everywhere."""
+    H, W = px.shape[:2]
+    image = bpy.data.images.new(PREFIX + material.name + suffix, W, H, alpha=True, float_buffer=depth != '8')
     image[TAG] = material.name
     image.colorspace_settings.name = 'Non-Color'  # the values as they are; the nodes decode the sRGB
     image.alpha_mode = 'CHANNEL_PACKED'  # decision 56: the alpha a mask, the colour not touched by it
-    px = _rgba(values, alpha, _scene_threads()) if px is None else px
+    if depth != '8':
+        image.use_half_precision = depth == '16'
     image.pixels.foreach_set(px.ravel())
     image.update()
     return image
@@ -1010,9 +1139,9 @@ def _albedo_source(nt):
     return (src, None) if src is not None else (None, tuple(sock.default_value))
 
 
-def _show(material, entry, pixels=None):
-    """The preview's nodes on the material, its outputs made the engines'; the image made from entry['images'] (or
-    their pixels, _rgba of each, made beforehand)."""
+def _show(material, entry, pixels, depth='FLOAT'):
+    """The preview's nodes on the material, its outputs made the engines'; its images made from the pictures' pixels
+    (_pixels of the entry) at the depth (decision 67)."""
     nt = material.node_tree
     if nt is None or material.library:
         return False
@@ -1078,10 +1207,6 @@ def _show(material, entry, pixels=None):
         links.new(power.outputs[0], _socket(mix.inputs, 'B_Vector'))
         return _socket(mix.outputs, 'Result_Vector')
 
-    def missing_factor(red, dx, dy):
-        """1 where red is -1 (faces without a master), 0 elsewhere: clamp(-red)."""
-        return math('Missing', 'MULTIPLY', red, -1.0, dx, dy, clamp=True)
-
     def magenta(colour, miss, dx, dy):
         """Magenta by the factor miss (1 on faces without a master)."""
         mix = add('Magenta', 'ShaderNodeMix', dx + 200.0, dy)
@@ -1094,11 +1219,11 @@ def _show(material, entry, pixels=None):
     layer = entry.get('layer')
     settings = bpy.context.scene.fss_ao_bake
     uv = add('UV', 'ShaderNodeUVMap', 0.0, 0.0)
-    uv.uv_map = entry.get('uv') or ''
+    uv.uv_map = ''  # decision 72: each object's render UV map
     texs = []
-    for k, values in enumerate(entry['images']):
+    for k, px in enumerate(pixels):
         tex = add('Image' + (' GI' if k else ''), 'ShaderNodeTexImage', 200.0, -300.0 * k)
-        tex.image = _image(material, values, ' GI' if k else '', pixels[k] if pixels else None, entry.get('alpha'))
+        tex.image = _image(material, px, ' GI' if k else '', depth)
         tex.interpolation = 'Linear'
         tex.extension = 'EXTEND'
         links.new(uv.outputs[0], tex.inputs[0])
@@ -1113,11 +1238,17 @@ def _show(material, entry, pixels=None):
     if layer in OCCLUSION_LAYERS:
         sep = add('Separate', 'ShaderNodeSeparateColor', 500.0, 0.0)
         links.new(texs[0].outputs['Color'], sep.inputs[0])
-        lo, ao = sep.outputs[0], sep.outputs[1]
+        lo, ao, flags = sep.outputs[0], sep.outputs[1], sep.outputs[2]
         if layer in ('AO', 'LO'):  # Session 16: the value in red, magenta (red 1, green 0) on faces without a master
             miss = math('Missing', 'SUBTRACT', lo, ao, 700.0, -200.0, clamp=True)
-        else:
-            miss = missing_factor(lo, 700.0, -200.0)
+            # decision 67: Flatten LO White's texels yellow (red 1, blue 0): clamp(red - blue)
+            white = math('White', 'SUBTRACT', lo, flags, 700.0, -400.0, clamp=True) if layer == 'LO' else None
+        else:  # decision 67: blue FLAG_MISSING (1) magenta, FLAG_WHITE (0.5) the AO alone, 0 neither
+            miss = math('Missing', 'MULTIPLY', math('Missing Offset', 'SUBTRACT', flags, 0.75, 500.0, -200.0), 4.0,
+                        700.0, -200.0, clamp=True)
+            white = math('White', 'ADD', math('White Scale', 'MULTIPLY', math(
+                'White Abs', 'ABSOLUTE', math('White Offset', 'SUBTRACT', flags, FLAG_WHITE, 500.0, -400.0), 0.0,
+                700.0, -400.0), -4.0, 900.0, -400.0), 1.5, 1100.0, -400.0, clamp=True)
         if layer in M_LAYERS:
             # decision 32: M = min(1, Level x (LO / Pivot) ^ Contrast)
             lom = math('M Level', 'MULTIPLY',
@@ -1136,8 +1267,7 @@ def _show(material, entry, pixels=None):
             rest = math('One Minus B', 'SUBTRACT', 1.0, val['Base'], 1300.0, 400.0)
             v = math('Result', 'ADD', math('B Times AO', 'MULTIPLY', val['Base'], ao, 1100.0, 200.0),
                      math('Rest Times M', 'MULTIPLY', rest, lom, 1500.0, 300.0), 1700.0, 0.0, clamp=True)
-        if layer in M_LAYERS:  # decision 49: LO 2 (Flatten LO White): LO shows 1, the combinations the AO alone
-            white = math('White', 'SUBTRACT', lo, 1.0, 1900.0, -400.0, clamp=True)
+        if layer in M_LAYERS:  # decision 49: Flatten LO White: LO shows 1, the combinations the AO alone
             wmix = add('White Mix', 'ShaderNodeMix', 2100.0, -200.0)
             wmix.data_type = 'FLOAT'
             links.new(white, _socket(wmix.inputs, 'Factor_Float'))
@@ -1226,9 +1356,9 @@ def _show(material, entry, pixels=None):
         hi_c = add('Clip High', 'ShaderNodeVectorMath', 1900.0, 0.0, 'MINIMUM')
         links.new(lo_c.outputs[0], hi_c.inputs[0])
         hi_c.inputs[1].default_value = (1.0, 1.0, 1.0)
-        sep = add('Separate GI', 'ShaderNodeSeparateColor', 700.0, -700.0)
-        links.new(g, sep.inputs[0])
-        shown = magenta(hi_c.outputs[0], missing_factor(sep.outputs[0], 2100.0, -200.0), 2100.0, 0.0)
+        # decision 67: the GI's alpha 0 on faces without a master
+        miss = math('Missing', 'SUBTRACT', 1.0, texs[1].outputs['Alpha'], 2100.0, -200.0, clamp=True)
+        shown = magenta(hi_c.outputs[0], miss, 2100.0, 0.0)
     else:
         shown = decode(texs[0].outputs['Color'], 500.0, 0.0)
     if full:  # the material's own outputs render it
@@ -1438,9 +1568,9 @@ def _auto_copy(ctx):
         print(f'Bake Preview: nothing to update (layer {layer}, {len(materials)} texture set(s))')
         return None
     if not bpy.app.background:  # Session 40: in steps while Blender stays usable
-        start(materials, layer, int(s.preview_resolution), need=need)
+        start(materials, layer, size_setting(s), need=need)
         return None
-    lines = run(ctx, materials, layer, int(s.preview_resolution), need=need)
+    lines = run(ctx, materials, layer, size_setting(s), need=need)
     print(f'Bake Preview: updated {len(materials)} texture set(s), {NAMES.get(layer, layer)}')
     for line in lines:
         print('Bake Preview:', line)
@@ -1453,18 +1583,29 @@ def on_check(_settings, _context):
     rebuild_live()
 
 
+def on_depth(_settings, _context):
+    """Decision 67: Preview Depth's update: the shown sets' images made again from the copies (no copy); a copy
+    running shows at the new depth when it ends."""
+    if _state['on'] and not _state['suspended'] and not copying():
+        hide_all()
+        show_all()
+
+
 def on_value(_settings, context):
     """Session 15: the sliders' update."""
     set_values(context)
 
 
 def show_all():
-    """The kept previews shown again (after a save or an export)."""
+    """The kept previews shown again (after a save or an export, a checkbox, Preview Depth): decision 67, their
+    pictures made again from the copies."""
+    scene = bpy.context.scene
+    depth, threads = scene.fss_ao_bake.preview_depth, int(scene.fss_ao_bake.threads)
     for name, entry in _state['sets'].items():
         material = bpy.data.materials.get(name)
-        if material is not None and 'images' in entry:
+        if material is not None and ('got' in entry or entry.get('tiny')):
             _hide(material)
-            _show(material, entry)
+            _show(material, entry, _pixels(entry, threads), set_depth(material, entry['layer'], depth))
 
 
 def present():
@@ -1512,7 +1653,7 @@ def run_steps(context, materials, layer, size, poll=None, keep=(), need=None):
             lines.append(f'{material.name}: no UV map found')
             continue
         threads = int(context.scene.fss_ao_bake.threads)
-        sub = _threaded(lambda e=entry: [_rgba(v, e.get('alpha'), threads) for v in e['images']], poll=poll)
+        sub = _threaded(_pixels, entry, threads, poll=poll)
         while True:
             try:
                 next(sub)
@@ -1520,16 +1661,18 @@ def run_steps(context, materials, layer, size, poll=None, keep=(), need=None):
                 pixels = stop.value
                 break
             yield 1.0, f'{material.name}: shown', True
-        _show(material, entry, pixels)
+        _show(material, entry, pixels, set_depth(material, layer, context.scene.fss_ao_bake.preview_depth))
         del pixels
         _state['sets'][material.name] = entry
         yield 1.0, f'{material.name}: shown', False
-        if entry['missing']:
+        if entry.get('tiny'):  # decision 67
+            lines.append(f"{material.name}: no {NAMES[layer]} master (magenta)")
+        elif entry['missing']:
             lines.append(f"{material.name}: {entry['missing']} px of faces without a {NAMES[layer]} master "
                          f"(magenta)")
         if entry['note']:
             lines.append(entry['note'])
-    _state.update(on=bool(_state['sets']), layer=layer, size=int(size), notes=lines,
+    _state.update(on=bool(_state['sets']), layer=layer, size=size, notes=lines,
                   need=None if need is None else {k: list(v) for k, v in need.items()})
     for key in [k for k in _copies if k not in _used and k not in keep]:  # decision 37: the last preview's kept
         del _copies[key]
@@ -1559,7 +1702,7 @@ class _InSteps:
         if got is None:
             return {'CANCELLED'}
         materials, layer, need = got
-        start(materials, layer, int(context.scene.fss_ao_bake.preview_resolution), need=need)
+        start(materials, layer, size_setting(context.scene.fss_ao_bake), need=need)
         return {'FINISHED'}
 
     def execute(self, context):
@@ -1569,7 +1712,7 @@ class _InSteps:
         if got is None:
             return {'CANCELLED'}
         materials, layer, need = got
-        lines = run(context, materials, layer, int(context.scene.fss_ao_bake.preview_resolution), need=need)
+        lines = run(context, materials, layer, size_setting(context.scene.fss_ao_bake), need=need)
         _report(self, lines, f"{NAMES[layer]} on {len(_state['sets'])} texture set(s)" + self.done_text)
         ao_bake._redraw()
         return {'FINISHED'}
@@ -1662,11 +1805,11 @@ class FSS_OT_AOPreviewUpdate(_InSteps, bpy.types.Operator):
             self.report({'WARNING'}, 'Bake Preview: nothing to update')
             return None
         invalidate()
-        size = int(context.scene.fss_ao_bake.preview_resolution)
+        size = size_setting(context.scene.fss_ao_bake)
         folder = store.bake_folder()
         for m in materials:
             for kind in layer_kinds(layer):
-                base = pfiles.base_path(folder, m.name, kind, size)
+                base = pfiles.base_path(folder, m.name, kind, set_size(m, size))
                 if base is not None:
                     pfiles.remove(base)
         return materials, layer, need
@@ -1675,7 +1818,8 @@ class FSS_OT_AOPreviewUpdate(_InSteps, bpy.types.Operator):
 class FSS_OT_AOPreviewOff(bpy.types.Operator):
     bl_idname = 'fss.ao_preview_off'
     bl_label = 'Preview Off'
-    bl_description = "Remove the preview: its nodes and images, the materials' outputs as they were"
+    bl_description = ("Remove the preview: its nodes and images, the materials' outputs as they were, and the copies "
+                      "held in memory (the next preview reads the copies kept in the bake folder)")
     bl_options = {'REGISTER'}
 
     @classmethod
@@ -1688,6 +1832,7 @@ class FSS_OT_AOPreviewOff(bpy.types.Operator):
         _want.update(names=None, need=None)
         n_mat, n_img = hide_all()
         _state.update(on=False, sets={}, notes=[], suspended='', need=None)
+        invalidate()  # decision 67: no copy held in memory without a preview
         self.report({'INFO'}, f'Bake Preview: off ({n_mat} material(s), {n_img} image(s))')
         ao_bake._redraw()
         return {'FINISHED'}
@@ -1696,7 +1841,8 @@ class FSS_OT_AOPreviewOff(bpy.types.Operator):
 class FSS_OT_AOPreviewCancel(bpy.types.Operator):
     bl_idname = 'fss.ao_preview_cancel'
     bl_label = 'Cancel'
-    bl_description = 'Stop the copy: no preview is shown (copies already finished stay kept for the next preview)'
+    bl_description = ('Stop the copy: no preview is shown (copies already finished stay in the bake folder for the '
+                      'next preview)')
     bl_options = {'REGISTER'}
 
     @classmethod
@@ -1706,6 +1852,7 @@ class FSS_OT_AOPreviewCancel(bpy.types.Operator):
     def execute(self, context):
         cancel_copy('Cancel')
         _want.update(names=None, need=None)
+        invalidate()  # decision 67: no copy held in memory without a preview
         self.report({'INFO'}, 'Bake Preview: cancelled')
         return {'FINISHED'}
 
@@ -1735,6 +1882,7 @@ def draw(layout, context):
     row = box.row(align=True)
     row.prop(s, 'preview_layer', text='')
     row.prop(s, 'preview_resolution', text='')
+    row.prop(s, 'preview_depth', text='')  # decision 67
     layer = current_layer(s)
     if layer == 'ALBEDO_GI':  # P19: preview only
         box.prop(s, 'preview_gi_strength')
@@ -1755,7 +1903,7 @@ def draw(layout, context):
     shown = ', '.join(names[:4]) + (f' and {len(names) - 4} more' if len(names) > 4 else '')
     col = box.column(align=True)
     which = 'selected objects' if _state['need'] is not None else 'all objects'  # decision 56
-    col.label(text=f"{NAMES.get(_state['layer'], _state['layer'])}, {_state['size']} px, {which}: {shown}",
+    col.label(text=f"{NAMES.get(_state['layer'], _state['layer'])}, {size_text(_state['size'])}, {which}: {shown}",
               icon='INFO')
     if _state['suspended'] == 'export':
         col.label(text='Removed for the export: shown again after it', icon='BLANK1')

@@ -113,8 +113,9 @@ def read_record(base):
 
 
 def read(base, record, threads=None):
-    """(rows uint16 (H, W, 3) the bottom row first, owner uint16 (H, W), missing, white bool (H, W)) of a stored copy
-    whose record read_record returned; None when its images do not read or do not match the record."""
+    """(rows uint16 (H, W, C) the bottom row first, owner uint16 (H, W), missing, white bool (H, W)) of a stored copy
+    whose record read_record returned; None when its images do not read or do not match the record. C: 1 for a grey
+    kind (light-occlusion journal decision 67: the Preview keeps it as one channel), else 3."""
     png, own, _rec = paths(base)
     W, H = record['size']
     try:
@@ -132,12 +133,8 @@ def read(base, record, threads=None):
         return None
     nat = core.native_copy()
     if not nat.unavailable():  # the same arrays from one threaded pass each (performance-pass journal)
-        if vals.shape[2] == 1:
-            vals = nat.preview_grey3(vals, threads)
         owner, missing, white = nat.preview_owner(ov, OWNER_MAX, MISSING_BIT, WHITE_BIT, threads)
         return np.ascontiguousarray(vals), owner, missing, white
-    if vals.shape[2] == 1:
-        vals = np.repeat(vals, 3, axis=2)
     missing = (ov & MISSING_BIT) != 0
     white = (ov & WHITE_BIT) != 0
     owner = (ov & np.uint16(OWNER_MAX)).astype(np.uint16)

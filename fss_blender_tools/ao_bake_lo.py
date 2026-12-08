@@ -15,8 +15,8 @@ the light E arriving there, whatever the surface's own colour (a black surface i
 The bake (P16): Cycles DIFFUSE, direct and indirect, colour off, selected to active from the object's temporary
 object onto the core and skirt pieces of the LO layout (the AO master's islands at LO Density), per tile and view as
 the AO bake. LO = lum(E) (Rec. 709); with Bounce Surfaces Grey, LO from a second bake with every surface the grey.
-GI tint = E / its largest channel, neutral where lum(E) < LIT. The poses of a mover (decision 34: only an object that
-moves itself): Most Lit (the highest LO, its colour taken along); a shared mesh's copies combined as its AO's setting says. The raw E is written sRGB-encoded (.lo_raw_*.jxl),
+GI tint = E / its largest channel, neutral where lum(E) < LIT. The LO Poses (decisions 47 and 68: any object, at
+each pose's frame every object where it stands then): Most Lit (the highest LO, its colour taken along); a shared mesh's copies combined as its AO's setting says. The raw E is written sRGB-encoded (.lo_raw_*.jxl),
 denoised by OIDN (as a colour, hdr), then split into the LO and GI images (ao_bake_core.LO_KINDS) and removed.
 
 FSS OptiX (LO baker journal 20261202.optix-lo-baker.md, decisions 5 to 7): when the runner's FSS OptiX baker runs
@@ -686,6 +686,7 @@ def lo_item(item):
     if uv_name not in ev['uv']:
         return dict(status='skipped', reason=f'no UV map {uv_name} in the baked file')
     mh = core.mesh_hash(ev)
+    th = core.topo_hash(ev)  # bake decision 117
     sizes = item['tex_size']
     skip = set(item['skip_slots'])
     sel = np.array([(m_ not in skip) and (str(int(m_)) in sizes) for m_ in ev['mat'].tolist()], dtype=bool)
@@ -732,8 +733,7 @@ def lo_item(item):
     bk = R.NATIVE['baker']  # FSS OptiX (decision 5), or None: Cycles
     baker = R.native.NAME if bk is not None else 'Cycles'
     if bk is not None:  # the baker's largest tile
-        while tile > core.TILE_MIN and tile * tile > int(bk.ready['max_tile_pixels'] or tile * tile):
-            tile //= 2
+        tile = core.fit_tile_pixels(W, H, tile, int(bk.ready['max_tile_pixels'] or 0))
     tiles = core.tile_grid(W, H, tile)
     n = len(tiles)
     R.log(f"  {item['name']}: {' and '.join(core.LO_NAMES[g] for g in groups)} by {baker}, LO master {W} x {H} px "
@@ -1035,8 +1035,8 @@ def lo_item(item):
     pose_key = [list(c['poses']) if c.get('poses') else None for c in (item.get('copies') or [item])]
     pose_key = pose_key if any(k is not None for k in pose_key) else None
     for g in groups:
-        layers[g] = dict(mesh_hash=mh, settings=dict(rec), baked_at=stamp, views=len(views), combine=combine,
-                         poses=pose_key,
+        layers[g] = dict(mesh_hash=mh, topo_hash=th, settings=dict(rec), baked_at=stamp, views=len(views),
+                         combine=combine, poses=pose_key,
                          most_lit=any(v['most_lit'] for v in views), denoise=dn, portals=len(S['portals']),
                          decals=len(S['decals']), occluders=len(item['occluders']), baker=baker,
                          baker_version=bk.version if bk is not None else bpy.app.version_string,

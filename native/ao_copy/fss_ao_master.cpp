@@ -13,7 +13,9 @@
 // - fss_ao_copy_neighbours: copy_context's welded neighbours (_neighbours, edge_groups); fss_ao_copy_cover: the
 //   triangles' cover of a window (raster_window's owners >= 0), in bands;
 // - fss_ao_copy_hinge: _hinged_uv (the neighbour laid flat across the edge), its least squares by a Jacobi rotation
-//   (decision 46: its last bits may differ from numpy's lstsq).
+//   (decision 46: its last bits may differ from numpy's lstsq);
+// - interface version 13 (auto-bake decision 118, the rule's touch): touch_window, the texels a triangle overlaps
+//   whose centre no triangle covers, padding step 1 with the nearest touching triangle's value.
 //
 // Built as fss_ao_copy.cpp is (/fp:precise, no /arch:AVX2: no FMA contraction). numpy's orders (fss_ao_copy.cpp's
 // header): np.add.reduce of a contiguous axis is 0 + a pairwise sum (three values one after the other);
@@ -283,8 +285,10 @@ struct WinBuf {
     std::vector<double> out;  // n_comp x h x w
     std::vector<int64_t> owner, steps, grown;
     std::vector<int32_t> count;
+    std::vector<double> dist;  // h x w: a touched texel's distance to its triangle (decision 118), -1 elsewhere
     void size(int64_t nc, int64_t n) {
         out.resize((size_t)(nc * n));
+        dist.resize((size_t)n);
         owner.resize((size_t)n);
         steps.resize((size_t)n);
         grown.resize((size_t)n);
@@ -292,15 +296,107 @@ struct WinBuf {
     }
 };
 
-enum Stat { S_INSIDE, S_PADDING, S_CL_IN, S_CL_PAD, S_NO_NB, S_FOLD, S_STACKED, S_SOFT, S_CAPPED, S_N };
+enum Stat { S_INSIDE, S_PADDING, S_CL_IN, S_CL_PAD, S_NO_NB, S_FOLD, S_STACKED, S_SOFT, S_CAPPED, S_TOUCHED, S_N };
+
+const double TOUCH_EPS = 1e-9;  // decision 118: a triangle touches a texel when they overlap by more than this, px
+
+// Auto-bake decision 118: whether the UV triangle uv (3 x 2 target px) and the texel X..X+1, Y..Y+1 overlap with some
+// area: no separating axis (x, y, the three edge normals) on which their projections overlap by at most TOUCH_EPS px
+bool tri_touches(const double *uv, double X, double Y) {
+    const double mnx = std::min(uv[0], std::min(uv[2], uv[4])), mxx = std::max(uv[0], std::max(uv[2], uv[4]));
+    const double mny = std::min(uv[1], std::min(uv[3], uv[5])), mxy = std::max(uv[1], std::max(uv[3], uv[5]));
+    if (mxx <= X + TOUCH_EPS || mnx >= X + 1.0 - TOUCH_EPS || mxy <= Y + TOUCH_EPS || mny >= Y + 1.0 - TOUCH_EPS)
+        return false;
+    const double cx = X + 0.5, cy = Y + 0.5;
+    for (int e = 0; e < 3; e++) {
+        const double *a = uv + 2 * e, *b = uv + 2 * ((e + 1) % 3), *c = uv + 2 * ((e + 2) % 3);
+        const double nx = a[1] - b[1], ny = b[0] - a[0];
+        const double len = std::sqrt(nx * nx + ny * ny);
+        if (!(len > 0)) return false;
+        const double pa = a[0] * nx + a[1] * ny, pc = c[0] * nx + c[1] * ny;
+        const double tlo = std::min(pa, pc), thi = std::max(pa, pc);
+        const double sc = cx * nx + cy * ny, r = 0.5 * (std::fabs(nx) + std::fabs(ny)), e_ = TOUCH_EPS * len;
+        if (thi <= sc - r + e_ || tlo >= sc + r - e_) return false;
+    }
+    return true;
+}
+
+// The distance from (px, py) to the nearest point of the UV triangle uv (0 inside it; Ericson's closest point on a
+// triangle, in 2D)
+double tri_distance(const double *uv, double px, double py) {
+    const double ax = uv[0], ay = uv[1], bx = uv[2], by = uv[3], cx = uv[4], cy = uv[5];
+    const double abx = bx - ax, aby = by - ay, acx = cx - ax, acy = cy - ay;
+    auto len = [&](double qx, double qy) { return std::sqrt((px - qx) * (px - qx) + (py - qy) * (py - qy)); };
+    const double apx = px - ax, apy = py - ay;
+    const double d1 = abx * apx + aby * apy, d2 = acx * apx + acy * apy;
+    if (d1 <= 0 && d2 <= 0) return len(ax, ay);
+    const double bpx = px - bx, bpy = py - by;
+    const double d3 = abx * bpx + aby * bpy, d4 = acx * bpx + acy * bpy;
+    if (d3 >= 0 && d4 <= d3) return len(bx, by);
+    const double vc = d1 * d4 - d3 * d2;
+    if (vc <= 0 && d1 >= 0 && d3 <= 0) {
+        const double v = d1 / (d1 - d3);
+        return len(ax + v * abx, ay + v * aby);
+    }
+    const double cpx = px - cx, cpy = py - cy;
+    const double d5 = abx * cpx + aby * cpy, d6 = acx * cpx + acy * cpy;
+    if (d6 >= 0 && d5 <= d6) return len(cx, cy);
+    const double vb = d5 * d2 - d1 * d6;
+    if (vb <= 0 && d2 >= 0 && d6 <= 0) {
+        const double v = d2 / (d2 - d6);
+        return len(ax + v * acx, ay + v * acy);
+    }
+    const double va = d3 * d6 - d5 * d4;
+    if (va <= 0 && (d4 - d3) >= 0 && (d5 - d6) >= 0) {
+        const double v = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return len(bx + v * (cx - bx), by + v * (cy - by));
+    }
+    return 0.0;
+}
+
+// Decision 118: the texels of the window x0, y0, w, h whose centre no triangle owns (owner < 0) and that a triangle
+// touches: touch[i] the triangle whose nearest point is nearest the texel's centre (ties: the lowest index), dist[i]
+// that distance; touch -1 elsewhere. Triangles with a corner not finite or without UV area touch nothing.
+void touch_window(const fss_ao_copy_mesh &mesh, int64_t x0, int64_t y0, int64_t w, int64_t h, const int64_t *owner,
+                  int64_t *touch, double *dist) {
+    const int64_t n = w * h;
+    std::fill(touch, touch + n, (int64_t)-1);
+    std::fill(dist, dist + n, std::numeric_limits<double>::infinity());
+    for (int64_t t = 0; t < mesh.n_tris; t++) {
+        const double *uv = mesh.uvpx + 6 * t;
+        bool finite = true;
+        for (int c = 0; c < 6; c++) finite = finite && std::isfinite(uv[c]);
+        if (!finite) continue;
+        const double d = (uv[2] - uv[0]) * (uv[5] - uv[1]) - (uv[4] - uv[0]) * (uv[3] - uv[1]);
+        if (!(d != 0.0)) continue;
+        const double mnx = std::min(uv[0], std::min(uv[2], uv[4])), mxx = std::max(uv[0], std::max(uv[2], uv[4]));
+        const double mny = std::min(uv[1], std::min(uv[3], uv[5])), mxy = std::max(uv[1], std::max(uv[3], uv[5]));
+        if (mxx <= (double)x0 || mnx >= (double)(x0 + w) || mxy <= (double)y0 || mny >= (double)(y0 + h)) continue;
+        const int64_t xa = (int64_t)std::max((double)x0, std::floor(mnx));
+        const int64_t xb = (int64_t)std::min((double)(x0 + w - 1), std::ceil(mxx) - 1.0);
+        const int64_t ya = (int64_t)std::max((double)y0, std::floor(mny));
+        const int64_t yb = (int64_t)std::min((double)(y0 + h - 1), std::ceil(mxy) - 1.0);
+        for (int64_t Y = ya; Y <= yb; Y++)
+            for (int64_t X = xa; X <= xb; X++) {
+                const int64_t i = (Y - y0) * w + (X - x0);
+                if (owner[i] >= 0 || !tri_touches(uv, (double)X, (double)Y)) continue;
+                const double d_ = tri_distance(uv, (double)X + 0.5, (double)Y + 0.5);
+                if (d_ < dist[i]) {
+                    dist[i] = d_;
+                    touch[i] = t;
+                }
+            }
+    }
+}
 
 // copy_master for the window x0, y0, w, h: out (n_comp x h x w, -1 where nothing is written), owner, steps, count
 // (h x w), grown (h x w, the dilation's owners), stats[S_N] (the last component's clamped and softened counts, as
-// apply_set_steps' info), levels[65] (inside pixels per level)
+// apply_set_steps' info), levels[65] (inside pixels per level), near_out (h x w, may be null: a touched texel's
+// distance to its triangle, -1 elsewhere; decision 118)
 int32_t copy_window(const fss_ao_master *ms, int64_t nc, const fss_ao_copy_mesh &mesh, const fss_ao_copy_rule &rule,
                     int64_t x0, int64_t y0, int64_t w, int64_t h, int64_t threads, HingeMemo &memo, double *out,
                     int64_t *owner, int64_t *steps, int32_t *count, int64_t *grown, int64_t *stats, int64_t *levels,
-                    const volatile int64_t *stop) {
+                    double *near_out, const volatile int64_t *stop) {
     // stop (may be null): checked between the window's stages (Cancel; the run's result is then dropped)
 #define FSS_STOPPED()     if (stop && *stop) return FSS_AO_COPY_E_STOPPED
     const int64_t T = mesh.n_tris, n = w * h;
@@ -409,8 +505,34 @@ int32_t copy_window(const fss_ao_master *ms, int64_t nc, const fss_ao_copy_mesh 
     }
     // the padding: the owners grown `padding` steps
     FSS_STOPPED();
-    rc = fss_ao_copy_dilate(owner, w, h, rule.padding, nullptr, threads, grown, steps);
-    if (rc != FSS_AO_COPY_OK) return rc;
+    const bool touch_rule = rule.touch != 0 && rule.padding > 0;
+    std::vector<int64_t> touch;
+    std::vector<double> dist;
+    if (touch_rule) {
+        // auto-bake decision 118: the texels a triangle touches are step 1 with the owners' 8-neighbours; the steps
+        // beyond grow from both, up to `padding`
+        touch.resize((size_t)n);
+        dist.resize((size_t)n);
+        touch_window(mesh, x0, y0, w, h, owner, touch.data(), dist.data());
+        rc = fss_ao_copy_dilate(owner, w, h, 1, nullptr, threads, grown, steps);
+        if (rc != FSS_AO_COPY_OK) return rc;
+        std::vector<int64_t> seed((size_t)n);
+        for (int64_t i = 0; i < n; i++) {
+            const bool t_ = owner[i] < 0 && touch[(size_t)i] >= 0;
+            seed[(size_t)i] = t_ ? touch[(size_t)i] : grown[i];
+            stats[S_TOUCHED] += t_ ? 1 : 0;
+        }
+        FSS_STOPPED();
+        rc = fss_ao_copy_dilate(seed.data(), w, h, rule.padding - 1, nullptr, threads, grown, steps);
+        if (rc != FSS_AO_COPY_OK) return rc;
+        for (int64_t i = 0; i < n; i++)
+            steps[i] = owner[i] >= 0 ? 0 : (seed[(size_t)i] >= 0 ? 1 : (steps[i] > 0 ? steps[i] + 1 : -1));
+    } else {
+        rc = fss_ao_copy_dilate(owner, w, h, rule.padding, nullptr, threads, grown, steps);
+        if (rc != FSS_AO_COPY_OK) return rc;
+    }
+    if (near_out)
+        for (int64_t i = 0; i < n; i++) near_out[i] = touch_rule && touch[(size_t)i] >= 0 ? dist[(size_t)i] : -1.0;
     int64_t n_pad = 0;
     for (int64_t i = 0; i < n; i++) n_pad += (owner[i] < 0 && grown[i] >= 0) ? 1 : 0;
     stats[S_PADDING] = n_pad;
@@ -431,9 +553,11 @@ int32_t copy_window(const fss_ao_master *ms, int64_t nc, const fss_ao_copy_mesh 
                 bary(tu, cx, cy, bc);
                 const int km = argmin3(bc);
                 const int64_t U = mesh.nb[3 * g + km];
-                // its own triangle without a neighbour across that edge or with its centre not beyond the edge
-                bool flat = U < 0 || bc[km] >= 0;
-                if (U < 0) stats[S_NO_NB]++;
+                // decision 118: a touched texel reads the triangle touching it (its value clamped onto it); else its
+                // own triangle without a neighbour across that edge or with its centre not beyond the edge
+                const bool touched = touch_rule && touch[(size_t)(j * w + i)] >= 0;
+                bool flat = touched || U < 0 || bc[km] >= 0;
+                if (!touched && U < 0) stats[S_NO_NB]++;
                 if (!flat) {  // decision 78: not beyond a sharp fold
                     const double *a = mesh.tri_normal + 3 * g, *b = mesh.tri_normal + 3 * U;
                     if ((a[0] * b[0] + a[2] * b[2]) + a[1] * b[1] < rule.fold_cos) {
@@ -500,7 +624,7 @@ int32_t copy_window(const fss_ao_master *ms, int64_t nc, const fss_ao_copy_mesh 
 }
 
 bool rule_ok(const fss_ao_copy_rule *r) {
-    return r && r->padding >= 0 && r->kmax >= 1 && r->kmax <= FSS_AO_COPY_MAX_LEVEL && r->blend_min >= 1 &&
+    return r && r->padding >= 0 && (r->touch == 0 || (r->touch == 1 && r->padding < 2047)) && r->kmax >= 1 && r->kmax <= FSS_AO_COPY_MAX_LEVEL && r->blend_min >= 1 &&
            r->blend_min <= FSS_AO_COPY_MAX_LEVEL && r->filter >= 0 && r->filter <= 2 && r->chunk >= 1;
 }
 
@@ -675,7 +799,7 @@ FSS_AO_COPY_API int32_t fss_ao_copy_cover(const double *uvpx, int64_t n_tris, in
 FSS_AO_COPY_API int32_t fss_ao_copy_window(const fss_ao_master *masters, int64_t n_comp, const fss_ao_copy_mesh *mesh,
                                            const fss_ao_copy_rule *rule, int64_t x0, int64_t y0, int64_t w, int64_t h,
                                            int64_t threads, double *out, int64_t *owner, int64_t *steps,
-                                           int32_t *count, int64_t *stats, int64_t *levels) {
+                                           int32_t *count, int64_t *stats, int64_t *levels, double *dist) {
     if (!masters || n_comp < 1 || !mesh_ok(mesh) || !rule_ok(rule) || w < 0 || h < 0 || threads < 1 ||
         threads > 1024 || !stats || !levels)
         return FSS_AO_COPY_E_ARGS;
@@ -689,7 +813,7 @@ FSS_AO_COPY_API int32_t fss_ao_copy_window(const fss_ao_master *masters, int64_t
         HingeMemo memo;
         std::vector<int64_t> grown((size_t)(w * h));
         return copy_window(masters, n_comp, *mesh, *rule, x0, y0, w, h, threads, memo, out, owner, steps, count,
-                           grown.data(), stats, levels, nullptr);
+                           grown.data(), stats, levels, dist, nullptr);
     } catch (const std::bad_alloc &) {
         return FSS_AO_COPY_E_MEMORY;
     } catch (...) {
@@ -746,7 +870,7 @@ FSS_AO_COPY_API int32_t fss_ao_copy_run(const fss_ao_master *masters, int64_t n_
             buf.size(nc, n);
             int32_t rc = copy_window(masters, nc, *mesh, *rule, x0, hy0, w, hh, threads, memo, buf.out.data(),
                                      buf.owner.data(), buf.steps.data(), buf.count.data(), buf.grown.data(), stats,
-                                     levels, jb.stop);
+                                     levels, buf.dist.data(), jb.stop);
             if (rc != FSS_AO_COPY_OK) {
                 delete res;
                 return rc;
@@ -771,7 +895,15 @@ FSS_AO_COPY_API int32_t fss_ao_copy_run(const fss_ao_master *masters, int64_t n_
                         res->n_inside++;
                     } else if (ow < 0 && buf.steps[(size_t)k] > 0 && buf.steps[(size_t)k] <= rule->padding && o0[k] >= 0) {
                         res->pend_idx.push_back((j + hy0) * jb.W + i + x0);
-                        res->pend_step.push_back((int32_t)buf.steps[(size_t)k]);
+                        int64_t key = buf.steps[(size_t)k];
+                        if (rule->touch) {  // decision 118: the step's priority key (fss_ao_copy_run)
+                            const double nv = buf.dist[(size_t)k];
+                            const int64_t sub = nv >= 0 ? std::min<int64_t>(FSS_AO_COPY_PAD_KEY - 2,
+                                                                             (int64_t)std::floor(nv * FSS_AO_COPY_PAD_KEY))
+                                                        : FSS_AO_COPY_PAD_KEY - 1;
+                            key = key * FSS_AO_COPY_PAD_KEY + sub;
+                        }
+                        res->pend_step.push_back((int32_t)key);
                         for (int64_t c = 0; c < nc; c++) pq[(size_t)c].push_back(quantize(buf.out[(size_t)(c * n + k)]));
                         res->n_pend++;
                     }

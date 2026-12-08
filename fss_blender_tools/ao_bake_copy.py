@@ -47,10 +47,11 @@ import numpy as np
 
 LIB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'lib', 'ao_copy', 'windows-x64')
 DLL = 'fss_ao_copy.dll'
-VERSION = 12  # the interface this module expects (fss_ao_copy_version)
+VERSION = 13  # the interface this module expects (fss_ao_copy_version)
 CPUS = os.cpu_count() or 2  # the PC's logical processors
 THREADS = max(2, CPUS // 2)  # Threads 0, Auto (apply-native-copy decision 5): half the logical processors, at least 2
 MAX_LEVEL = 64  # sub-samples per pixel axis the DLL takes at most (copy_master's kmax is 16)
+PAD_KEY = 1 << 20  # FSS_AO_COPY_PAD_KEY: a padding texel's priority key is step x PAD_KEY + sub (decision 118)
 ERRORS = {-1: 'bad arguments', -2: 'out of memory', -3: 'internal error', -4: 'file error', -5: 'bad file',
           -6: 'JPEG XL library not loaded', -7: 'a PNG not read by the C++ reader', -8: 'an output buffer too small',
           -9: 'stopped'}
@@ -90,7 +91,7 @@ class CopyRule(Structure):
     """fss_ao_copy_rule: copy_master's rule, every field 8 bytes."""
     _fields_ = [('padding', c_int64), ('kmax', c_int64), ('blend', c_int64), ('blend_min', c_int64),
                 ('filter', c_int64), ('fold_cos', c_double), ('chunk', c_int64), ('soft_cos', c_double),
-                ('soften', c_void_p), ('hinge', HINGE_FN), ('hinge_user', c_void_p)]
+                ('soften', c_void_p), ('hinge', HINGE_FN), ('hinge_user', c_void_p), ('touch', c_int64)]
 
 
 class CopyJob(Structure):
@@ -213,7 +214,7 @@ def load():
             'fss_ao_mesh_hash': (c_int32, [p, i64, p, i64, p, i64, i64, i64, p]),
             'fss_ao_occlusion': (c_int32, [p, p, p, i64, i64, i64, c_double, c_double, c_double, c_double, i64, p]),
             'fss_ao_copy_window': (c_int32, [p, i64, POINTER(CopyMesh), POINTER(CopyRule), i64, i64, i64, i64, i64,
-                                             p, p, p, p, p, p]),
+                                             p, p, p, p, p, p, p]),
             'fss_ao_copy_run': (c_int32, [p, i64, POINTER(CopyMesh), POINTER(CopyRule), POINTER(CopyJob),
                                           POINTER(c_void_p), p]),
             'fss_ao_copy_result_take': (c_int32, [p, p, p, p, p, p]),
@@ -722,12 +723,14 @@ def mesh_struct(pos, tris, uvpx, ctx):
     return s, arrs
 
 
-def rule_struct(padding, kmax, blend, blend_min, edge_filter, fold_cos, chunk, soften_struct_=None, hinge=None):
-    """fss_ao_copy_rule; hinge: a HINGE_FN (the Python fit) or None (the C++ fit)."""
+def rule_struct(padding, kmax, blend, blend_min, edge_filter, fold_cos, chunk, soften_struct_=None, hinge=None,
+                touch=False):
+    """fss_ao_copy_rule; hinge: a HINGE_FN (the Python fit) or None (the C++ fit); touch: auto-bake decision 118
+    (every texel a face touches filled, as padding step 1)."""
     return CopyRule(padding=int(padding), kmax=int(kmax), blend=int(bool(blend)), blend_min=int(blend_min),
                     filter=int(edge_filter), fold_cos=float(fold_cos), chunk=int(chunk), soft_cos=0.0,
                     soften=ctypes.addressof(soften_struct_) if soften_struct_ is not None else None,
-                    hinge=hinge if hinge is not None else HINGE_FN(), hinge_user=None)
+                    hinge=hinge if hinge is not None else HINGE_FN(), hinge_user=None, touch=int(bool(touch)))
 
 
 def _masters(preps, tri_normal, surface_cos, surface):
@@ -772,9 +775,9 @@ def python_hinge(fit, memo, errors):
 
 
 def window(preps, tri_normal, surface_cos, surface, mesh, rule, crop, threads, errors=None):
-    """fss_ao_copy_window: (out (n_comp, h, w), owner, steps, count, stats (9), levels (65)) of copy_master's window
-    crop = (x0, y0, w, h) for the components preps (Prepared, one master each; surface: each one's surface-aware
-    read)."""
+    """fss_ao_copy_window: (out (n_comp, h, w), owner, steps, count, stats (10), levels (65), dist (h, w): a touched
+    texel's distance to its face, -1 elsewhere (decision 118)) of copy_master's window crop = (x0, y0, w, h) for the
+    components preps (Prepared, one master each; surface: each one's surface-aware read)."""
     dll = loaded()
     x0, y0, w, h = (int(v) for v in crop)
     ms, keep = _masters(preps, tri_normal, surface_cos, surface)
@@ -783,24 +786,26 @@ def window(preps, tri_normal, surface_cos, surface, mesh, rule, crop, threads, e
     owner = np.empty((max(h, 0), max(w, 0)), np.int64)
     steps = np.empty((max(h, 0), max(w, 0)), np.int64)
     count = np.empty((max(h, 0), max(w, 0)), np.int32)
-    stats = np.zeros(9, np.int64)
+    dist = np.empty((max(h, 0), max(w, 0)), np.float64)
+    stats = np.zeros(10, np.int64)
     levels = np.zeros(MAX_LEVEL + 1, np.int64)
     rc = dll.fss_ao_copy_window(ctypes.addressof(ms), n, ctypes.byref(mesh), ctypes.byref(rule), x0, y0, w, h,
                                 threads_of(threads), _addr(out), _addr(owner), _addr(steps), _addr(count), _addr(stats),
-                                _addr(levels))
+                                _addr(levels), _addr(dist))
     if errors is not None:
         errors.check()
     if rc == -6:
         raise CopyError('fss_ao_copy_window: pow of ucrtbase.dll (the C runtime numpy uses) not found')
     _check(rc, 'window')
     del keep
-    return out, owner, steps, count, stats, levels
+    return out, owner, steps, count, stats, levels, dist
 
 
 def run(preps, tri_normal, surface_cos, surface, mesh, rule, job, errors=None):
     """fss_ao_copy_run: one master's bands (job: a CopyJob). Returns (inside (h, w) bool, vals (min(n_comp, n_q) arrays
     of the inside texels), pend_idx, pend_step, pend_vals (n_comp arrays), counts (inside, padding, stacked_px,
-    softened_px)); StopCopy when the job's stop flag was set."""
+    softened_px)); StopCopy when the job's stop flag was set. pend_step: the step, or with rule.touch its priority key
+    (step x PAD_KEY + sub, decision 118)."""
     dll = loaded()
     ms, keep = _masters(preps, tri_normal, surface_cos, surface)
     n = len(preps)

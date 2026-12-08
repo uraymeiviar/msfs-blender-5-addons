@@ -221,8 +221,12 @@ that bake does not bake.
    Attribute node for a vertex colour source; Cycles `EMIT` at Channel Samples, default 64).
 3. **Apply** (`ao_bake_apply.py`, through Run): per texture set and ticked channel, `ao_bake_core.copy_master` in the
    C++ DLL (`ao_bake_copy.py`, `lib/ao_copy/`, source `native/ao_copy/`), with padding (decision 78: beyond a fold
-   over 30 degrees the padding continues its own face), Soften and the per-object rule; a channel whose mesh changed
-   is applied anyway, with a warning (decisions 73, 85); faces without a master keep their pixels. Each master's
+   over 30 degrees the padding continues its own face; decision 118: every texel a face touches is filled, a texel
+   whose centre no face covers as padding step 1 with the value of the touching face nearest its centre, the padding
+   growing from it too up to its width; between objects a covered centre first, then the smaller step, at step 1 a
+   touched texel before another's padding and the nearer face of two), Soften and the per-object rule; a channel
+   whose mesh changed is applied anyway, with a warning (decisions 73, 85); faces without a master keep their
+   pixels. Each master's
    whole copy, its bands, Soften's folds and candidate edges and the padding's hinge included, is one DLL call
    (`fss_ao_copy_run`, light-occlusion journal decision 46); the masters are copied on several worker threads at
    once and written in their order (decision 44). Apply AO's

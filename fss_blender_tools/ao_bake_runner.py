@@ -655,6 +655,7 @@ def bake_item(item, coll):
     if uv_name not in ev['uv']:
         return dict(status='skipped', reason=f'no UV map {uv_name} in the baked file')
     mh = core.mesh_hash(ev)
+    th = core.topo_hash(ev)  # bake decision 117: the triangles alone, recorded with every layer
     sizes = item['tex_size']  # per material index of a texture set (decision 30: no other face is baked)
     skip = set(item['skip_slots'])
     sel = np.array([(m not in skip) and (str(int(m)) in sizes) for m in ev['mat'].tolist()], dtype=bool)
@@ -697,11 +698,10 @@ def bake_item(item, coll):
                    else len(frames or [0]))
         tile, est, fits = core.choose_tile(W, H, BUDGET, ws0 or 0, views=n_views)
     if bk is not None:  # the baker's largest tile
-        while tile > core.TILE_MIN and tile * tile > int(bk.ready['max_tile_pixels'] or tile * tile):
-            tile //= 2
+        tile = core.fit_tile_pixels(W, H, tile, int(bk.ready['max_tile_pixels'] or 0))
     tiles = core.tile_grid(W, H, tile)
     n = len(tiles)
-    nb = -(-H // tile)  # bands
+    nb = len(core.tile_spans(H, tile))  # bands
     gb = 2 ** 30
     if dist != float(SET['ao_distance']):
         log(f"  {item['name']}: AO distance {dist * 1000:g} mm (auto, its longest box axis)")
@@ -1093,7 +1093,8 @@ def bake_item(item, coll):
                  sample_split=SPLIT,
                  view_samples=view_samples, baker=baker,
                  occluder_mode=item.get('occluder_mode', 'SCENE'),
-                 mesh_hash=mh, mesh_hash_at_job=item.get('mesh_hash'), surround_hash=item['surround_hash'],
+                 mesh_hash=mh, topo_hash=th, mesh_hash_at_job=item.get('mesh_hash'),
+                 surround_hash=item['surround_hash'],
                  density=float(D), W=int(W), H=int(H), tris=int(len(tri_src)), islands=int(m['n_islands']),
                  samples=int(samples), ao_distance=dist, method=core.METHOD,
                  uv=uv_name, occluders=[o['name'] for o in item['occluders']], mover=bool(item.get('mover')),
@@ -1851,6 +1852,7 @@ def channel_item(item, coll, ao=False):
     if uv_name not in ev['uv']:
         return dict(status='skipped', reason=f'no UV map {uv_name} in the baked file')
     mh = core.mesh_hash(ev)
+    th = core.topo_hash(ev)  # bake decision 117
     sizes = item['tex_size']
     skip = set(item['skip_slots'])
     sel = np.array([(m_ not in skip) and (str(int(m_)) in sizes) for m_ in ev['mat'].tolist()], dtype=bool)
@@ -2246,13 +2248,15 @@ def channel_item(item, coll, ao=False):
     entry = _index_entry(key) if kept else None
     if entry is None:  # a new layout: an entry of the layout and the channels only (AO missing, decision 81)
         entry = dict(key=key, kind=item['kind'], name=item['name'], object=obj.name, mesh=obj.data.name,
-                     mesh_hash=mh, density=float(m['density']), W=int(W), H=int(H), tris=int(len(tri_src)),
+                     mesh_hash=mh, topo_hash=th, density=float(m['density']), W=int(W), H=int(H),
+                     tris=int(len(tri_src)),
                      islands=int(m['n_islands']), uv=uv_name, method=core.METHOD, schema=core.SCHEMA, baked_at=stamp)
     ch = dict(entry.get('channels') or {})
     for g in groups:
         if g == 'ao':
             continue
-        ch[g] = dict(mesh_hash=mh, baked_at=stamp, samples=0 if g in dv else int(CH_SAMPLES), object=src_obj.name,
+        ch[g] = dict(mesh_hash=mh, topo_hash=th, baked_at=stamp, samples=0 if g in dv else int(CH_SAMPLES),
+                     object=src_obj.name,
                      skipped=sorted(skipped.get(g, [])), map_differs_px=int(differs))
         if g in vc:  # rule item 5: the source; a bake from the material drops it (the entry written anew)
             ch[g]['source'] = dict(vertex_color=vc_attr, attribute=VC_ATTRIBUTE, mode=eff[g])
@@ -2266,7 +2270,8 @@ def channel_item(item, coll, ao=False):
                                   mode='MULTIPLY' if ao_traced else 'OVERWRITE', attributes=attrs)
         if not ao_traced:
             entry['denoise'] = None
-        entry.update(mesh_hash=mh, baked_at=stamp)
+        entry.update(mesh_hash=mh, topo_hash=th, baked_at=stamp)
+        entry.pop('ao_blends', None)  # light-occlusion journal decision 70: a new AO, the blends gone
     if 'emis' in groups and combine and 'emis' not in vc and 'emis' not in cv:  # decision 87: how it was combined
         ch['emis'].update(combine=combine,
                           copies=[o.name for o, _l in copy_mats] if copy_mats else [src_obj.name])

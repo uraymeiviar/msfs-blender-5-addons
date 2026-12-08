@@ -46,11 +46,13 @@ bits:
   Level, Contrast, Pivot and B, with the mask of texels without an LO value: byte for byte, at 1, 12 and
   os.cpu_count() threads, in place;
 - decision 6: with the DLL not loadable (its folder moved) or libjxl not loadable (FSS_AO_BAKE_NO_JXL), unavailable()
-  says why on one line and every part refuses with that reason (an OSError); back in place, all runs again.
+  says why on one line and every part refuses with that reason (an OSError); back in place, all runs again;
+- auto-bake decision 118 (interface version 13): every texel a face touches filled (test_touch_fill), the run's
+  priority keys (test_run under both rules); the cases above run with TOUCH_FILL False.
 
 To run (the DLL's threads under the CPU cap; the argument only=pixels stops after the Session 11 tests, only=compose
 runs the bake-post-native composition tests alone, only=scene_rule the scene rule's, only=occlusion Apply's
-Occlusion's):
+Occlusion's, only=touch decision 118's):
 C:\\Users\\uray\\.claude\\tools\\cpucap\\cpucap.exe 50 G:\\e-jets-e2\\tools\\blender\\5.2\\python\\bin\\python.exe
     tests/test_ao_copy_native.py
 """
@@ -82,7 +84,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ao_native_reference import Reference  # noqa: E402  (decision 6: the Python code's values, recorded)
 
 REF = Reference('harness')
-INFO_SKIP = ('copy', 'copy_why', 'copy_threads', 'raster', 'dilate', 'soften', 'padding_at_folds', 'blend', 'edge_filter')
+INFO_SKIP = ('copy', 'copy_why', 'copy_threads', 'raster', 'dilate', 'soften', 'padding_at_folds', 'blend', 'edge_filter',
+             'touch_dist')
 # the references were recorded before auto-bake decision 78: the padding hinged across every edge, also sharp folds
 # (test_fold_padding checks the rule of decision 78)
 core.PADDING_FOLD_COS = -2.0
@@ -91,6 +94,9 @@ core.APPLY_BLEND = False  # and before auto-bake decision 108 (test_blend checks
 # candidates (test_cpp_fit and test_cpp_soften compare the C++ ones)
 core.COPY_FIT = 'PYTHON'
 core.SOFTEN_KD = 'PYTHON'
+# and before auto-bake decision 118: only the texels whose centre a face covers and their padding (test_touch_fill
+# checks the rule of decision 118, test_run both rules)
+core.TOUCH_FILL = False
 
 
 def copy_values(res):
@@ -593,6 +599,170 @@ def test_wide():
     f_box = float(((light - box[0][25, cols]) / (light - dark)).mean())
     print(f"PASS: test_wide (the wall's share near the fold at 0.3 of row 25, {L} sub-samples per axis and {E} more "
           f"on each side: {', '.join(got)} against Box's {f_box:.3f} in row 25 alone; rows away from the fold as Box)")
+
+
+def _clip_area(tri, X, Y):
+    """The area of the UV triangle tri (3 x 2) inside the texel X..X+1, Y..Y+1 (Sutherland-Hodgman)."""
+    poly = [np.asarray(p, np.float64) for p in tri]
+    for k, v, keep_ge in ((0, X, True), (0, X + 1, False), (1, Y, True), (1, Y + 1, False)):
+        out = []
+        for i in range(len(poly)):
+            a, b = poly[i], poly[(i + 1) % len(poly)]
+            ia = a[k] >= v if keep_ge else a[k] <= v
+            ib = b[k] >= v if keep_ge else b[k] <= v
+            if ia:
+                out.append(a)
+            if ia != ib:
+                out.append(a + (v - a[k]) / (b[k] - a[k]) * (b - a))
+        poly = out
+        if len(poly) < 3:
+            return 0.0
+    p = np.array(poly)
+    return 0.5 * abs(float(np.dot(p[:, 0], np.roll(p[:, 1], -1)) - np.dot(p[:, 1], np.roll(p[:, 0], -1))))
+
+
+def _point_tri_distance(p, tri):
+    """The distance from p to the UV triangle tri (0 inside): the nearest of its three edges' segments."""
+    a, b, c = (np.asarray(q, np.float64) for q in tri)
+    def cross(u, v):
+        return u[0] * v[1] - u[1] * v[0]
+    s = [cross(b - a, p - a), cross(c - b, p - b), cross(a - c, p - c)]
+    if all(v >= 0 for v in s) or all(v <= 0 for v in s):
+        return 0.0
+    best = np.inf
+    for u, v in ((a, b), (b, c), (c, a)):
+        t = np.clip(np.dot(p - u, v - u) / max(np.dot(v - u, v - u), 1e-300), 0.0, 1.0)
+        best = min(best, float(np.linalg.norm(p - (u + t * (v - u)))))
+    return best
+
+
+def _cheb(mask, limit):
+    """Each texel's Chebyshev distance (8-neighbour steps) to the texels of mask, limit + 1 beyond limit."""
+    d = np.where(mask, 0, limit + 1)
+    cur = mask.copy()
+    for s in range(1, limit + 1):
+        g = cur.copy()
+        g[1:] |= cur[:-1]
+        g[:-1] |= cur[1:]
+        h = g.copy()
+        h[:, 1:] |= g[:, :-1]
+        h[:, :-1] |= g[:, 1:]
+        d[h & ~cur] = s
+        cur = h
+    return d
+
+
+def touch_scene():
+    """Auto-bake decision 118's synthetic mesh: flat quads (1 mm per target px), each its own island and value: A a
+    strip 0.2 px high between two rows of texel centres (no centre covered), B a strip 0.15 px high above it in the
+    same texel row (A nearer the centres where both touch), C a ring 0.4 px wide round a texel corner (no centre
+    covered, as the seat rail's bolt hole), D an ordinary island, E a strip 0.3 px high in the row above D (its texels
+    D's step-1 padding before decision 118). Returns pos, tris, uvpx, the master, each triangle's value (0..1)."""
+    quads = [((10.2, 20.55), (30.7, 20.75), 15000), ((5.3, 20.80), (25.6, 20.95), 25000),
+             ((40.0, 10.0), (56.0, 24.0), 45000), ((40.3, 24.6), (55.7, 24.9), 55000)]
+    pos, tris, vals = [], [], []
+    for (u0, v0), (u1, v1), val in quads:
+        b = len(pos)
+        pos += [(u0, v0), (u1, v0), (u1, v1), (u0, v1)]
+        tris += [(b, b + 1, b + 2), (b, b + 2, b + 3)]
+        vals += [val, val]
+    b = len(pos)  # the ring: a hexagon's outer corners at 1.3 px, inner at 0.9 px round (50, 50)
+    ang = np.radians(np.arange(6) * 60.0 + 15.0)
+    pos += [(50 + 1.3 * math.cos(a), 50 + 1.3 * math.sin(a)) for a in ang]
+    pos += [(50 + 0.9 * math.cos(a), 50 + 0.9 * math.sin(a)) for a in ang]
+    for i in range(6):
+        j = (i + 1) % 6
+        tris += [(b + i, b + j, b + 6 + j), (b + i, b + 6 + j, b + 6 + i)]
+        vals += [35000, 35000]
+    uv = np.array(pos, np.float64)
+    pos3 = np.c_[uv / 1000.0, np.zeros(len(uv))]
+    tris = np.array(tris, np.int64)
+    uvpx = uv[tris]
+    cn = np.zeros((len(tris), 3, 3))
+    cn[..., 2] = 1.0
+    m = core.build_master(pos3, tris, cn, 6000.0, gutter=core.GUTTER, order=core.ORDER, mirror_open=core.MIRROR_OPEN,
+                          fold_split=core.FOLD_SPLIT)
+    owner, _cnt = core.rasterize_ids(m['muv'], m['W'], m['H'])
+    grown, _st = core.dilate_ids(owner, 2)
+    v16 = np.array(vals, np.int64)
+    master = dict(m, image=np.where(grown >= 0, v16[np.maximum(grown, 0)], 0).astype(np.uint16), filled=grown >= 0,
+                  face_map=grown)
+    return pos3, tris, uvpx, master, v16 / 65535.0
+
+
+def test_touch_fill():
+    """Auto-bake decision 118: every texel a face touches is filled. On touch_scene's islands, at 4 px padding: every
+    texel a face overlaps (exact polygon clipping) that no face's centre covers is written as padding step 1 with the
+    value of the touching face nearest its centre (A over B where both touch; E over D's padding); the steps are
+    exactly min(Chebyshev distance to the owned texels, 1 + that to the touched texels), written up to 4 and none
+    beyond; the inside texels bit for bit as before; at 1, 12 and all threads the same. The old rule (TOUCH_FILL
+    False): the steps the owned texels' distance alone, the thin islands' texels unwritten."""
+    pos, tris, uvpx, master, tval = touch_scene()
+    W = H = 72
+    pad = 4
+    tisl = np.zeros(len(tris), np.int64)
+    kw = dict(padding=pad, outside_mode='tri', kmax=core.K_MAX, surface_cos=core.SURFACE_COS, threads=1)
+    keep = core.TOUCH_FILL
+    try:
+        core.TOUCH_FILL = False
+        old = core.copy_master(pos, tris, uvpx, tisl, master, (0, 0, W, H), core.K_MIN, **kw)
+        core.TOUCH_FILL = True
+        new = compare_copy(pos, tris, uvpx, master, (0, 0, W, H), core.COPY_CHUNK, pad=pad)
+        for t in THREADS_ALL:  # the distances too
+            got = core.copy_master(pos, tris, uvpx, tisl, master, (0, 0, W, H), core.K_MIN, **dict(kw, threads=t))
+            assert same_bits(got[1]['touch_dist'], new[1]['touch_dist']), t
+    finally:
+        core.TOUCH_FILL = keep
+    out_o, own_o, st_o = old[0], old[2], old[3]
+    out_n, info, own_n, st_n = new[0], new[1], new[2], new[3]
+    assert 'touched_px' not in old[1] and 'touch_dist' not in old[1], old[1]
+    owned = own_n >= 0
+    assert np.array_equal(owned, own_o >= 0)
+    # the texels each face overlaps, and the nearest of them to the texel's centre
+    near_t = np.full((H, W), -1, np.int64)
+    near_d = np.full((H, W), np.inf)
+    for t, tri in enumerate(uvpx):
+        lo, hi = np.floor(tri.min(0)).astype(int), np.ceil(tri.max(0)).astype(int)
+        for Y in range(lo[1], hi[1]):
+            for X in range(lo[0], hi[0]):
+                if owned[Y, X] or _clip_area(tri, X, Y) <= 1e-9:
+                    continue
+                d = _point_tri_distance(np.array([X + 0.5, Y + 0.5]), tri)
+                if d < near_d[Y, X]:
+                    near_d[Y, X], near_t[Y, X] = d, t
+    touched = near_t >= 0
+    n_touch = int(touched.sum())
+    assert info['touched_px'] == n_touch, (info['touched_px'], n_touch)
+    td = info['touch_dist']
+    assert np.array_equal(td >= 0, touched) and np.abs(td[touched] - near_d[touched]).max() < 1e-9
+    # the steps: owned 0, touched 1, else the nearer of the owned (n steps) and the touched (1 + n steps)
+    want = np.minimum(_cheb(owned, pad + 2), 1 + _cheb(touched, pad + 2))
+    want[owned] = 0
+    assert np.array_equal(st_n, np.where(want <= pad, want, -1)), np.argwhere(st_n != np.where(want <= pad, want, -1))[:5]
+    assert np.array_equal(out_n >= 0, want <= pad) and int(st_n.max()) == pad
+    want_o = _cheb(owned, pad + 2)
+    assert np.array_equal(st_o, np.where(want_o <= pad, want_o, -1)) and np.array_equal(out_o >= 0, want_o <= pad)
+    # every touched texel holds its nearest face's value
+    err = float(np.abs(out_n[touched] - tval[near_t[touched]]).max())
+    assert err < 2e-3, err
+    # A nearer than B in their shared row; B alone left of A; E's row above D E's, not D's padding
+    row = 20
+    assert np.all(near_t[row, 10:26] // 2 == 0) and np.all(near_t[row, 5:10] // 2 == 1), near_t[row, 5:31]
+    assert np.all(near_t[24, 41:55] // 2 == 3)
+    e_val, d_val = 55000 / 65535, 45000 / 65535
+    assert np.abs(out_n[24, 41:55] - e_val).max() < 2e-3 and np.abs(out_o[24, 41:55] - d_val).max() < 2e-3
+    # the inside texels as before, bit for bit; the old rule left the thin islands' touched texels unwritten
+    assert same_bits(np.where(owned, out_n, 0.0), np.where(owned, out_o, 0.0))
+    lost_old = int((touched & (out_o < 0)).sum())
+    lost_new = int((touched & (out_n < 0)).sum())
+    ring = touched[47:53, 47:53]
+    assert lost_new == 0 and lost_old >= 30 and int(ring.sum()) == 12 and not owned[44:56, 44:56].any(), (
+        lost_old, lost_new, int(ring.sum()))
+    changed = int((~same_bits_mask(out_n, out_o)).sum())
+    print(f"PASS: test_touch_fill ({n_touch} touched texels written as step 1 with their nearest face's value (within "
+          f"{err:.1e}), {lost_old} of them unwritten by the old rule; steps up to {pad} counted from them as 1, none "
+          f"beyond; the ring's 12 texels without an owned centre filled; {int(owned.sum())} inside texels bit for bit; "
+          f"{changed} texels changed; the same at {THREADS_ALL} threads)")
 
 
 def occlusion_numpy(ao, lo, no_lo, formula, level, contrast, pivot, base):
@@ -2175,7 +2345,12 @@ def copy_by_bands(pos, tris, uvpx, ctx, masters, crop, pad, band_rows, W, flat, 
         pend_idx.append((jj + yb) * W + ii + x0)
         for i, o_ in enumerate(outs):
             pend_vals[i].append(np.rint(np.clip(o_[jj, ii], 0, 1) * 65535.0).astype(np.uint16))
-        pend_steps.append(steps[jj, ii].astype(np.int32))
+        st = steps[jj, ii].astype(np.int64)
+        if 'touch_dist' in info:  # decision 118: the priority key, step x PAD_KEY + the touched distance or PAD_KEY - 1
+            K = nat.PAD_KEY
+            d = info['touch_dist'][r][jj, ii]
+            st = st * K + np.where(d >= 0, np.minimum(K - 2, np.floor(np.maximum(d, 0) * K)), K - 1).astype(np.int64)
+        pend_steps.append(st.astype(np.int32))
     cat = np.concatenate
     return (inside_all, [cat(v) for v in vals_all], cat(pend_idx), [cat(v) for v in pend_vals], cat(pend_steps),
             stacked, softened)
@@ -2208,7 +2383,7 @@ def test_run(rng, folder):
     (a channel's), n_q under the components (the albedo without its alpha), LO's mean, AO Strength, Soften on and off,
     bands of 5 to 256 rows, whole and paged masters; at 1, 12 and all threads; the stop flag."""
     _mathutils()
-    n_in = n_pad = 0
+    n_in = n_pad = n_key = 0
     for case in range(8):
         pos, tris, cn = fold_mesh(rng, int(rng.integers(5, 11)), (1, -1, 1, -1, 0, 1, -1, 0)[case],
                                   (0.0, 0.0008, 0.0015, 0.0003, 0.002, 0.0, 0.0008, 0.0)[case])
@@ -2230,21 +2405,28 @@ def test_run(rng, folder):
         n_q = 2 if case == 5 and len(masters) > 2 else len(masters)
         pad = (4, 8)[case % 2]
         paged, arrays = paged_copy(master, folder, 4 * core.PAGE_TILE * core.PAGE_TILE * 6)
+        keep = core.TOUCH_FILL
         try:
-            for mst in ((masters, 'whole'), ([paged] + masters[1:], 'paged')):
-                for rows in (5, 17, 256):
-                    ref = copy_by_bands(pos, tris, uvpx, ctx, mst[0], crop, pad, rows, W, flat, strength, n_q, sctx, 12)
-                    for threads in THREADS_ALL:
-                        inside, vals, pidx, pstep, pvals, counts = run_native(
-                            pos, tris, uvpx, ctx, mst[0], crop, pad, rows, W, H, flat, strength, n_q, sctx, threads)
-                        assert np.array_equal(inside, ref[0]), (case, mst[1], rows, threads)
-                        assert len(vals) == len(ref[1]) and all(np.array_equal(a, b) for a, b in zip(vals, ref[1]))
-                        assert np.array_equal(pidx, ref[2]) and np.array_equal(pstep, ref[4]), (case, rows, threads)
-                        assert len(pvals) == len(ref[3]) and all(np.array_equal(a, b) for a, b in zip(pvals, ref[3]))
-                        assert (int(counts[2]), int(counts[3])) == (ref[5], ref[6]), (counts, ref[5:])
-                    n_in += int(ref[0].sum())
-                    n_pad += len(ref[2])
+            for touch in (False, True):  # the rule before auto-bake decision 118 and decision 118's
+                core.TOUCH_FILL = touch
+                for mst in ((masters, 'whole'), ([paged] + masters[1:], 'paged')):
+                    for rows in (5, 17, 256):
+                        ref = copy_by_bands(pos, tris, uvpx, ctx, mst[0], crop, pad, rows, W, flat, strength, n_q,
+                                            sctx, 12)
+                        for threads in THREADS_ALL:
+                            inside, vals, pidx, pstep, pvals, counts = run_native(
+                                pos, tris, uvpx, ctx, mst[0], crop, pad, rows, W, H, flat, strength, n_q, sctx,
+                                threads)
+                            assert np.array_equal(inside, ref[0]), (case, mst[1], rows, threads)
+                            assert len(vals) == len(ref[1]) and all(np.array_equal(a, b) for a, b in zip(vals, ref[1]))
+                            assert np.array_equal(pidx, ref[2]) and np.array_equal(pstep, ref[4]), (case, rows, threads)
+                            assert len(pvals) == len(ref[3]) and all(np.array_equal(a, b) for a, b in zip(pvals, ref[3]))
+                            assert (int(counts[2]), int(counts[3])) == (ref[5], ref[6]), (counts, ref[5:])
+                        n_in += int(ref[0].sum())
+                        n_pad += len(ref[2])
+                        n_key += int((ref[4] % nat.PAD_KEY != nat.PAD_KEY - 1).sum()) if touch else 0
         finally:
+            core.TOUCH_FILL = keep
             for a in arrays:
                 a.close()
     # the stop flag: set before the call, nothing is kept and StopCopy is raised; the progress is the last band's
@@ -2262,8 +2444,9 @@ def test_run(rng, folder):
     run_native(pos, tris, uvpx, ctx, [master], (0, 0, 64, 64), 4, 8, 64, 64, None, 1.0, 1, None, 12, progress=prog)
     assert prog[0] == 56 / 64, prog
     print(f'PASS: run (8 meshes, 1 and 3 components, LO\'s mean, AO Strength, Soften, bands of 5, 17 and 256 rows, '
-          f'whole and paged: {n_in} inside and {n_pad} padding texels as the band-by-band copy, at {THREADS_ALL} '
-          f'threads; stopped by its flag, its progress the last band\'s)')
+          f'whole and paged, the rule before decision 118 and its: {n_in} inside and {n_pad} padding texels ({n_key} '
+          f'touched, their keys) as the band-by-band copy, at {THREADS_ALL} threads; stopped by its flag, its progress '
+          f'the last band\'s)')
 
 
 def code16(v):
@@ -2418,6 +2601,11 @@ if __name__ == '__main__':
             test_master_cpp(folder)
             print(f'MASTER TESTS PASSED ({time.time() - t0:.1f} s)')
             sys.exit(0)
+        if only == ['touch']:  # auto-bake decision 118 alone: -- only=touch
+            test_touch_fill()
+            test_run(rng_of('run'), folder)
+            print(f'TOUCH TESTS PASSED ({time.time() - t0:.1f} s)')
+            sys.exit(0)
         if only == ['scene_rule']:  # the bake-post-native Session 5 tests alone: -- only=scene_rule
             test_scene_rule()
             print(f'SCENE RULE TESTS PASSED ({time.time() - t0:.1f} s)')
@@ -2434,6 +2622,7 @@ if __name__ == '__main__':
         test_blend()  # auto-bake decision 108
         test_edge_filter()  # auto-bake decision 109
         test_wide()  # light-occlusion journal decision 29
+        test_touch_fill()  # auto-bake decision 118
         test_occlusion(rng_of('occlusion'))  # light-occlusion journal Session 34: Apply's Occlusion
         test_preview_images(rng_of('preview'))  # performance-pass journal: the Preview's passes in C++
         test_master_cpp(folder)  # light-occlusion journal decision 46: the copy of a master in C++

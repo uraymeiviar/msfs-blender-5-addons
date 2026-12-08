@@ -28,7 +28,7 @@
 extern "C" {
 #endif
 
-#define FSS_AO_COPY_VERSION 12
+#define FSS_AO_COPY_VERSION 13
 
 #define FSS_AO_COPY_OK 0
 #define FSS_AO_COPY_E_ARGS (-1)     /* a null pointer, a size or a level out of range */
@@ -196,17 +196,25 @@ typedef struct fss_ao_copy_rule {
     const fss_ao_soften *soften;  /* Soften Sharp Edges, or null */
     fss_ao_hinge_fn hinge;        /* null: the C++ fit (fss_ao_copy_hinge) */
     void *hinge_user;
+    int64_t touch;                /* interface version 13, auto-bake decision 118: 1: every texel a triangle touches
+                                     (their interiors overlap) whose centre no triangle covers is padding step 1 and
+                                     takes the value of the touching triangle nearest its centre (ties: the lowest
+                                     index; the flat read on it, clamped onto it, no hinge); the steps beyond grow from
+                                     the owned texels' neighbours and the touched texels alike, up to `padding` (none
+                                     with padding 0). 0: the rule before it (the owners' 8-neighbour growth alone) */
 } fss_ao_copy_rule;
 
 /* copy_master(pos, tris, uvpx, tisl, master, (x0, y0, w, h), ...) for n_comp masters of one layout (a channel's
  * components): out (n_comp x h x w; -1 where nothing is written), owner and steps (h x w int64), count (h x w int32),
- * stats[9]: inside_px, padding_px, clamped_inside_points, clamped_padding_points, padding_without_neighbour,
- * padding_at_folds, stacked_px (0 here), softened_px (the last component's), px_at_k_cap; levels[65]: the inside
- * pixels at each level. Bit-identical to the numpy code it replaced (with the Python hinge). */
+ * stats[10]: inside_px, padding_px, clamped_inside_points, clamped_padding_points, padding_without_neighbour,
+ * padding_at_folds, stacked_px (0 here), softened_px (the last component's), px_at_k_cap, touched_px (rule->touch:
+ * the padding texels a triangle touches); levels[65]: the inside pixels at each level; dist (h x w, may be null;
+ * interface version 13): a touched texel's distance from its centre to its triangle, px, -1 elsewhere.
+ * Bit-identical to the numpy code it replaced (with the Python hinge and rule->touch 0). */
 FSS_AO_COPY_API int32_t fss_ao_copy_window(const fss_ao_master *masters, int64_t n_comp, const fss_ao_copy_mesh *mesh,
                                            const fss_ao_copy_rule *rule, int64_t x0, int64_t y0, int64_t w, int64_t h,
                                            int64_t threads, double *out, int64_t *owner, int64_t *steps,
-                                           int32_t *count, int64_t *stats, int64_t *levels);
+                                           int32_t *count, int64_t *stats, int64_t *levels, double *dist);
 
 /* One master of apply_set_steps (its worker's bands). Every field 8 bytes. */
 typedef struct fss_ao_copy_job {
@@ -229,7 +237,13 @@ typedef struct fss_ao_copy_result fss_ao_copy_result; /* opaque; freed by fss_ao
 /* The bands of a master's crop, each copied with its halo (fss_ao_copy_window), LO's mean and AO Strength applied,
  * the values quantized (rint(clip(v, 0, 1) x 65535)): the inside texels (owner >= 0, a value) and the padding texels
  * (no owner, 1 to padding steps, a value) of the band's rows. counts[4]: inside texels, padding texels, stacked_px,
- * softened_px (each band's window, halo included). FSS_AO_COPY_E_STOPPED when job->stop was set (nothing kept). */
+ * softened_px (each band's window, halo included). FSS_AO_COPY_E_STOPPED when job->stop was set (nothing kept).
+ * A padding texel's step (pend_step): with rule->touch 0 its step; with rule->touch 1 (interface version 13, auto-bake
+ * decision 118) its priority key, step x FSS_AO_COPY_PAD_KEY + sub, sub a touched texel's distance to its triangle in
+ * 1 / FSS_AO_COPY_PAD_KEY px (floor(dist x FSS_AO_COPY_PAD_KEY), at most FSS_AO_COPY_PAD_KEY - 2), the others
+ * FSS_AO_COPY_PAD_KEY - 1: between masters the smaller key wins (a touched texel before another's step 1, the
+ * nearer of two touching). */
+#define FSS_AO_COPY_PAD_KEY 1048576
 FSS_AO_COPY_API int32_t fss_ao_copy_run(const fss_ao_master *masters, int64_t n_comp, const fss_ao_copy_mesh *mesh,
                                         const fss_ao_copy_rule *rule, const fss_ao_copy_job *job,
                                         fss_ao_copy_result **result, int64_t *counts);

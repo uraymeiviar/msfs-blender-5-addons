@@ -13,7 +13,9 @@ Blender). Checked:
 - the masters as JPEG XL (Session 26, decision 37; apply-native-copy decision 6): every master .jxl; a PNG master as
   0.55.2 wrote it and a master of schema 1 are not read: graded missing, white in Apply ("re-bake needed"); a re-bake
   replaces the PNG with a .jxl and removes the PNG;
-- staleness: a moved vertex, changed custom normals and an added modifier give "mesh changed"; a moved occluder inside
+- staleness (under the rule before bake decision 117, as its reference values were recorded): a moved vertex, changed
+  custom normals and an added modifier give "mesh changed"; bake decision 117 (test_shape_rule): a moved vertex is
+  "shape changed", copied by Apply, a Subdivision "mesh changed"; a moved occluder inside
   the AO distance, an occluder tagged Non-AO-Occluder, the AO distance and a moved object give "surroundings changed";
   an occluder moved outside the distance, UVs moved, scaled and re-unwrapped, a material changed leave it up to date;
   a renamed object is linked to its master again (finish line 2);
@@ -111,6 +113,12 @@ unchanged; an object without a selected face skipped, without a master or with i
 mesh painted once; Apply in the same Run equal to a whole-object Apply on the pixels the selected faces own and to
 the texture before elsewhere; the Edit Mode rows.
 
+In a scene of its own (tests/_work/ao_bake_touch; `-- only=test_touch_apply`), bake decision 118: every texel a face
+touches filled by Apply's merge of a set's masters (thin strips covering no texel centre, Custom albedo written into
+the masters, Apply into a Preview target): a touched texel before another object's step-1 padding, the nearer face of
+two objects touching one texel, a centre another object's face covers keeping its value, the padding 8 steps from a
+touched texel counted as 1. The tests with recorded values (recorded_padding) run with TOUCH_FILL False.
+
 The baker (OptiX baker journal, decision 22): Cycles, or the one FSS_AO_BAKE_TEST_BAKER names (AUTO, OPTIX), with
 FSS OptiX at the suite's 16 samples.
 
@@ -172,18 +180,20 @@ RULE = RuleReference('suite')
 def recorded_padding(fn):
     """The test's reference values were recorded before auto-bake decision 78 (the padding hinged across every edge,
     also sharp folds): it runs with that rule; the rule of decision 78 is checked in test_ao_copy_native.py
-    (test_fold_padding). Likewise with the Python fit and KD-tree (light-occlusion journal decision 46)."""
+    (test_fold_padding). Likewise with the Python fit and KD-tree (light-occlusion journal decision 46), and without
+    decision 118's touched texels (test_touch_apply checks them)."""
     def run(*args, **kwargs):
-        keep = core.PADDING_FOLD_COS, core.APPLY_BLEND, core.COPY_FIT, core.SOFTEN_KD
+        keep = core.PADDING_FOLD_COS, core.APPLY_BLEND, core.COPY_FIT, core.SOFTEN_KD, core.TOUCH_FILL
         core.PADDING_FOLD_COS = -2.0
         core.APPLY_BLEND = False  # and before decision 108: only the owner's sub-samples
         # and before light-occlusion journal decision 46: numpy's lstsq for the hinge, mathutils' KD-tree for Soften's
         # candidates (tests/test_ao_copy_native.py compares the C++ ones)
         core.COPY_FIT = core.SOFTEN_KD = 'PYTHON'
+        core.TOUCH_FILL = False  # and before decision 118: only the texels whose centre a face covers, and their padding
         try:
             return fn(*args, **kwargs)
         finally:
-            core.PADDING_FOLD_COS, core.APPLY_BLEND, core.COPY_FIT, core.SOFTEN_KD = keep
+            core.PADDING_FOLD_COS, core.APPLY_BLEND, core.COPY_FIT, core.SOFTEN_KD, core.TOUCH_FILL = keep
     run.__name__ = fn.__name__
     return run
 _RULE_CALLS = {}
@@ -370,6 +380,7 @@ def build_scene():
     m.keyframe_insert('location', frame=1)
     m.location.z = 0.01
     m.keyframe_insert('location', frame=50)
+    m.fss_ao_bake.lo_flatten = 'WHITE'  # light-occlusion journal decision 73: White set, no longer Auto's
     scene.frame_set(1)
     plane('D', (3, 0, 0), set_a, 3)
     shared = cube_mesh('MESH_SHARED_CUBE', set_b, 3)
@@ -466,6 +477,19 @@ def refresh():
 
 def grade_of(name):
     return store._state['items'][store._state['by_object'][name]]['grade']
+
+
+def old_mesh_rule(fn):
+    """Bake decision 117: a case written for the rule before it (any change of the mesh grades MESH), run under it."""
+    def run(*a, **k):
+        keep = core.SHAPE_RULE
+        core.SHAPE_RULE = False
+        try:
+            return fn(*a, **k)
+        finally:
+            core.SHAPE_RULE = keep
+    run.__name__, run.__doc__ = fn.__name__, fn.__doc__
+    return run
 
 
 def entry_of(name):
@@ -830,6 +854,83 @@ def test_formats():
           f"file left)")
 
 
+def test_shape_rule():
+    """Bake decision 117: a master whose mesh kept its triangles (a moved vertex, other normals) is SHAPE: Apply copies
+    it, as many pixels as before, reports it and does not ask (outdated_layers); a Subdivision (other triangles) is MESH:
+    listed, and skipped with Skip. A record from before the rule (no topo_hash) is told by its triangle count; with the
+    rule off every change is MESH."""
+    with rule_unrecorded():  # added after the scene rule's reference values were recorded
+        _shape_rule()
+
+
+def _shape_rule():
+    a = bpy.data.objects['A']
+    assert refresh() and grade_of('A') == 'UP_TO_DATE'
+    entry, _stem = entry_of('A')
+    item = store._state['items'][store._state['by_object']['A']]
+    assert entry.get('topo_hash') == item['topo_hash'] and entry['tris'] == item['tris_now'], (entry.get('topo_hash'),
+                                                                                              item['topo_hash'])
+    mat = bpy.data.materials['SET_A']
+    scene = bpy.context.scene
+    keep_ao = scene.fss_ao_bake.apply_ao
+    scene.fss_ao_bake.apply_ao = True
+    base = apply_set('SET_A', file_name='shape_rule_before.png')
+    co = a.data.vertices[6].co.copy()
+    mod = None
+    try:
+        a.data.vertices[6].co.z += 0.001
+        a.data.update()
+        refresh()
+        assert grade_of('A') == 'SHAPE', grade_of('A')
+        assert not [n for n, _l in ao_bake_apply.outdated_layers(bpy.context, [mat]) if n == 'A']
+        rep = apply_set('SET_A', file_name='shape_rule_shape.png')
+        lines = '\n'.join(ao_bake_apply.report_lines(rep))
+        assert 'A' in rep.get('shape_changed', ()) and 'A' not in rep['mesh_changed'], rep
+        assert 'shape changed since its bake (the same triangles), re-bake recommended: ' in lines, lines
+        assert rep['written_px'] == base['written_px'], (rep['written_px'], base['written_px'])
+        keep = core.SHAPE_RULE
+        core.SHAPE_RULE = False
+        try:
+            refresh()
+            assert grade_of('A') == 'MESH'
+        finally:
+            core.SHAPE_RULE = keep
+        a.data.vertices[6].co = co
+        a.data.update()
+        mod = a.modifiers.new('Subdivision', 'SUBSURF')
+        refresh()
+        assert grade_of('A') == 'MESH', grade_of('A')
+        assert ('A', ['AO']) in ao_bake_apply.outdated_layers(bpy.context, [mat])
+        rep_k = ao_bake_apply._finish(ao_bake_apply.apply_set_steps(
+            bpy.context, mat, None, ApplySettings(file_name='shape_rule_mesh.png'), outdated='KEEP'))
+        assert rep_k.get('kept_outdated') == ['A'] and not rep_k.get('shape_changed'), rep_k
+    finally:
+        if mod is not None:
+            a.modifiers.remove(mod)
+        a.data.vertices[6].co = co
+        a.data.update()
+        scene.fss_ao_bake.apply_ao = keep_ao
+    refresh()
+    assert grade_of('A') == 'UP_TO_DATE'
+    a.data.normals_split_custom_set([(0.0, 0.3, 0.954)] * len(a.data.loops))  # the normals alone
+    refresh()
+    assert grade_of('A') == 'SHAPE', grade_of('A')
+    a.data.attributes.remove(a.data.attributes['custom_normal']) if 'custom_normal' in a.data.attributes else None
+    a.data.update()
+    refresh()
+    assert grade_of('A') == 'UP_TO_DATE'
+    # a record from before the rule: no topo_hash, its triangle count
+    old = dict(mesh_hash='0' * 20, tris=12)
+    assert core.mesh_state(old, '1' * 20, 'x', 12) == 'SHAPE' and core.mesh_state(old, '1' * 20, 'x', 14) == 'MESH'
+    assert core.mesh_state(dict(old, topo_hash='x'), '1' * 20, 'x', 99) == 'SHAPE'
+    assert core.mesh_state(dict(old, topo_hash='y'), '1' * 20, 'x', 12) == 'MESH'
+    assert core.mesh_state(dict(mesh_hash='1' * 20), '1' * 20, None, None) == 'SAME'
+    assert core.mesh_state(dict(old, tris=None), '1' * 20, 'x', 12, tris_rec=12) == 'SHAPE'
+    print(f"PASS: test_shape_rule (a moved vertex SHAPE, applied {rep['written_px']} px as before, reported, not asked; "
+          f"custom normals SHAPE; a Subdivision MESH, listed and skipped; old records by their triangle count)")
+
+
+@old_mesh_rule  # its reference values were recorded under the rule before bake decision 117
 def test_staleness():
     """FL2: each change gives its grade."""
     scene = bpy.context.scene
@@ -1160,7 +1261,8 @@ def test_panel_selection():
         assert got == want and got, (got, want)
         assert bpy.ops.fss.ao_bake_select(which='STALE', material=r.material) == {'FINISHED'}
         assert not ctx.selected_objects or all(
-            items[store._state['by_object'][o.name]]['grade'] in ('MESH', 'SURROUNDINGS') for o in ctx.selected_objects)
+            items[store._state['by_object'][o.name]]['grade'] in ('MESH', 'SHAPE', 'SURROUNDINGS')
+            for o in ctx.selected_objects)
     finally:
         items[stem]['grade'] = grade
     select([])
@@ -2607,6 +2709,7 @@ def test_run_mode():
           + ('' if 'VISIBLE' in out else '; visible not run: FSS_AO_BAKE_TEST_VISIBLE is not 1') + ')')
 
 
+@old_mesh_rule  # bake decision 117: written for the rule before it
 def test_unsaved():
     """The bake reads a snapshot of the current state: A's vertex moved and not saved, Bake Selected makes A up to date
     (its master from the moved mesh); the .blend on disk, the datablock counts and is_dirty unchanged; the job names
@@ -3614,11 +3717,20 @@ def test_native_compose():
                  if ': composed by ' in x]
         return dict(files=files, entries=entries, lines=lines, n=len(status['results']))
     runs = {}
+    # locked references: the tiles as before decision 66 (light-occlusion journal), no thin tile folded; the second
+    # Blender reads the same from its environment
+    keep_fold, keep_env = core.TILE_FOLD, os.environ.get('FSS_AO_TILE_FOLD')
+    core.TILE_FOLD, os.environ['FSS_AO_TILE_FOLD'] = 0, '0'
     try:
         runs['C++ 12'] = bake(12)
         runs['C++ 1'] = bake(1)
         runs['C++ all'] = bake(ALL_THREADS)
     finally:
+        core.TILE_FOLD = keep_fold
+        if keep_env is None:
+            os.environ.pop('FSS_AO_TILE_FOLD', None)
+        else:
+            os.environ['FSS_AO_TILE_FOLD'] = keep_env
         s.threads = old_threads
         shutil.rmtree(folder)
         shutil.copytree(backup, folder)
@@ -4267,6 +4379,7 @@ def _test_pose_combine():
           f"{ent_s['view_samples']}; the scene's setting and the object's override make the master stale)")
 
 
+@old_mesh_rule
 def test_material_channels():
     """Decisions 79 to 83 (Session 61's steps 2.1 to 2.9): the material channels baked into the master from Principled
     materials built here, and Apply into their targets; decisions 85 to 87 (Session 65's steps 2.1 to 2.3): a
@@ -4837,6 +4950,7 @@ def vc_dev(name, want):
     return {k: int(np.abs(vc_values(name, k) - v).max()) for k, v in want.items()}
 
 
+@old_mesh_rule
 def test_vertex_color_channels():
     """Decisions 88 to 92 (Session 68's steps 2.1 to 2.8, Session 70's 2.1 to 2.5): the AO, roughness, metal and albedo
     baked from the mesh's second colour attribute (by default; never the first, active and render one, which stay so)
@@ -5123,7 +5237,14 @@ def test_skip_sets_and_alpha():
             after = {k: (it['mesh_hash'], it['surround_hash']) for k, it in items.items()}
             mx_it, mn_it, va_it = ch_item_vc('VMX'), ch_item_vc('VMN'), ch_item_vc('VA')
             assert mx_it['sets'] == ['VC_MAT_MX', 'VC_MAT_WNDSHIELD'] and mx_it['skip_slots'] == [], mx_it
-            assert after[mx_it['key']][0] != before[mx_it['key']][0], 'the mixed object\'s mesh key is unchanged'
+            # light-occlusion journal decision 75: the mesh key stays the bake's own; a master baked under the material
+            # rule is told by its triangle count (the two glass faces, 4 triangles, left out of it)
+            assert after[mx_it['key']][0] == before[mx_it['key']][0], 'the mixed object\'s mesh key changed'
+            n_mx = len(obs['VMX'].data.polygons) * 2
+            assert mx_it.get('all_tris') == n_mx and 'all_tris' not in mn_it, (mx_it.get('all_tris'), n_mx)
+            old_e = dict(mesh_hash=mx_it['mesh_hash'], surround_hash=mx_it['surround_hash'], tris=n_mx - 4)
+            assert store.faces_left_out(mx_it, old_e) and not store.faces_left_out(mx_it, dict(old_e, tris=n_mx))
+            assert not store.faces_left_out(mn_it, old_e)
             assert after[mn_it['key']][0] == before[mn_it['key']][0], 'the neighbour\'s mesh key changed'
             assert after[mn_it['key']][1] != before[mn_it['key']][1], 'the neighbour\'s surroundings are unchanged'
             assert after[va_it['key']] == before[va_it['key']], 'an object without skip materials changed'
@@ -5436,6 +5557,7 @@ def test_preview():
         try:
             # 1 and 2 per layer
             s.preview_resolution = str(RES)
+            s.preview_depth = 'FLOAT'  # decision 67: the 16-bit values exactly
             k2 = faces_mask('K2', RES, RES)
             for layer in ('AO', 'CURV', 'ALBEDO', 'ROUGH'):
                 s.preview_layer = layer
@@ -5518,6 +5640,7 @@ def test_preview():
                 shutil.rmtree(out)
             select(['K1', 'T1'])
             s.preview_resolution = str(RES)
+            s.preview_depth = 'FLOAT'  # decision 67: the 16-bit values exactly
             exp = {}
             for multi in (True, False):
                 label = 'multi-exporter' if multi else 'File > Export'
@@ -5627,29 +5750,33 @@ def test_preview_stored():
     ao_bake_apply.apply_set_steps = spy
     try:
         s.preview_resolution = str(RES)
+        s.preview_depth = 'FLOAT'  # decision 67: the 16-bit values exactly
         s.preview_layer = 'AO'
         assert preview.sets_with_layer('AO') == sets, preview.sets_with_layer('AO')
         # decision 58: Preview All shows every texture set; one without an AO master all magenta
         allsets = preview.sets_for_all('AO')
         extra = [m for m in allsets if m not in sets]
         assert set(sets) <= set(allsets) and extra, (allsets, sets)
-        all_calls = sorted((m, 'ao', None) for m in allsets)
+        all_calls = sorted((m, 'ao', None) for m in sets)  # decision 67: a set without a master not copied
         # 1
         assert bpy.ops.fss.ao_preview_all() == {'FINISHED'}
         shown = sorted(preview._state['sets'])
         assert set(sets) <= set(shown) and preview._state['need'] is None, shown
         assert all(preview._state['sets'][m]['alpha'] is None for m in shown)
         assert sorted(calls) == all_calls, calls
-        magenta_sets = {}
+        magenta_sets = []
         for m in extra:
             if m not in shown:  # an error or no UV map: named in the report, nothing shown
                 continue
-            img = pv_image(m, RES)
-            mag = int((np.rint(img[..., :3] * 65535.0) == np.array(preview.MAGENTA)).all(axis=2).sum())
-            assert mag == preview._state['sets'][m]['missing'] > 0, (m, mag, preview._state['sets'][m]['missing'])
-            magenta_sets[m] = mag
+            img = bpy.data.images[preview.PREFIX + m]  # decision 67: a tiny picture, magenta on every face
+            px = np.empty(len(img.pixels), np.float32)
+            img.pixels.foreach_get(px)
+            assert preview._state['sets'][m].get('tiny') and tuple(img.size) == (preview.TINY,) * 2, (m, img.size)
+            assert (np.rint(px.reshape(-1, 4)[:, :3] * 65535.0) == np.array(preview.MAGENTA)).all(), m
+            magenta_sets.append(m)
         assert magenta_sets, (extra, shown)
-        found['58'] = f'Preview All also shows {magenta_sets} (sets without an AO master: px magenta)'
+        found['58'] = (f'Preview All also shows {magenta_sets} (sets without an AO master: a {preview.TINY} px magenta '
+                       f'picture, not copied, decision 67)')
         first = images()
         for m in sets:
             png, own, rec = pfiles.paths(base(m))
@@ -6232,6 +6359,7 @@ def test_shared_object_materials():
         assert copied == {'SM_MAT_A': True, 'SM_MAT_B': False, 'SM_MAT_C': False}, copied
         found['albedo'] = f'copied {copied}'
         s.preview_resolution, s.preview_layer = '512', 'AO'
+        s.preview_depth = 'FLOAT'  # decision 67: the 16-bit values exactly
         assert bpy.ops.fss.ao_preview_all() == {'FINISHED'}
         shown = {m: preview._state['sets'][m]['missing'] for m in mats if m in preview._state['sets']}
         assert shown == {m: 0 for m in mats}, shown
@@ -6566,6 +6694,7 @@ def test_paint_faces():
 
         # the Preview's copies of the AO made and stored (decision 55), kept in memory
         s.preview_resolution, s.preview_layer = '512', 'AO'
+        s.preview_depth = 'FLOAT'  # decision 67: the 16-bit values exactly
         assert bpy.ops.fss.ao_preview_all() == {'FINISHED'} and bpy.ops.fss.ao_preview_off() == {'FINISHED'}
 
         # --- Overwrite with Apply, multi-object Edit Mode; the bake's ticks off, the paint's on
@@ -6819,6 +6948,157 @@ def test_paint_faces():
     return found
 
 
+TOUCH_WORK = REPO_ROOT / 'tests' / '_work' / 'ao_bake_touch'
+# decision 118's scene: each object's faces (u0, v0, u1, v1) in target px of SIZE and its Custom albedo (linear grey).
+# TY an ordinary island; TX a strip 0.3 px high in TY's step-1 row 60 (0.05 px from its texels' centres, which it does
+# not cover); TZ a strip 0.32 px high in the same row (0.1 px from the centres), on further left; TW a strip covering
+# the centres of row 60 at x 70 to 77 (under TX's right end)
+TOUCH_OBJECTS = {'TY': ([(40.0, 40.0, 80.0, 60.0)], 0.5), 'TX': ([(42.3, 60.55, 77.7, 60.85)], 0.2),
+                 'TZ': ([(30.2, 60.08, 50.6, 60.40)], 0.8), 'TW': ([(70.0, 60.45, 78.0, 60.52)], 0.35)}
+
+
+def touch_object(name, quads, mat, location):
+    """A flat object of these quads (1 mm per target px in x and y), its UVMap the quads' target px over SIZE."""
+    verts, faces = [], []
+    for u0, v0, u1, v1 in quads:
+        b = len(verts)
+        verts += [(u0 / 1000, v0 / 1000, 0.0), (u1 / 1000, v0 / 1000, 0.0), (u1 / 1000, v1 / 1000, 0.0),
+                  (u0 / 1000, v1 / 1000, 0.0)]
+        faces.append((b, b + 1, b + 2, b + 3))
+    me = bpy.data.meshes.new(name)
+    me.from_pydata(verts, [], faces)
+    me.materials.append(mat)
+    uv = me.uv_layers.new(name='UVMap')
+    for li, loop in enumerate(me.loops):
+        x, y, _z = verts[loop.vertex_index]
+        uv.data[li].uv = (x * 1000 / SIZE, y * 1000 / SIZE)
+    obj = link(bpy.data.objects.new(name, me))
+    obj.location = location
+    return obj
+
+
+def touch_texels(W=SIZE, H=SIZE):
+    """The texels each object's faces overlap (polygon clipping, area over 1e-9 px) and those whose centre a face
+    covers: ({name: set of (x, y)}, {name: set of (x, y)})."""
+    def area(poly, X, Y):
+        for k, v, ge in ((0, X, True), (0, X + 1, False), (1, Y, True), (1, Y + 1, False)):
+            out = []
+            for i in range(len(poly)):
+                a, b = poly[i], poly[(i + 1) % len(poly)]
+                ia, ib = (a[k] >= v, b[k] >= v) if ge else (a[k] <= v, b[k] <= v)
+                if ia:
+                    out.append(a)
+                if ia != ib:
+                    out.append(a + (v - a[k]) / (b[k] - a[k]) * (b - a))
+            poly = out
+            if len(poly) < 3:
+                return 0.0
+        p = np.array(poly)
+        return 0.5 * abs(float(np.dot(p[:, 0], np.roll(p[:, 1], -1)) - np.dot(p[:, 1], np.roll(p[:, 0], -1))))
+    touched, covered = {}, {}
+    for name, (quads, _v) in TOUCH_OBJECTS.items():
+        t_, c_ = set(), set()
+        for u0, v0, u1, v1 in quads:
+            q = [np.array(p, np.float64) for p in ((u0, v0), (u1, v0), (u1, v1), (u0, v1))]
+            for Y in range(int(math.floor(v0)), int(math.ceil(v1))):
+                for X in range(int(math.floor(u0)), int(math.ceil(u1))):
+                    if area(q, X, Y) > 1e-9:
+                        t_.add((X, Y))
+                    if u0 <= X + 0.5 <= u1 and v0 <= Y + 0.5 <= v1:
+                        c_.add((X, Y))
+        touched[name], covered[name] = t_, c_
+    return touched, covered
+
+
+def test_touch_apply():
+    """Auto-bake decision 118 in Apply's merge of a set's masters (Custom albedo, written straight into the masters;
+    Apply into a Preview target in memory, padding 8): every texel a face touches is written; a texel one object
+    touches takes its value over another's step-1 padding (TX over TY in row 60); of two objects touching one texel the
+    face nearer its centre wins (TX over TZ); a texel whose centre another object's face covers keeps that object's
+    value (TW under TX's end); the padding of a touched texel ends at step 8 counting it as 1 (TZ alone at x 30: rows
+    53 to 67, and x 23 in row 60); TY's inside texels as before. The rule before decision 118 (TOUCH_FILL False):
+    row 60 TY's padding, TZ's texels left of TY's padding unwritten."""
+    t0 = time.time()
+    for obj in list(bpy.data.objects):
+        bpy.data.objects.remove(obj)
+    if TOUCH_WORK.exists():
+        shutil.rmtree(TOUCH_WORK)
+    TOUCH_WORK.mkdir(parents=True)
+    scene = bpy.context.scene
+    scene.frame_set(1)
+    s = scene.fss_ao_bake
+    s.distance, s.samples, s.threads, s.padding, s.curv_padding = 0.1, 16, 12, PAD, PAD
+    set_baker(s)
+    s.output_folder = str(TOUCH_WORK / 'out')
+    mat = ch_material('TOUCH_MAT', (0.5, 0.5, 0.5))
+    for i, (name, (quads, val)) in enumerate(TOUCH_OBJECTS.items()):
+        touch_object(name, quads, mat, (i * 0.2, 0, 0)).fss_ao_bake.albedo_value = (val, val, val)
+    bpy.ops.wm.save_as_mainfile(filepath=str(TOUCH_WORK / 'touch.blend'))
+    keep_src, keep_pad, keep_rule = s.albedo_source, s.albedo_padding, core.TOUCH_FILL
+    found = {}
+    try:
+        s.albedo_source = 'CUSTOM'
+        s.albedo_padding = PAD
+        with rule_unrecorded():
+            refresh()
+            s.bake_ao, s.curvature = False, False
+            ch_set(s, 'bake', ['albedo'])
+            select(list(TOUCH_OBJECTS))
+            try:
+                assert bpy.ops.fss.ao_bake_start(scope='SELECTED', hidden=True, wait=True) == {'FINISHED'}
+            finally:
+                ch_set(s, 'bake', ())
+                s.bake_ao = True
+            status = store.read_status(str(TOUCH_WORK / 'touch.bake'))
+            assert status['state'] == 'done' and all(r['status'] == 'baked' for r in status['results']), status
+            refresh()
+        want = {n: q16(float(core.srgb_encode(np.array([v]))[0])) for n, (_q, v) in TOUCH_OBJECTS.items()}
+
+        def preview(rule):
+            core.TOUCH_FILL = rule
+            tgt = ao_bake_apply.PreviewTarget(mat, 'albedo', SIZE)
+            rep = ao_bake_apply._finish(ao_bake_apply.apply_set_steps(bpy.context, mat, None, mat.fss_ao_apply,
+                                                                      kind='albedo', target=tgt))
+            assert not rep.get('error') and len(rep['copied']) == 4, rep
+            return tgt.rows[::-1, :, 0].astype(np.int64), tgt.written.copy()
+        new, w_new = preview(True)
+        old, w_old = preview(False)
+        touched, covered = touch_texels()
+        every = set().union(*touched.values())
+        lost = sorted(p for p in every if not w_new[p[1], p[0]])
+        assert not lost, lost[:10]
+        lost_old = sum(1 for p in every if not w_old[p[1], p[0]])
+        row = new[60]
+
+        def near(a, name):  # within one 16-bit code of the object's value
+            return bool(np.all(np.abs(a - want[name]) <= 1))
+        # TX's touched texels over TY's step-1 padding; nearer than TZ where both touch; TW's covered centres kept
+        assert near(row[42:70], 'TX'), row[40:80]
+        assert near(row[30:42], 'TZ'), row[28:44]
+        assert near(row[70:78], 'TW'), row[68:80]
+        assert near(old[60, 42:69], 'TY'), old[60, 40:80]  # (x 69 TW's step 1 too: the first master's)
+        # the padding of TZ's touched texel at x 30 (alone there): 8 steps counting it as 1
+        col = w_new[:, 30]
+        assert col[53:68].all() and not col[52] and not col[68], np.nonzero(col)[0]
+        assert w_new[60, 23] and not w_new[60, 22], np.nonzero(w_new[60])[0][:5]
+        assert not w_old[60, 30] and not w_old[60, 31], 'the old rule left TZ alone unwritten'
+        # TY's inside texels as before
+        ty = np.zeros((SIZE, SIZE), bool)
+        for X, Y in covered['TY']:
+            ty[Y, X] = True
+        assert np.array_equal(new[ty], old[ty]) and near(new[ty], 'TY')
+        found = dict(touched=len(every), unwritten_new=len(lost), unwritten_old=lost_old,
+                     changed=int((new != old).sum() + (w_new != w_old).sum()))
+    finally:
+        s.albedo_source, s.albedo_padding = keep_src, keep_pad
+        core.TOUCH_FILL = keep_rule
+        select([])
+    print(f'PASS: test_touch_apply ({time.time() - t0:.1f} s; ' + ', '.join(f'{k} {v}' for k, v in found.items())
+          + '; row 60: TX over TY\'s padding and over TZ, TW\'s covered centres kept; TZ\'s padding 8 steps from its '
+          'touched texel)')
+    return found
+
+
 if __name__ == '__main__' and '--' in sys.argv and any(a.startswith('only=') for a in sys.argv):
     # a quicker run of single tests that build their own scene: -- only=test_poses
     t0 = time.time()
@@ -6834,6 +7114,7 @@ elif __name__ == '__main__':
     test_paged()
     test_formats()
     test_staleness()
+    test_shape_rule()
     test_apply_orm()
     test_apply_per_object()
     test_apply_separate()
@@ -6889,6 +7170,7 @@ elif __name__ == '__main__':
     test_vertex_color_fetch()  # decisions 93 to 95, in a scene of its own
     test_shared_object_materials()  # light-occlusion journal decision 62, in a scene of its own
     test_paint_faces()  # light-occlusion journal decision 64, in a scene of its own
+    test_touch_apply()  # decision 118, in a scene of its own
     n_ref = REF.done(complete=True)
     print(f'PASS: reference values ({n_ref} cases equal to the values the Python code gave before decision 6)')
     n_rule = RULE.done(complete=True)

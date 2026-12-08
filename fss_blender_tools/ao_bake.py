@@ -48,6 +48,7 @@ import bpy
 from bpy.app.handlers import persistent
 
 from . import ao_bake_apply as apply_mod
+from . import ao_bake_blend as blend_mod
 from . import ao_bake_native as native
 from . import ao_bake_paint as paint_mod
 from . import ao_bake_preview as preview
@@ -141,9 +142,26 @@ def _set_emis_resolution(self, value):
     self['emis_resolution'] = value
 
 
-def _on_flatten():
+_flatten_sync = []  # light-occlusion journal decision 71: set while the copies of a shared mesh are set
+
+
+def _on_flatten(settings=None):
     """Light-occlusion journal decision 54: a Flatten LO change grades the masters again (Flatten LO changed until a
-    bake records it); Preview and Apply keep what the last bake recorded, so nothing is copied again."""
+    bake records it); Preview and Apply keep what the last bake recorded, so nothing is copied again. Decision 71: a
+    shared mesh has one master, so one Flatten LO: the value set on one copy is set on every copy."""
+    if _flatten_sync:  # a copy set by the sync below: graded once, after all of them
+        return
+    obj = getattr(settings, 'id_data', None)
+    me = getattr(obj, 'data', None)
+    if isinstance(me, bpy.types.Mesh) and me.users > 1:
+        _flatten_sync.append(True)
+        try:
+            for o in bpy.data.objects:
+                if (o is not obj and o.data is me and o.library is None
+                        and o.fss_ao_bake.lo_flatten != settings.lo_flatten):
+                    o.fss_ao_bake.lo_flatten = settings.lo_flatten
+        finally:
+            _flatten_sync.clear()
     if store._state.get('refreshed') is not None:
         store.regrade()
     _redraw(sidebar_only=True)
@@ -572,9 +590,10 @@ class FSS_AOBakeSettings(bpy.types.PropertyGroup):
                                  "its own. An object can override it")
     # light-occlusion journal decision 47: the LO's own pose count (the LO keeps the most lit pose, it cannot average)
     lo_poses: bpy.props.IntProperty(name="LO Poses", default=1, min=1, max=64,
-                                    description="The LO of an object that moves is baked in this many poses spread "
-                                    "evenly over its animation, and the most lit is kept. 1: the current frame only. "
-                                    "Each pose is a whole LO bake of its own. An object can override it")
+                                    description="The LO of an object is baked in this many poses spread evenly over "
+                                    "the animation of what moves and blocks light (the object itself included), and "
+                                    "the most lit is kept. 1: the current frame only. Each pose is a whole LO bake of "
+                                    "its own. An object can override it")
     pose_combine: bpy.props.EnumProperty(name="Pose Combine", default='LIGHTEST', items=POSE_COMBINES,
                                          description="Decision 116: how a moving object's poses are combined; an "
                                          "object can override it")
@@ -598,6 +617,18 @@ class FSS_AOBakeSettings(bpy.types.PropertyGroup):
         ('VISIBLE', 'Foreground', "With FSS OptiX, FSS OptiX's window shows the bake and a preview of the master, "
          'and the second Blender runs in the background; with Cycles, the second Blender opens a window')],
         description="How the bake runs; this panel shows the progress in both")
+    # light-occlusion journal decision 70: Blend Run, the bake mixed into the masters
+    run_kind: bpy.props.EnumProperty(name="Run Kind", default='REPLACE', items=[
+        ('REPLACE', 'Replace', 'Run bakes the selected objects and replaces their masters'),
+        ('BLEND', 'Blend', "Run bakes AO, LO and GI of the selected objects in the current frame, as one pose, and "
+         "mixes them into their masters; of a shared mesh only the selected copies. CM and the material channels "
+         "are not baked")],
+        description="Replace the masters, or blend a new pose into them")
+    blend_mode: bpy.props.EnumProperty(name="Blend Mode", default='LIGHTEST', items=blend_mod.MODES,
+                                       description="How Blend Run mixes the new pose into each master's texels")
+    blend_weight: bpy.props.FloatProperty(name="Weight", default=0.5, min=0.0, max=1.0, subtype='FACTOR',
+                                          description="Average: the new pose's share of each texel (0 keeps the "
+                                          "master, 1 takes the new pose)")
     # light-occlusion journal decision 15: the Preview's layer and image size
     preview_layer: bpy.props.EnumProperty(name="Preview Layer", items=preview.layer_items,
                                           update=preview.on_layer,
@@ -605,8 +636,14 @@ class FSS_AOBakeSettings(bpy.types.PropertyGroup):
                                           "masters exist (last Refresh) are offered")
     preview_resolution: bpy.props.EnumProperty(name="Preview Resolution", default='1024',
                                                items=preview.RESOLUTION_ITEMS, update=preview.on_copy_setting,
-                                               description="The size of the preview images, independent of the "
-                                               "textures' size")
+                                               description="The size of the preview images: Auto each texture "
+                                               "set's own Texture Size, or one size for all")
+    # light-occlusion journal decision 67: the preview images' depth in memory
+    preview_depth: bpy.props.EnumProperty(name="Preview Depth", default='AUTO', items=preview.DEPTH_ITEMS,
+                                          update=preview.on_depth,
+                                          description="The preview images' depth: Auto each texture set's texture's "
+                                          "depth, or one for all. Changing it makes the images again from the copies "
+                                          "(no copy)")
     preview_gi_strength: bpy.props.FloatProperty(name="GI Strength", default=0.25, min=0.0, max=1.0,
                                                  update=preview.on_value,
                                                  description="How strongly Albedo + GI tints the albedo with the GI "
@@ -706,7 +743,7 @@ _lo_pose_items = []  # Blender keeps no reference to a dynamic enum's strings: k
 
 
 def lo_pose_mode_items(self, context):
-    """Light-occlusion journal decision 47: a moving object's LO pose choices; Default names the scene's LO Poses."""
+    """Light-occlusion journal decisions 47 and 68: an object's LO pose choices; Default names the scene's LO Poses."""
     scene = getattr(context, 'scene', None) if context is not None else None
     n = int(scene.fss_ao_bake.lo_poses) if scene is not None else 1
     items = [('DEFAULT', f'Default ({n})', "The scene's LO Poses", 0),
@@ -937,27 +974,31 @@ class FSS_AOObjectSettings(bpy.types.PropertyGroup):
         description="How many poses this object's AO is baked in (something moves against it)")
     # light-occlusion journal decision 47: the LO's own pose count
     lo_poses: bpy.props.IntProperty(name="LO Poses", default=0, min=0, max=64,
-                                    description="This object's LO pose count when it moves; the most lit pose is "
-                                    "kept. 0: the scene's LO Poses")
+                                    description="This object's LO pose count, over the animation of what moves and "
+                                    "blocks light (itself included); the most lit pose is kept. 0: the scene's LO "
+                                    "Poses. The copies of a shared mesh share one master: every copy is baked in the "
+                                    "highest count among them")
     lo_pose_mode: bpy.props.EnumProperty(name="LO Poses", get=_get_lo_pose_mode, set=_set_lo_pose_mode,
                                          items=lo_pose_mode_items,
-                                         description="How many poses this object's LO is baked in (it moves)")
+                                         description="How many poses this object's LO is baked in (what moves and "
+                                         "blocks light, itself included, placed at each pose's frame)")
     pose_combine: bpy.props.EnumProperty(name="Pose Combine", items=object_pose_combine_items, default=0,
                                          description="Decision 116: how this object's poses are combined")
     # light-occlusion journal decision 35: named AO Occluders beside the Light Occluders
     occluders: bpy.props.EnumProperty(name="AO Occluders", items=object_occluder_items, default=0,
                                       description="What darkens this object's AO")
-    # light-occlusion journal decisions 24 and 49: a moving object's LO not as baked (its shading is wrong in its
-    # other positions): White (the AO alone, no LO bake), or its mean
+    # light-occlusion journal decisions 24 and 49: an object's LO not as baked: White (the AO alone, no LO bake), or
+    # its mean; decision 73: Off by default, Auto removed (it made a moving object White); the stored numbers kept
+    # (Auto was 0, moved to Off on load by _drop_flatten_auto)
     lo_flatten: bpy.props.EnumProperty(
-        name="Flatten LO", default='AUTO', update=lambda self, context: _on_flatten(),
+        name="Flatten LO", default='OFF', update=lambda self, context: _on_flatten(self),  # decision 73: Off
         description="How this object's LO is used, once a bake has recorded the choice (until then, as last baked). "
-                    "A part that moves would keep shading baked for one position",
-        items=[('AUTO', "Auto", "White when the object moves (animated itself or through a parent), else as baked"),
+                    "A part that moves would keep shading baked for one position. The copies of a shared mesh share "
+                    "one master: set on one, it is set on every copy",
+        items=[('OFF', "Off", "As baked; a moving object's LO Poses keep the most lit pose", 3),
                ('WHITE', "White", "LO 1: the AO alone decides the occlusion. A bake records it without tracing; no "
-                "LO or GI is baked for it"),
-               ('ON', "Mean", "One value, the mean of its baked LO, on every texel"),
-               ('OFF', "Off", "Always as baked")])
+                "LO or GI is baked for it", 1),
+               ('ON', "Mean", "One value, the mean of its baked LO, on every texel", 2)])
     custom: bpy.props.CollectionProperty(type=FSS_AOOccluderRef)
     custom_index: bpy.props.IntProperty()
     custom_scene: bpy.props.BoolProperty(
@@ -1122,6 +1163,7 @@ class FSS_AOBakeState(bpy.types.PropertyGroup):
     refreshed: bpy.props.BoolProperty()
     up_to_date: bpy.props.IntProperty()
     surroundings: bpy.props.IntProperty()
+    shape: bpy.props.IntProperty()  # bake decision 117: the same triangles, moved or other normals or UVs
     mesh: bpy.props.IntProperty()
     missing: bpy.props.IntProperty()
     excluded: bpy.props.IntProperty()
@@ -1180,8 +1222,8 @@ def sync_state(context):
     st = _state(context)
     c = store.counts()
     st.refreshed = store._state['refreshed'] is not None
-    st.up_to_date, st.surroundings, st.mesh, st.missing, st.excluded = (
-        c['UP_TO_DATE'], c['SURROUNDINGS'], c['MESH'], c['MISSING'], c['EXCLUDED'])
+    st.up_to_date, st.surroundings, st.shape, st.mesh, st.missing, st.excluded = (
+        c['UP_TO_DATE'], c['SURROUNDINGS'], c['SHAPE'], c['MESH'], c['MISSING'], c['EXCLUDED'])
     cc = store.curv_counts()
     st.cm_up_to_date, st.cm_width, st.cm_missing, st.cm_needs_ao = (
         cc['UP_TO_DATE'], cc['WIDTH'], cc['MISSING'], cc['NEEDS_AO'])
@@ -1197,15 +1239,16 @@ def sync_state(context):
         if bad:
             parts.append(f"{row['MISSING']} missing" if row['MISSING'] else '')
             parts.append(f"{row['MESH']} mesh changed" if row['MESH'] else '')
-        if row['SURROUNDINGS']:
-            parts.append(f"{row['SURROUNDINGS']} stale")
+        if row['SURROUNDINGS'] + row['SHAPE']:  # bake decision 117: a shape change is stale, copied by Apply
+            parts.append(f"{row['SURROUNDINGS'] + row['SHAPE']} stale")
         parts = [p for p in parts if p]
         r.state = ', '.join(parts) if parts else f"{len(row['items'])} complete"
         r.chan_only = bool(row.get('channels_only'))
         if r.chan_only:  # decision 110: a set of Skip-AO-Bake objects (decision 112), the channels alone
             r.state = f"{len(row['items'])} object{'s' if len(row['items']) != 1 else ''}, material channels only"
         r.warn = bool(parts)
-        r.n_missing, r.n_stale, r.n_total = row['MISSING'], row['MESH'] + row['SURROUNDINGS'], len(row['items'])
+        r.n_missing, r.n_stale, r.n_total = row['MISSING'], row['MESH'] + row['SURROUNDINGS'] + row['SHAPE'], len(
+            row['items'])
     for i, r in enumerate(st.sets):
         if r.material == active:
             st.active_set = i
@@ -1374,7 +1417,23 @@ def flatten_recorded(results):
 
 def finish_bake():
     st = _state()
-    status = store.finish_run() or {}
+    blend = store._run.pop('blend', None)
+    blend_rep = None
+    if blend:  # light-occlusion journal decision 70: what the scratch bake baked mixed into the masters
+        status = store.read_status() or {}
+        store.finish_run()  # its log closed first: the mix removes the scratch folder that holds it
+        try:
+            blend_rep = blend_mod.mix(store.bake_folder(), blend, status.get('results'), blend['frame'],
+                                      int(bpy.context.scene.fss_ao_bake.threads))
+        except Exception as exc:  # noqa: BLE001 -- reported; the masters each as before or blended
+            import traceback
+            traceback.print_exc()
+            blend_rep = dict(kinds={}, lines=[f'Blend Run: the mix failed: {type(exc).__name__}: {exc}'],
+                             mixed={}, failed=[('Blend Run', str(exc))])
+            blend_mod.discard(store.bake_folder())
+        store.regrade()
+    else:
+        status = store.finish_run() or {}
     st.running = False  # running again while the bake's last step (the Preview's copies) runs
     results = status.get('results', [])
     by = {}
@@ -1396,17 +1455,24 @@ def finish_bake():
         if r.get('note'):
             lines.append(f"{r['name']}: {r['note']}")
     lines += excluded_lines()
+    if blend_rep is not None:  # decision 70: each master's blend, and the ones refused before the bake
+        lines += blend_rep['lines'] + list(_blend_refused)
     for line in lines:  # decision 74: the whole report in the console; the panel one line, and what failed
         print('AO Bake:', line)
-    shown = [f"{status.get('state', 'ended')} {status.get('n_done', 0)} of {status.get('n_total', 0)}, in "
+    shown = [f"{'Blend Run: ' if blend_rep is not None else ''}{status.get('state', 'ended')} "
+             f"{status.get('n_done', 0)} of {status.get('n_total', 0)}, in "
              f"{float(status.get('elapsed_s', 0) or 0):.1f} s, {time.strftime('%Y-%m-%d %H:%M')}"]
     shown += [f"failed: {r['name']} ({r.get('reason', '')})" for r in by.get('failed', [])]
-    flatten_recorded(results)
+    if blend_rep is not None:
+        shown += blend_rep['lines'] + list(_blend_refused)
+        _blend_refused[:] = []
+    else:
+        flatten_recorded(results)  # a Blend Run records no Flatten LO (its scratch bake's is dropped)
     sync_state(bpy.context)
     read_index_on_open()
     # light-occlusion journal decision 37: the kept copies are of the old masters; Session 41 (decision 42): only the
     # kinds the bake changed, of the texture sets that hold what it baked
-    baked = baked_kinds(status)
+    baked = blend_rep['kinds'] if blend_rep is not None else baked_kinds(status)
     preview.drop_baked(baked)
     lo_stems = {k for k, kinds in (baked or {}).items() if kinds & set(store.core.LO_KINDS)}
     lo_sets = sorted(n for n, row in store._state['sets'].items() if lo_stems & set(row.get('items', ())))
@@ -1435,7 +1501,7 @@ def finish_bake():
         st.running, st.current = True, "Copying the preview"
         _redraw(sidebar_only=True)
         s = bpy.context.scene.fss_ao_bake
-        preview.bake_copies(materials, preview.current_layer(s), int(s.preview_resolution), done)
+        preview.bake_copies(materials, preview.current_layer(s), preview.size_setting(s), done)
     else:
         if materials and status.get('state') == 'cancelled':
             preview.request_update()
@@ -1443,6 +1509,7 @@ def finish_bake():
 
 
 _run_next = dict(objects=None)  # decision 75: the objects Run applies once its bake has finished (names)
+_blend_refused = []  # light-occlusion journal decision 70: the Blend Run's refusals, reported when it ends
 _painted = dict(faces=None)  # light-occlusion journal decision 64: {stem: selected evaluated triangles} Apply writes
 _apply_plan = {}  # light-occlusion journal decision 57: the Apply invoke planned, while its dialog is open
 
@@ -1472,8 +1539,11 @@ def run_problems(context):
         if not paint_mod.has_selection(context):
             lines.append('Select the faces to paint')
         return lines
-    if not (s.bake_ao or s.curvature or s.apply_ao or s.apply_cm or bake_groups(s) or apply_groups(s)
-            or store.lo_layers_wanted(s)):  # light-occlusion journal decision 16
+    if s.run_kind == 'BLEND':  # light-occlusion journal decision 70: a Blend Run bakes AO, LO and GI only
+        if not (s.bake_ao or store.lo_layers_wanted(s)):
+            lines.append('Blend Run: tick AO, LO or GI Bake')
+    elif not (s.bake_ao or s.curvature or s.apply_ao or s.apply_cm or bake_groups(s) or apply_groups(s)
+              or store.lo_layers_wanted(s)):  # light-occlusion journal decision 16
         lines.append('Tick what to run')
     if not context.selected_objects:
         lines.append('Select the objects to run')
@@ -1672,6 +1742,12 @@ class FSS_OT_AORun(bpy.types.Operator):
             return {'CANCELLED'}
         names = [o.name for o in context.selected_objects]
         _run_next['objects'] = None
+        if s.run_kind == 'BLEND':  # light-occlusion journal decision 70: AO, LO and GI mixed into the masters
+            got = bpy.ops.fss.ao_bake_start(scope='AUTO', hidden=self.hidden, wait=self.wait, then_apply=apply,
+                                            blend=True)
+            if got == {'FINISHED'} and (store.running() or self.wait):
+                return {'FINISHED'}
+            return {'CANCELLED'}
         if bake:
             got = bpy.ops.fss.ao_bake_start(scope='AUTO', hidden=self.hidden, wait=self.wait, then_apply=apply)
             if got == {'FINISHED'} and (store.running() or self.wait):
@@ -1729,6 +1805,8 @@ class FSS_OT_AOBakeStart(bpy.types.Operator):
     test_tile_delay: bpy.props.FloatProperty(default=0.0, options={'HIDDEN', 'SKIP_SAVE'})  # tests: pause per tile
     tile: bpy.props.IntProperty(default=0, min=0, options={'HIDDEN', 'SKIP_SAVE'})  # tests: force the tile size
     then_apply: bpy.props.BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})  # Run: its Apply after the bake
+    # light-occlusion journal decision 70: a Blend Run (the scene's Blend Mode and Weight)
+    blend: bpy.props.BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})
 
     @classmethod
     def poll(cls, context):
@@ -1737,13 +1815,36 @@ class FSS_OT_AOBakeStart(bpy.types.Operator):
         return (context.mode == 'OBJECT' and bool(bpy.data.filepath) and not store.running()
                 and _apply_run['gen'] is None)
 
+    def _plan_blend(self, context):
+        """Decision 70: the Refresh with the selected copies of shared meshes, then what the Blend Run bakes and
+        mixes; the operator's result when nothing."""
+        preview.cancel_copy('a bake started')
+        kept = preview.before_refresh()
+        store.refresh(context, instances=bake_instances(context), blend_copies=blend_mod.selected_copies(context))
+        preview.after_refresh(kept)
+        sync_state(context)
+        s = context.scene.fss_ao_bake
+        if not (s.bake_ao or store.lo_layers_wanted(s)):
+            self.report({'WARNING'}, 'Blend Run: tick AO, LO or GI')
+            return {'CANCELLED'}
+        got = blend_mod.plan(context, s, s.blend_mode)
+        lines = [f'{name}: not blended: {why}' for name, why in got['refused']]
+        for line in lines:
+            print('AO Run:', line)
+        _blend_refused[:] = lines
+        if not got['mix']:
+            _state(context).report = '\n'.join(['Blend Run: nothing to blend'] + lines)
+            self.report({'WARNING'}, 'Blend Run: nothing to blend' + ('; ' + '; '.join(lines[:3]) if lines else ''))
+            return {'CANCELLED'}
+        return dict(what=got['what'], channels={}, lo=got['lo'], mix=got['mix'])
+
     def invoke(self, context, event):
         """The bake starts at once. Light-occlusion journal decision 57: a new layout loses no layer (decision 48's
         dialog is gone): the layers not baked stay in an older layout."""
         return self.execute(context)
 
     def execute(self, context):
-        plan = self._plan(context)
+        plan = self._plan_blend(context) if self.blend else self._plan(context)
         if isinstance(plan, set):
             return plan
         return self._launch(context, plan)
@@ -1800,10 +1901,19 @@ class FSS_OT_AOBakeStart(bpy.types.Operator):
         visible = not (self.hidden or s.run_mode == 'HIDDEN')  # decision 36
         # OptiX baker decision 28: Foreground with FSS OptiX shows its window, the second Blender in the background
         baker_window = visible and s.baker != 'CYCLES' and native.available()[0]
-        job = store.make_job(context, stems, self.test_delay, self.tile, self.test_tile_delay, what=what,
-                             baker_window=baker_window, channels=channels,
-                             channel_objects=channel_copies(context, channels), lo=lo)
+        blend = None
+        if plan.get('mix'):  # light-occlusion journal decision 70: baked into the scratch folder, mixed when done
+            folder = blend_mod.prepare(store.bake_folder(), sorted(set(stems) | set(lo)))
+            blend = dict(mix=plan['mix'], mode=s.blend_mode, weight=float(s.blend_weight),
+                         frame=float(context.scene.frame_current))
+            job = store.make_job(context, stems, self.test_delay, self.tile, self.test_tile_delay, what=what,
+                                 baker_window=baker_window, lo=lo, folder=folder, blend=True)
+        else:
+            job = store.make_job(context, stems, self.test_delay, self.tile, self.test_tile_delay, what=what,
+                                 baker_window=baker_window, channels=channels,
+                                 channel_objects=channel_copies(context, channels), lo=lo)
         proc = store.start_bake(job, hidden=not visible or baker_window)
+        store._run['blend'] = blend
         st = _state(context)
         n_items = len(stems) + len(lo)  # light-occlusion journal decision 16: LO and GI as items of their own
         st.running, st.n_done, st.n_total, st.current, st.report = True, 0, n_items, '', ''
@@ -1814,7 +1924,7 @@ class FSS_OT_AOBakeStart(bpy.types.Operator):
             finish_bake()
         elif not bpy.app.timers.is_registered(_poll_timer):
             bpy.app.timers.register(_poll_timer, first_interval=0.5)
-        self.report({'INFO'}, f'AO Bake: {n_items} masters in a second Blender')
+        self.report({'INFO'}, f"{'Blend Run' if blend else 'AO Bake'}: {n_items} masters in a second Blender")
         return {'FINISHED'}
 
 
@@ -1834,6 +1944,48 @@ class FSS_OT_AOBakeCancel(bpy.types.Operator):
         return {'FINISHED'}
 
 
+def blend_undo_stems(context):
+    """Light-occlusion journal decision 70: the selected objects' masters whose last blend can be undone."""
+    folder = store.bake_folder()
+    if not folder or store._state.get('refreshed') is None:
+        return []
+    try:
+        have = set(os.listdir(blend_mod.undo_folder(folder)))
+    except OSError:
+        return []
+    masters = store.read_index(folder).get('masters', {})
+    return [stem for stem in store.items_for_objects(context.selected_objects) if stem + '.json' in have
+            and blend_mod.undo_problem(folder, stem, masters.get(stem), blend_mod.undo_record(folder, stem)) is None]
+
+
+class FSS_OT_AOBlendUndo(bpy.types.Operator):
+    bl_idname = 'fss.ao_blend_undo'
+    bl_label = 'Undo Blend'
+    bl_description = ("Take back the last Blend Run of the selected objects' masters: their AO, LO and GI as before "
+                      "it (one step; not once that layer was baked again)")
+    bl_options = {'REGISTER'}
+
+    @classmethod
+    def poll(cls, context):
+        return (_available(cls) and context.mode == 'OBJECT' and not store.running() and _apply_run['gen'] is None
+                and bool(blend_undo_stems(context)))
+
+    def execute(self, context):
+        folder = store.bake_folder()
+        preview.cancel_copy('a blend undone')
+        rep = blend_mod.undo(folder, blend_undo_stems(context))
+        for line in rep['lines']:
+            print('AO Run:', line)
+        _state(context).report = '\n'.join(['Undo Blend'] + rep['lines'])
+        if rep['kinds']:
+            preview.drop_baked(rep['kinds'])
+            preview.request_update()
+        store.regrade()
+        sync_state(context)
+        self.report({'INFO'}, 'Undo Blend: ' + ('; '.join(rep['lines']) or 'nothing undone'))
+        return {'FINISHED'} if rep['kinds'] else {'CANCELLED'}
+
+
 class FSS_OT_AOBakeSelect(bpy.types.Operator):
     bl_idname = 'fss.ao_bake_select'
     bl_label = 'Select'
@@ -1843,7 +1995,8 @@ class FSS_OT_AOBakeSelect(bpy.types.Operator):
     which: bpy.props.EnumProperty(items=[
         ('OUTDATED', 'Missing and Stale', "Select the objects with something to bake for the ticked AO and CM: a "
          "missing or stale master, a stale denoise or curvature (from the last Refresh)"),
-        ('STALE', 'Stale', "Select the objects whose AO master is stale: their mesh or surroundings changed"),
+        ('STALE', 'Stale', "Select the objects whose AO master is stale: their mesh, shape or surroundings "
+         "changed"),
         ('MISSING', 'Missing', "Select the objects without an AO master")], default='OUTDATED')
     material: bpy.props.StringProperty(options={'SKIP_SAVE'})  # only this texture set's objects (the list's buttons)
     @classmethod
@@ -1865,7 +2018,7 @@ class FSS_OT_AOBakeSelect(bpy.types.Operator):
             stems = set(what) | set(store.channel_choice(list(items), bake_groups(s), False))
             stems |= set(store.lo_choice(list(items), store.lo_layers_wanted(s), False))  # light-occlusion d. 16
         else:
-            grades = {'STALE': ('MESH', 'SURROUNDINGS'), 'MISSING': ('MISSING',)}[self.which]
+            grades = {'STALE': ('MESH', 'SHAPE', 'SURROUNDINGS'), 'MISSING': ('MISSING',)}[self.which]
             stems = {st for st, it in items.items() if it['grade'] in grades and not it.get('channels_only')}
         if self.material:
             stems &= set(store._state['sets'].get(self.material, {}).get('items', ()))
@@ -3051,7 +3204,8 @@ def _motion_info(obj):
     if src is item and item.get('copies'):  # One Instance: a copy not baked itself
         return None
     return dict(mover=bool(src.get('mover')), against=src.get('against') or [], pose_range=src.get('pose_range'),
-                pose_note=src.get('pose_note') or '')
+                pose_note=src.get('pose_note') or '', occluder_mode=src.get('occluder_mode'),
+                occluders=src.get('occluders') or [])
 
 
 def _draw_object(layout, context):
@@ -3105,22 +3259,32 @@ def _draw_object(layout, context):
     for g, gr in ((item or {}).get('ch_grades') or {}).items():  # decision 79: the channels its master has
         box.label(text=f'{store.core.CHANNEL_NAMES[g]}: {store.GRADE_TEXT[gr]}',
                   icon='CHECKMARK' if gr == 'UP_TO_DATE' else 'ERROR')
-    lo_baked = False
-    for g, gr in ((item or {}).get('lo_grades') or {}).items():  # light-occlusion journal decision 16: once baked
-        if gr != 'MISSING':
-            lo_baked = True
-            box.label(text=f'{store.core.LO_NAMES[g]}: {store.GRADE_TEXT[gr]}',
-                      icon='CHECKMARK' if gr in ('UP_TO_DATE', 'WHITE') else 'ERROR')
-    if lo_baked or store.lo_layers_wanted(scene.fss_ao_bake):  # decision 24
-        row = box.row(align=True)
-        row.prop(o, 'lo_flatten')
-        flat = store.lo_flatten(obj, scene, item)  # decision 49
-        words = {'WHITE': 'white', 'MEAN': 'mean'}
-        word = words.get(flat, 'as baked')
-        text = f'{word} (moves)' if flat and o.lo_flatten == 'AUTO' else word
-        if item is not None and flat != item.get('lo_flat'):  # decision 54: in use only once a bake records it
-            text += f"; used: {words.get(item.get('lo_flat'), 'as baked')} until a bake"
-        row.label(text=text)
+    # light-occlusion journal Session 64: the AO's settings and the LO's in sections of their own
+    ao_body = _section(box, 'fss_obj_ao', 'AO', default_closed=False)
+    if ao_body is not None:
+        _draw_object_ao(ao_body, context, obj, o, item, copies)
+    if not (item or {}).get('channels_only'):  # decision 110: the material channels alone have no LO
+        lo_body = _section(box, 'fss_obj_lo', 'LO and GI', default_closed=False)
+        if lo_body is not None:
+            _draw_object_lo(lo_body, context, obj, o, item)
+
+
+def _draw_blends(box, item, which):
+    """Light-occlusion journal decision 70: the master's Blend Runs since its bake (which 0: AO, 1: LO and GI)."""
+    folder = store.bake_folder()
+    if not item or not folder:
+        return
+    entry = store.read_index(folder).get('masters', {}).get(item.get('key'))
+    line = blend_mod.blend_lines(entry)[which]
+    if line:
+        box.label(text=f"{'AO' if which == 0 else 'LO and GI'}: {line}", icon='MOD_OPACITY')
+
+
+def _draw_object_ao(box, context, obj, o, item, copies):
+    """The Object box's AO section: its distance, occluders, poses and the Detected tree (decisions 34, 35, 51, 59,
+    60, 62, 115, 116)."""
+    scene = context.scene
+    _draw_blends(box, item, 0)  # light-occlusion journal decision 70
     if scene.fss_ao_bake.auto_distance:  # decision 51: shown only when it is the object's own, under Max Distance
         first = sorted(copies, key=lambda u: u.name)[0] if len(copies) > 1 else obj
         d = store.item_distance(first, scene)
@@ -3150,13 +3314,12 @@ def _draw_object(layout, context):
     elif info['mover']:
         if info['pose_note']:
             col.label(text=f"Moves, {info['pose_note']}", icon='INFO')
+        elif info['occluder_mode'] == 'SELF':  # nothing around it counts, so nothing moves against it
+            col.label(text='AO Occluders Self: one AO pose', icon='INFO')
+        elif not info['occluders']:
+            col.label(text='Moves, no AO occluders near it: one AO pose', icon='INFO')
         else:
             col.label(text='Moves with everything around it: one AO pose', icon='INFO')
-    if (store.is_mover(obj, scene) if info is None else info['mover']):
-        # light-occlusion journal decision 47: the LO's own poses (only the object's own motion matters to its LO)
-        col.prop(o, 'lo_pose_mode', text='LO Poses')
-        if o.lo_pose_mode == 'MANUAL':
-            col.prop(o, 'lo_poses', text='Number of LO Poses')
     if o.occluders == 'CUSTOM':  # decision 60
         box.prop(o, 'custom_scene')
         box.template_list('FSS_UL_AOOccluders', '', o, 'custom', o, 'custom_index', rows=3)
@@ -3167,21 +3330,6 @@ def _draw_object(layout, context):
         row.operator('fss.ao_bake_custom_occluders', text='Clear', icon='X').action = 'CLEAR'
         _lines(box, 'Add Selected: the selected objects but the active one\n'
                     'Click an icon: Add (darkens it) or Ignore (never darkens it)', 'INFO')
-    # light-occlusion journal decision 35: the scene's static meshes block this object's light (decision 34); the
-    # list adds (where they stand now, even moving) or ignores objects
-    n_lo = sum(1 for r in o.lo_custom if r.object is not None)
-    lo_body = _section(box, 'fss_lo_occluders', f'Light Occluders: Scene + {n_lo} listed' if n_lo
-                       else 'Light Occluders: Scene')
-    if lo_body is not None:
-        lo_body.template_list('FSS_UL_LightOccluders', '', o, 'lo_custom', o, 'lo_custom_index', rows=3)
-        lo_body.prop(o, 'lo_pick', text='Add', icon='EYEDROPPER')
-        row = lo_body.row(align=True)
-        for action, text, icon in (('ADD', 'Add Selected', 'ADD'), ('REMOVE', 'Remove', 'REMOVE'),
-                                   ('CLEAR', 'Clear', 'X')):
-            op = row.operator('fss.ao_bake_custom_occluders', text=text, icon=icon)
-            op.action, op.which = action, 'LO'
-        _lines(lo_body, 'The scene blocks light, moving parts excepted\n'
-                        'Click an icon: Add (blocks it where it stands) or Ignore (never)', 'INFO')
     # decision 115: the Detected tree in a section of its own, closed by default; closed, it is not computed
     body = _section(box, 'fss_ao_detected', 'Detected Occluders')
     if body is None:
@@ -3206,6 +3354,52 @@ def _draw_object(layout, context):
         else:  # no row to right-click
             body.operator('fss.ao_bake_detect', icon='FILE_REFRESH')
     # decision 66: no help lines under the tree and no line on who baked the master (OptiX baker decision 31's line)
+
+
+def _draw_object_lo(box, context, obj, o, item):
+    """The Object box's LO and GI section: the grades once baked, Flatten LO (Session 64: on every object), the LO
+    Poses (decisions 47 and 68) and the Light Occluders (decision 35)."""
+    scene = context.scene
+    for g, gr in ((item or {}).get('lo_grades') or {}).items():  # light-occlusion journal decision 16: once baked
+        if gr != 'MISSING':
+            box.label(text=f'{store.core.LO_NAMES[g]}: {store.GRADE_TEXT[gr]}',
+                      icon='CHECKMARK' if gr in ('UP_TO_DATE', 'WHITE') else 'ERROR')
+    _draw_blends(box, item, 1)  # light-occlusion journal decision 70
+    col = box.column(align=True)
+    row = col.row(align=True)  # decisions 24, 49 and 54
+    row.prop(o, 'lo_flatten')
+    flat = store.lo_flatten(obj, scene, item)
+    words = {'WHITE': 'white', 'MEAN': 'mean'}
+    text = words.get(flat, 'as baked')
+    if item is not None and flat != item.get('lo_flat'):  # decision 54: in use only once a bake records it
+        text += f"; used: {words.get(item.get('lo_flat'), 'as baked')} until a bake"
+    row.label(text=text)
+    # decisions 47 and 68: the LO's own poses, on every object (a part moving near it shades it differently in each
+    # pose)
+    col.prop(o, 'lo_pose_mode', text='LO Poses')
+    if o.lo_pose_mode == 'MANUAL':
+        col.prop(o, 'lo_poses', text='Number of LO Poses')
+    own, shared_n = store.lo_pose_count(obj, scene), store.lo_pose_count_shared(obj, scene)
+    if shared_n > own:  # decision 74: every copy of a shared mesh baked in the highest count
+        col.label(text=f'Baked in {shared_n} LO poses: another copy of its mesh has {shared_n}', icon='INFO')
+    movers = (store._state.get('lo_scene') or {}).get('movers')
+    if item is not None and store.lo_pose_count(obj, scene) > 1 and not movers and not item.get('mover'):
+        col.label(text='Nothing that blocks light moves: one LO view', icon='INFO')
+    # decision 35: the scene's meshes block this object's light; the list adds (where they stand now, even moving) or
+    # ignores objects
+    n_lo = sum(1 for r in o.lo_custom if r.object is not None)
+    lo_body = _section(box, 'fss_lo_occluders', f'Light Occluders: Scene + {n_lo} listed' if n_lo
+                       else 'Light Occluders: Scene')
+    if lo_body is not None:
+        lo_body.template_list('FSS_UL_LightOccluders', '', o, 'lo_custom', o, 'lo_custom_index', rows=3)
+        lo_body.prop(o, 'lo_pick', text='Add', icon='EYEDROPPER')
+        row = lo_body.row(align=True)
+        for action, text, icon in (('ADD', 'Add Selected', 'ADD'), ('REMOVE', 'Remove', 'REMOVE'),
+                                   ('CLEAR', 'Clear', 'X')):
+            op = row.operator('fss.ao_bake_custom_occluders', text=text, icon=icon)
+            op.action, op.which = action, 'LO'
+        _lines(lo_body, 'The scene blocks light, moving parts where they stand\n'
+                        'Click an icon: Add (blocks it where it stands) or Ignore (never)', 'INFO')
 
 
 def _section(layout, idname, title, default_closed=True):
@@ -3401,10 +3595,23 @@ class FSS_PT_AORun(bpy.types.Panel):
         blocking = problems = run_problems(context)
         if edit:  # Session 56: the paint runs; only the Apply is skipped, said here
             problems = problems + [f'Apply will be skipped: {line}' for line in apply_problems(context)]
+        blend = s.run_kind == 'BLEND' and not edit
+        if not edit:  # light-occlusion journal decision 70: Replace or Blend
+            col = layout.column(align=True)
+            col.row(align=True).prop(s, 'run_kind', expand=True)
+            if blend:
+                row = col.row(align=True)
+                row.prop(s, 'blend_mode', text='')
+                if s.blend_mode == 'AVERAGE':
+                    row.prop(s, 'blend_weight')
+                col.label(text=f'AO, LO and GI in frame {context.scene.frame_current}, one pose; '
+                               f'CM and channels not baked', icon='INFO')
+                col.operator('fss.ao_blend_undo', icon='LOOP_BACK')
         row = layout.row()
         row.scale_y = 1.4
         row.enabled = not blocking
-        row.operator('fss.ao_run', icon='PLAY', **({'text': 'Run: Paint Selected Faces'} if edit else {}))
+        text = {'text': 'Run: Paint Selected Faces'} if edit else ({'text': 'Blend Run'} if blend else {})
+        row.operator('fss.ao_run', icon='PLAY', **text)
         for line in problems[:4]:
             layout.label(text=line, icon='INFO')
         if len(problems) > 4:
@@ -3480,6 +3687,7 @@ def _draw_masters(layout, context, s, st):
     if st.refreshed:
         grid = box.column(align=True)
         for label, value in (('Up to date', st.up_to_date), ('Surroundings changed', st.surroundings),
+                             ('Shape changed', st.shape),  # bake decision 117
                              ('Mesh changed', st.mesh), ('Missing', st.missing), ('Excluded', st.excluded)):
             r = grid.row()
             r.label(text=label)
@@ -3708,9 +3916,36 @@ def _forget_highlight_objects(*_args):
     _highlight.update(objs=None, key=None, batch=None)
 
 
+FLATTEN_AUTO = 0  # light-occlusion journal decision 73: the stored number of the removed Flatten LO Auto
+
+
+def _drop_flatten_auto():
+    """Decision 73: objects whose Flatten LO was Auto (removed) set to Off, in the file's stored values (no update
+    callback). Returns their names."""
+    off = next(i.value for i in FSS_AOObjectSettings.bl_rna.properties['lo_flatten'].enum_items if i.identifier == 'OFF')
+    moved = []
+    for o in bpy.data.objects:
+        if o.library is not None:
+            continue
+        try:
+            grp = o.bl_system_properties_get().get('fss_ao_bake')
+        except (AttributeError, TypeError):
+            continue
+        if grp is not None and grp.get('lo_flatten') == FLATTEN_AUTO:
+            grp['lo_flatten'] = off
+            moved.append(o.name)
+    return moved
+
+
 @persistent
 def _on_load_post(*_args):
     store._state.update(items={}, by_object={}, excluded={}, sets={}, refreshed=None, folder=None)
+    try:
+        moved = _drop_flatten_auto()
+        if moved:
+            print(f'FSS Bake: Flatten LO Auto (removed) set to Off on {len(moved)} object(s)')
+    except (AttributeError, KeyError, RuntimeError, StopIteration) as exc:
+        print(f'FSS Bake: Flatten LO Auto could not be moved to Off ({exc})')
     try:
         gone = drop_empty_scene_animation()
         if gone:
@@ -3736,7 +3971,8 @@ def _on_load_post(*_args):
 
 CLASSES = (FSS_AOBakeSettings, FSS_AOMeshSettings, FSS_AOOccluderRef, FSS_AOObjectSettings, FSS_AOApplySettings,
            FSS_AOSetRow,
-           FSS_AOBakeState, FSS_OT_AOBakeRefresh, FSS_OT_AOBakeStart, FSS_OT_AOBakeCancel, FSS_OT_AOBakeSelect,
+           FSS_AOBakeState, FSS_OT_AOBakeRefresh, FSS_OT_AOBakeStart, FSS_OT_AOBakeCancel, FSS_OT_AOBlendUndo,
+           FSS_OT_AOBakeSelect,
            FSS_OT_AOCustomOccluders, FSS_OT_AODetect, FSS_OT_AOTreeSet, FSS_OT_AOTreeFold, FSS_OT_AOTreeSelect, FSS_OT_AOTreeHighlight,
            FSS_OT_AOTreeSelectAll, FSS_OT_AOTreeHighlightAll, FSS_OT_AOTreeToggle, FSS_OT_AOApply, FSS_OT_AOApplyOutdated, FSS_OT_AOApplyCancel, FSS_UL_AOSets, FSS_UL_AOOccluders, FSS_UL_LightOccluders, FSS_UL_AODetected,
            FSS_OT_AORun, FSS_OT_AOFetchVertexColor, FSS_OT_AOObjectStep, FSS_PT_AOBake, FSS_PT_AORun)
