@@ -167,6 +167,11 @@ for name in ADDONS:
     addon_utils.enable(name, default_set=True)
     assert Path(sys.modules[name].__file__).resolve().is_relative_to(REPO_ROOT), sys.modules[name].__file__
 
+# bake panel redesign hand-off 1: this suite's and its importers' recorded values (the reference files, master sizes,
+# island counts) were made with the master layout before it (Fold Unwrap at 30 degrees, no shape cut, no seams, 4 x the
+# texture's density): they run under that rule; the new one is tested in tests/test_master_layout.py
+core.LAYOUT_RULE = False
+
 sys.path.insert(0, str(REPO_ROOT / 'tests'))
 from ao_native_reference import Reference  # noqa: E402  (decision 6: the Python code's values, recorded)
 

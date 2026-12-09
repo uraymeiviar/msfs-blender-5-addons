@@ -187,9 +187,12 @@ The entry point for an agent continuing the bake (0.107.0, auto-bake journal dec
 their reasons are in [the auto-bake journal](../docs/journal/20261112.auto-bake-ao-curvature.md): read its latest
 session first, then the sessions named here. The artist's view is in [the artist guide](../docs/user/bake.md).
 
-**What it does.** A master is the baked values of one mesh (or one shared mesh) in a layout of its own, at 4 x the
-median texel density of its texture sets, so it survives UV changes; Apply copies it into the texture set's textures
-in whatever UV layout the set has then. The Object UV layout (decision 107) bakes it in the object's UVs instead. Masters live in `<blend_name>.bake/` beside the `.blend`, with `index.json`
+**What it does.** A master is the baked values of one mesh (or one shared mesh) in a layout of its own, so it survives
+UV changes; Apply copies it into the texture set's textures in whatever UV layout the set has then. The layout
+(bake panel redesign journal, hand-off 1): Fold Unwrap (islands across folds up to 30 degrees, a shape cut at 0.5,
+split at marked seams), Per Face, or Object UV (decision 107, the object's UVs); its density 81.92 px/cm of surface or
+x Texture (4 x the median texel density, as before). The settings are recorded in the master's index entry (`layout`;
+none: the layout before them); other settings now show the master as Layout Changed, laid out anew by its next bake. Masters live in `<blend_name>.bake/` beside the `.blend`, with `index.json`
 (one entry per master: hashes, grades' inputs, the baker, the channels).
 
 **Channels and their sources:**
