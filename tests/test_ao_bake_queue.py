@@ -53,6 +53,10 @@ BLEND = WORK / 'queue.blend'
 FOLDER = WORK / 'queue.bake'
 OUT = WORK / 'out'
 BAKER = os.environ.get('FSS_AO_BAKE_TEST_BAKER', 'CYCLES')
+# test_ao_bake.py turns hand-off 1's master layout off (its recorded values); FSS_QUEUE_NEW_LAYOUT=1 runs the queue
+# with it (the layout settings of the click carried by the job)
+if os.environ.get('FSS_QUEUE_NEW_LAYOUT') == '1':
+    core.LAYOUT_RULE = True
 MASTER_SUFFIXES = ('.ao.jxl', '.ao.raw.jxl', '.ao.map', '.curv.jxl')
 FOUND = {}
 
@@ -67,6 +71,8 @@ def build():
     tb.set_baker(s)
     s.output_folder = str(OUT)
     s.bake_ao, s.curvature, s.denoise = True, False, False
+    if core.LAYOUT_RULE:  # the new layout at the old rule's density, so the masters stay small
+        s.density_mode, s.density_factor, s.shape_cut = 'TEXTURE', 4.0, 0.5
     q1, q2, q3 = tb.material('SET_Q1'), tb.material('SET_Q2'), tb.material('SET_Q3')
     tb.plane('A', (0, 0, 0), q1, 0)
     tb.cube('OA', (0, 0, 0), q2, 0)
@@ -244,12 +250,17 @@ def test_click_values():
     jobs = enqueue(['A'], 'bake_ao')
     s.distance = 0.3
     s.samples = 4
+    s.shape_cut = 0.2  # hand-off 1's layout: the click's Shape Cut (0.5) lays the master out
     a.fss_ao_bake.occluders = 'SELF'  # an object's own value: the click's (Default: the scene's rule) bakes
     queue.run(wait=True)
     assert jobs[0]['state'] == 'DONE', jobs[0]['lines']
     assert a.fss_ao_bake.occluders == 'SELF', a.fss_ao_bake.occluders
     job_items = json.loads((FOLDER / 'job.json').read_text(encoding='utf-8'))['items']
     occ = [o['name'] for o in job_items[0]['occluders']]
+    layout = job_items[0].get('layout') or {}
+    if core.LAYOUT_RULE:
+        assert layout.get('shape_cut') == 0.5 and abs(s.shape_cut - 0.2) < 1e-6, (layout, s.shape_cut)
+    s.shape_cut = 0.5
     assert job_items[0]['occluder_mode'] == 'SCENE' and 'OA' in occ, job_items[0]
     a.fss_ao_bake.occluders = 'DEFAULT'
     job = json.loads((FOLDER / 'job.json').read_text(encoding='utf-8')) if (FOLDER / 'job.json').exists() else None
@@ -260,6 +271,8 @@ def test_click_values():
     FOUND['2'] = (f"enqueued at 0.1 m and 16 samples, A's occluders Default; the panel then 0.3 m and 4, A's Self: "
                   f"baked at {idx['ao_distance']} m, {idx['samples']} samples, A's occluders by the scene rule "
                   f"({job_items[0]['occluder_mode']}, OA among them); the panel still 0.3 m, 4 and Self"
+                  + (f"; laid out with the click's Shape Cut {layout.get('shape_cut')} (the panel then 0.2)"
+                     if core.LAYOUT_RULE else '')
                   + ('' if job is None else ''))
     print(f"PASS: test_click_values ({FOUND['2']})")
 
@@ -296,9 +309,24 @@ def test_mesh_changed():
     finally:
         a.data.vertices[6].co = co
         a.data.update()
+    # hand-off 1: the marked seams cut the master's layout: a seam marked after Enqueue fails the job the same way
+    j3 = enqueue(['A'], 'bake_ao')[0]
+    edge = a.data.edges[0]
+    seam0 = edge.use_seam
+    edge.use_seam = not seam0
+    a.data.update()
+    try:
+        queue.run(wait=True)
+        assert j3['state'] == 'FAILED' and j3['objects'][0]['reason'] == queue.MESH_CHANGED, j3
+        assert master_files('A') == before['A']
+    finally:
+        edge.use_seam = seam0
+        a.data.update()
+        bpy.ops.fss.ao_queue_remove(job=j3['id'])
     FOUND['3'] = (f"A edited after Enqueue: job 1 Failed, A's row '{row['reason']}', job 2 still pending, A's and B's "
                   f"master files as before; job 1 removed, Run: job 2 Done, B baked again "
-                  f"({'the same bytes' if same else 'another bake'})")
+                  f"({'the same bytes' if same else 'another bake'}); a seam of A marked after Enqueue: Failed the "
+                  f"same way, A's master files as before")
     print(f"PASS: test_mesh_changed ({FOUND['3']})")
 
 
