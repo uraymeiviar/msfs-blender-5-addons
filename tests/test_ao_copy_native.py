@@ -90,6 +90,7 @@ INFO_SKIP = ('copy', 'copy_why', 'copy_threads', 'raster', 'dilate', 'soften', '
 # (test_fold_padding checks the rule of decision 78)
 core.PADDING_FOLD_COS = -2.0
 core.APPLY_BLEND = False  # and before auto-bake decision 108 (test_blend checks the blend)
+core.MASTER_PACKER = False  # and with the island rectangles on shelves (bake panel redesign hand-off 1, step 7)
 # and before light-occlusion journal decision 46: numpy's lstsq for the hinge and the KD-tree path for Soften's
 # candidates (test_cpp_fit and test_cpp_soften compare the C++ ones)
 core.COPY_FIT = 'PYTHON'

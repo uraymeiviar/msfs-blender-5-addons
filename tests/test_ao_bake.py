@@ -171,6 +171,7 @@ for name in ADDONS:
 # island counts) were made with the master layout before it (Fold Unwrap at 30 degrees, no shape cut, no seams, 4 x the
 # texture's density): they run under that rule; the new one is tested in tests/test_master_layout.py
 core.LAYOUT_RULE = False
+core.MASTER_PACKER = False  # step 7: build_master here places the rectangles on shelves too (LAYOUT_LEGACY's packing)
 
 sys.path.insert(0, str(REPO_ROOT / 'tests'))
 from ao_native_reference import Reference  # noqa: E402  (decision 6: the Python code's values, recorded)

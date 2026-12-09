@@ -53,6 +53,27 @@ def jxl():
 _copy_module = []
 
 
+_packer_module = []
+
+
+def uv_packer():
+    """uv_fill (the FSS UV packer in C++), imported as native_copy() imports its module."""
+    if not _packer_module:
+        try:
+            from . import uv_fill as mod
+        except ImportError:
+            name = '_fss_uv_fill'
+            mod = sys.modules.get(name)
+            if mod is None:
+                spec = importlib.util.spec_from_file_location(
+                    name, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'uv_fill.py'))
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules[name] = mod
+                spec.loader.exec_module(mod)
+        _packer_module.append(mod)
+    return _packer_module[0]
+
+
 def native_copy():
     """ao_bake_copy (Apply's copy in C++, apply-native-copy journal), imported as jxl() imports its module."""
     if not _copy_module:
@@ -589,8 +610,69 @@ def _clip(poly, clip):
     return out
 
 
+def _shelf(sizes):
+    """Shelf packing of integer rectangles (w, h): their low corners (n, 2) and the layout's W, H."""
+    total = sum(int(w) * int(h) for w, h in sizes)
+    width = max(max(int(w) for w, _ in sizes), int(math.ceil(math.sqrt(total) * 1.15)))
+    order = sorted(range(len(sizes)), key=lambda i: (-int(sizes[i][1]), -int(sizes[i][0]), i))
+    x = y = shelf_h = 0
+    corner = np.zeros((len(sizes), 2), dtype=np.int64)
+    for i in order:
+        w, h = int(sizes[i][0]), int(sizes[i][1])
+        if x + w > width:
+            x, y, shelf_h = 0, y + shelf_h, 0
+        corner[i] = (x, y)
+        x += w
+        shelf_h = max(shelf_h, h)
+    return corner, width, y + shelf_h
+
+
+def _pack_rects(sizes):
+    """Bake panel journal, hand-off 1 step 7: integer rectangles (w, h) placed by the FSS UV packer with the rectangle
+    objective (uv_fill.place, rect=True, quarter turns): their low corners (n, 2), quarter turns (n,) and the layout's
+    W, H; None when the packer could not place them. Each rectangle goes in shrunk by half a pixel on every side with a
+    gap of 1.5 px (two boxes that far apart, diagonally too, are 1 px apart along x or y), so the full rectangles do
+    not overlap; flooring the corners keeps that (a >= b + w gives floor(a) >= floor(b) + w for whole w), and an
+    exact check refuses the layout if not."""
+    uv_fill = uv_packer()
+    n = len(sizes)
+    wh = np.asarray(sizes, dtype=np.float64).reshape(n, 2) - 1.0
+    q = np.zeros((n, 4, 2))
+    q[:, 1, 0] = q[:, 2, 0] = wh[:, 0]
+    q[:, 2, 1] = q[:, 3, 1] = wh[:, 1]
+    tri = np.concatenate([q[:, [0, 1, 2]], q[:, [0, 2, 3]]])
+    tri_isl = np.concatenate([np.arange(n), np.arange(n)]).astype(np.int64)
+    active = np.ones(n, bool)
+    res = uv_fill.place(tri, tri_isl, n, active, uv_fill.QUARTER, PACK_GAP, rect=True)
+    if res is None:
+        return None
+    turns, origin, offset = res
+    quarter = (np.asarray(turns, dtype=np.int64) // 2) % 4
+    F = uv_fill.apply(q.reshape(-1, 2), np.repeat(np.arange(n), 4), active, turns, origin, offset).reshape(n, 4, 2)
+    corner = np.floor(F.min(axis=1) - 0.5).astype(np.int64)
+    size = np.asarray(sizes, dtype=np.int64).reshape(n, 2)
+    size = np.where((quarter % 2 == 1)[:, None], size[:, ::-1], size)
+    corner -= corner.min(axis=0)
+    W, H = (corner + size).max(axis=0).tolist()
+    # the full rectangles must not overlap (checked exactly, in blocks)
+    end = corner + size
+    for a in range(0, n, 1024):
+        b = slice(a, min(a + 1024, n))
+        hit = ((corner[b, None, 0] < end[None, :, 0]) & (corner[None, :, 0] < end[b, None, 0])
+               & (corner[b, None, 1] < end[None, :, 1]) & (corner[None, :, 1] < end[b, None, 1]))
+        hit[np.arange(b.stop - a), np.arange(a, b.stop)] = False
+        if hit.any():
+            return None
+    return corner, quarter, int(W), int(H)
+
+
+PACK_GAP = 1.5  # _pack_rects: the gap between the shrunk rectangles (px)
+MASTER_PACKER = True  # step 7: build_master packs the island rectangles with the FSS packer (False: the shelf, as the
+# tests' locked reference cases were made)
+
+
 def build_master(pos, tris, cn, density, gutter=2, order='fold', mirror_open=False, fold_split=None, shape_cut=0.0,
-                 seam=None, poly=None):
+                 seam=None, poly=None, packer=None):
     """Returns a dict with the master layout: per triangle island id and master UV in px; core and skirt meshes.
 
     mirror_open (P15): a border edge without a 3D neighbour (open mesh border) gets the face itself mirrored across
@@ -600,7 +682,9 @@ def build_master(pos, tris, cn, density, gutter=2, order='fold', mirror_open=Fal
     such a fold gets the face itself mirrored as its skirt piece (the copy's surface-aware read would skip the
     neighbour's texels), as mirror_open does at open edges. Such an edge is also never counted as an inner edge.
     Bake panel redesign journal, hand-off 1: shape_cut, seam ((T, 3) bool, a marked seam, also never an inner edge) and
-    poly (Per Face) as Islands takes them."""
+    poly (Per Face) as Islands takes them; step 7: the island rectangles are placed by the FSS packer (_pack_rects,
+    quarter turns), the shelf when packer is False (None: MASTER_PACKER) or the packer cannot place them (result
+    'packing')."""
     if fold_split is not None:
         if order != 'growlen':
             raise ValueError('fold_split needs order growlen')
@@ -621,36 +705,34 @@ def build_master(pos, tris, cn, density, gutter=2, order='fold', mirror_open=Fal
         Rm = np.array([[c, -s], [s, c]])
         P = P @ Rm.T
         frames[i] = (r, mem, P)
-    # shelf packing of rectangles (island bbox + gutter on each side, integer pixels)
-    rects = []
+    # the rectangles: island bbox + gutter on each side, integer pixels
+    sizes = []
     for i in range(n_isl):
         r, mem, P = frames[i]
         lo, hi = P.reshape(-1, 2).min(axis=0), P.reshape(-1, 2).max(axis=0)
-        w = int(math.ceil(hi[0] - lo[0])) + 2 * gutter + 1
-        h = int(math.ceil(hi[1] - lo[1])) + 2 * gutter + 1
-        rects.append((i, w, h, lo))
-    total = sum(w * h for _, w, h, _ in rects)
-    width = max(max(w for _, w, _, _ in rects), int(math.ceil(math.sqrt(total) * 1.15)))
-    order = sorted(rects, key=lambda r: (-r[2], -r[1], r[0]))
-    x = y = shelf_h = 0
-    place = {}
-    for i, w, h, lo in order:
-        if x + w > width:
-            x, y, shelf_h = 0, y + shelf_h, 0
-        place[i] = (x, y, w, h, lo)
-        x += w
-        shelf_h = max(shelf_h, h)
-    W = width
-    H = y + shelf_h
-    # master UV in px per triangle corner
+        sizes.append((int(math.ceil(hi[0] - lo[0])) + 2 * gutter + 1, int(math.ceil(hi[1] - lo[1])) + 2 * gutter + 1))
+    packed = _pack_rects(sizes) if (MASTER_PACKER if packer is None else packer) and n_isl else None
+    if packed is None:
+        corner, W, H = _shelf(sizes)
+        quarter = np.zeros(n_isl, dtype=np.int64)
+    else:
+        corner, quarter, W, H = packed
+    # master UV in px per triangle corner: each island turned with its rectangle, the bottom of its box on a row of
+    # pixel centres (the corner rule: a quarter turn keeps a side of the min-area rectangle along an island edge)
+    uv_fill = uv_packer() if packed is not None else None
     muv = np.zeros((T, 3, 2))
+    rect = np.zeros((n_isl, 4), dtype=np.int64)
     for i in range(n_isl):
         r, mem, P = frames[i]
-        px, py, w, h, lo = place[i]
-        off = np.array([px + gutter + 0.5, py + gutter + 0.5]) - lo
-        muv[mem] = P + off
-    rect = np.array([place[i][:4] for i in range(n_isl)], dtype=np.int64)
-    return _finish_master(isl, island, muv, rect, W, H, pos, tris, cn, density, gutter, mirror_open, fold_split)
+        if quarter[i]:
+            P = uv_fill.turned(P, int(quarter[i]))
+        w, h = sizes[i] if quarter[i] % 2 == 0 else sizes[i][::-1]
+        lo = P.reshape(-1, 2).min(axis=0)
+        muv[mem] = P + (np.array([corner[i, 0] + gutter + 0.5, corner[i, 1] + gutter + 0.5]) - lo)
+        rect[i] = (corner[i, 0], corner[i, 1], w, h)
+    m = _finish_master(isl, island, muv, rect, W, H, pos, tris, cn, density, gutter, mirror_open, fold_split)
+    m['packing'] = 'shelf' if packed is None else 'packer'
+    return m
 
 
 def master_from_layout(pos, tris, cn, lay, gutter=2, mirror_open=False, fold_split=None, seam=None):
@@ -2160,7 +2242,8 @@ def master_density(pos, tris, uv_px, factor=DENSITY_FACTOR):
 # a master without a recorded layout (baked before hand-off 1): Fold Unwrap at 30 degrees, no shape cut, no seams, 4 x
 # the texture's median density
 LAYOUT_LEGACY = dict(method='AUTO', fold_angle=FOLD_SPLIT, shape_cut=0.0, seams=False, density_mode='TEXTURE',
-                     density=DENSITY_FACTOR)
+                     density=DENSITY_FACTOR, packing='SHELF')  # step 7: 'packing' SHELF, the rectangles on shelves
+# (not in layout_key: how the rectangles are placed never makes a master Layout Changed)
 LAYOUT_DEFAULT = dict(method='AUTO', fold_angle=FOLD_SPLIT, shape_cut=SHAPE_CUT, seams=SPLIT_SEAMS,
                       density_mode='PX_CM', density=DENSITY_PX_CM, unit_scale=1.0)
 
@@ -2208,9 +2291,11 @@ def layout_density(pos, tris, uv_px, s):
 def build_layout(pos, tris, cn, density, s, seam=None, poly=None):
     """build_master with the layout settings s (Fold Unwrap or Per Face; Object UV is object_uv_layout): the fold
     angle, and Fold Unwrap's shape cut and marked seams (seam: (T, 3) bool, used when s['seams']), or Per Face's
-    polygons (poly (T,)). The result carries s as m['layout']."""
+    polygons (poly (T,)). The result carries s as m['layout']. Step 7: the FSS packer places the island rectangles,
+    the shelf when s['packing'] is SHELF (LAYOUT_LEGACY)."""
     s = dict(s or LAYOUT_LEGACY)
-    kw = dict(gutter=GUTTER, order=ORDER, mirror_open=MIRROR_OPEN, fold_split=float(s.get('fold_angle', FOLD_SPLIT)))
+    kw = dict(gutter=GUTTER, order=ORDER, mirror_open=MIRROR_OPEN, fold_split=float(s.get('fold_angle', FOLD_SPLIT)),
+              packer=s.get('packing') != 'SHELF')
     if s.get('method') == 'PER_FACE':
         if poly is None:
             raise ValueError('Per Face needs the polygons')

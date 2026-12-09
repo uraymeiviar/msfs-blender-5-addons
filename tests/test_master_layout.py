@@ -14,7 +14,11 @@ Checked:
   seam option, the density mode and value, the unit scale, a seam marked on the mesh) grades the masters it touches
   Layout Changed after a Refresh, not stale (their AO grade up to date), every file of the bake folder byte for byte,
   Apply writing the same texture as before; a bake of one of them builds the new layout with the new settings recorded,
-  says so in its log and clears its Layout Changed; the setting back and baked again gives the first layout back.
+  says so in its log and clears its Layout Changed; the setting back and baked again gives the first layout back;
+- step 7 (test_packing): new masters' island rectangles placed by the FSS packer, inside the image and disjoint, each
+  island inside its rectangle with the gutter and on a row of pixel centres; masters laid out on shelves (the layout
+  settings with packing SHELF, as before step 7) not Layout Changed after a Refresh and their layouts kept by a bake;
+  the same scene laid out anew in no more pixels, at least one master laid out otherwise.
 
 To run (the second Blender inherits the CPU cap):
 C:\\Users\\uray\\.claude\\tools\\cpucap\\cpucap.exe 50 G:\\e-jets-e2\\tools\\blender\\blender.exe -b --factory-startup
@@ -343,7 +347,70 @@ def test_layout_changed():
           f"up to date, files byte for byte, Apply's texture byte for byte; " + '; '.join(report) + ')')
 
 
-TESTS = (test_seams, test_density, test_layout_changed)
+def packing_check(lay):
+    """Step 7: the island rectangles of a layout inside the image and disjoint, every island inside its rectangle with
+    the gutter, the bottom of each island's box on a row of pixel centres (the corner rule). Returns W x H."""
+    r = np.asarray(lay['rects'], np.int64).reshape(-1, 4)
+    c, e = r[:, :2], r[:, :2] + r[:, 2:]
+    W, H = int(lay['W']), int(lay['H'])
+    assert (c >= 0).all() and (e[:, 0] <= W).all() and (e[:, 1] <= H).all(), (r, W, H)
+    hit = ((c[:, None, 0] < e[None, :, 0]) & (c[None, :, 0] < e[:, None, 0])
+           & (c[:, None, 1] < e[None, :, 1]) & (c[None, :, 1] < e[:, None, 1]))
+    np.fill_diagonal(hit, False)
+    assert not hit.any(), np.argwhere(hit)[:5]
+    island, muv = np.asarray(lay['island']), np.asarray(lay['muv'])
+    ok = island >= 0
+    n = len(r)
+    lo, hi = np.full((n, 2), np.inf), np.full((n, 2), -np.inf)
+    np.minimum.at(lo, np.repeat(island[ok], 3), muv[ok].reshape(-1, 2))
+    np.maximum.at(hi, np.repeat(island[ok], 3), muv[ok].reshape(-1, 2))
+    g = core.GUTTER
+    assert ((lo >= c + g - 1e-9) & (hi <= e - g + 1e-9)).all()
+    assert np.abs(lo[:, 1] - np.floor(lo[:, 1]) - 0.5).max() < 1e-9
+    return W * H
+
+
+def test_packing():
+    """Hand-off 1 step 7: new masters place their island rectangles with the FSS packer (disjoint, the corner rule);
+    a master laid out on shelves (as before step 7) is not Layout Changed and keeps its layout when baked again."""
+    t0 = time.time()
+    names = ('SEAMED', 'SCALED', 'PLAIN', 'OCC')
+    fresh()
+    real = store.layout_settings
+    store.layout_settings = lambda scene, method='AUTO': dict(real(scene, method), packing='SHELF')
+    try:
+        refresh()
+        bake(list(names))
+    finally:
+        store.layout_settings = real
+    shelf = {n: layout(n) for n in names}
+    assert all(entry(n)['layout'].get('packing') == 'SHELF' for n in names)
+    px_shelf = {n: packing_check(shelf[n]) for n in names}
+    refresh()
+    assert not any(item(n)['layout_changed'] for n in names), 'packing alone made a master Layout Changed'
+    assert all(item(n)['grade'] == 'UP_TO_DATE' for n in names)
+    kept = log_count('its stored layout kept')
+    bake(list(names))
+    for n in names:
+        lay = layout(n)
+        assert int(lay['W']) == int(shelf[n]['W']) and int(lay['H']) == int(shelf[n]['H']), n
+        assert np.array_equal(lay['rects'], shelf[n]['rects']) and np.array_equal(lay['muv'], shelf[n]['muv']), n
+    kept = log_count('its stored layout kept') - kept
+    # the same scene laid out anew: the packer
+    fresh()
+    refresh()
+    bake(list(names))
+    px_pack = {n: packing_check(layout(n)) for n in names}
+    assert all(entry(n)['layout'].get('packing') is None for n in names)
+    differ = [n for n in names if px_pack[n] != px_shelf[n] or not np.array_equal(layout(n)['rects'], shelf[n]['rects'])]
+    assert differ, 'the packer laid every master out as the shelf did'
+    assert sum(px_pack.values()) <= sum(px_shelf.values()), (px_pack, px_shelf)
+    print(f"PASS: test_packing ({time.time() - t0:.1f} s; rectangles disjoint, islands inside with the gutter, the "
+          f"corner rule; px shelf to packer: " + ', '.join(f'{n} {px_shelf[n]} to {px_pack[n]}' for n in names)
+          + f"; the shelf layouts not Layout Changed and kept by a bake ({kept} stored layouts kept))")
+
+
+TESTS = (test_seams, test_density, test_layout_changed, test_packing)
 
 if __name__ == '__main__':
     only = next((a[5:].split(',') for a in sys.argv if a.startswith('only=')), None)
