@@ -46,7 +46,7 @@ UPRIGHT, FLIP, QUARTER, EIGHTH = 0, 1, 2, 3
 
 LIB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'lib', 'uv_pack', 'windows-x64')
 DLL = 'fss_uv_pack.dll'
-VERSION = 2  # FSS_UV_PACK_VERSION of native/uv_pack/fss_uv_pack.h
+VERSION = 3  # FSS_UV_PACK_VERSION of native/uv_pack/fss_uv_pack.h
 
 _lib = {'tried': False, 'dll': None, 'error': None}
 
@@ -71,7 +71,8 @@ def load():
         p, i64 = c_void_p, c_int64
         signatures = {
             'fss_uv_solid': [p, i64, p, i64, POINTER(c_int64), POINTER(c_int64)],
-            'fss_uv_place_once': [p, p, i64, p, p, i64, p, p, c_double, c_double, p, i64, i64, p, i64, p, p],
+            'fss_uv_place_once': [p, p, i64, p, p, i64, p, p, c_double, c_double, p, i64, i64, p, i64, c_int32, p,
+                                  p],
             'fss_uv_repair': [p, p, i64, p, p, p, p, p, p, p, c_double, c_double, p, i64, i64, c_double, c_double,
                               p, p, p, p, POINTER(c_int64)],
             'fss_uv_straighten': [p, p, i64, p, p],
@@ -153,7 +154,16 @@ def rotated(P, base, eighths):
 
 
 def _per_island(values, n, dtype, default):
-    return np.full(n, default, dtype) if values is None else np.ascontiguousarray(values, dtype)
+    """n values for the library, which reads one per island: None gives the default for all, a single value is
+    repeated, any other length is refused (the library would read past the array: native UV packer Session 11)."""
+    if values is None:
+        return np.full(n, default, dtype)
+    a = np.asarray(values, dtype)
+    if a.ndim == 0:
+        return np.full(n, a, dtype)
+    if a.shape != (n,):
+        raise ValueError(f'one value per island expected ({n}), got shape {a.shape}')
+    return np.ascontiguousarray(a)
 
 
 def straighten(tri, tri_isl, n, active):
@@ -161,7 +171,7 @@ def straighten(tri, tri_isl, n, active):
     (decision 10: 36 steps of 10 degrees, refined), 0 when it is already smallest; for Free islands."""
     grouped, start_t, _lo, _hi, _area = _islands(tri, tri_isl, n)
     base = np.zeros(n, np.float64)
-    act = np.ascontiguousarray(active, np.uint8)
+    act = _per_island(active, n, np.uint8, 1)
     if _dll().fss_uv_straighten(_ptr(grouped), _ptr(start_t), n, _ptr(act), _ptr(base)) != 1:
         raise RuntimeError('fss_uv_straighten failed')
     return base
@@ -191,7 +201,7 @@ def _islands(tri, tri_isl, n):
     return grouped, start_t, lo, hi, area
 
 
-def _place_once(grouped, start_t, lo, order, turn_set, base, gap, cell, side, fixed_ids=()):
+def _place_once(grouped, start_t, lo, order, turn_set, base, gap, cell, side, fixed_ids=(), rect=False):
     reach = reach_table(round(gap / cell, 6))
     shift = max(len(reach) - 1, reach[0]) + 1  # a grown footprint must not start below the raster
     grid_cells = max(int(side / cell) + 2 * shift + BLOCK, MIN_CELLS)
@@ -204,19 +214,21 @@ def _place_once(grouped, start_t, lo, order, turn_set, base, gap, cell, side, fi
     lo_a = np.ascontiguousarray(lo, np.float64)
     rc = _dll().fss_uv_place_once(_ptr(grouped), _ptr(start_t), n, _ptr(lo_a), _ptr(order_a), len(order_a),
                                   _ptr(turn_set), _ptr(base), gap, cell, _ptr(reach_a), len(reach_a), grid_cells,
-                                  _ptr(fixed_a), len(fixed_a), _ptr(turns), _ptr(offset))
+                                  _ptr(fixed_a), len(fixed_a), 1 if rect else 0, _ptr(turns), _ptr(offset))
     if rc < 0:
         raise RuntimeError('fss_uv_place_once failed')
     return (turns, offset) if rc == 1 else None
 
 
-def place(tri, tri_isl, n, active, turn_set, gap, fixed=None, base=None, powers=ORDERS):
+def place(tri, tri_isl, n, active, turn_set, gap, fixed=None, base=None, powers=ORDERS, rect=False):
     """Place the active islands of triangles `tri` (m, 3, 2, in pixels), each turned by its base angle (radians, None:
     0) and then as its turn set allows (UPRIGHT, FLIP, QUARTER, EIGHTH per island). fixed: islands that stay where they
     are (pinned); the others go around them. The islands are placed once per order of powers (BOX_POWER) and the
-    tightest layout is kept (the first of equals). Returns (turns per island in eighths, origin per island: the point
-    subtracted before turning, offset per island: the point added after turning), or None when no raster could hold
-    them. apply takes these with the same base."""
+    tightest layout is kept (the first of equals). rect False: tightest is the smallest square side (texture sets, UV
+    decision 81); True: the smallest width x height, whatever its aspect (bake masters, bake panel decisions 37 and 49),
+    each island going where the layout's box grows least. Returns (turns per island in eighths, origin per island:
+    the point subtracted before turning, offset per island: the point added after turning), or None when no raster
+    could hold them. apply takes these with the same base."""
     grouped, start_t, lo, hi, area = _islands(tri, tri_isl, n)
     turn_set = _per_island(turn_set, n, np.uint8, UPRIGHT)
     base = _per_island(base, n, np.float64, 0.0)
@@ -240,7 +252,7 @@ def place(tri, tri_isl, n, active, turn_set, gap, fixed=None, base=None, powers=
             side = max(side, float(hi[fixed_ids].max()) + 2.0 * gap + needed)
         for _attempt in range(3):
             cell = max(cell, side / MAX_CELLS)
-            result = _place_once(grouped, start_t, lo, order, turn_set, base, gap, cell, side, fixed_ids)
+            result = _place_once(grouped, start_t, lo, order, turn_set, base, gap, cell, side, fixed_ids, rect)
             if result is not None:
                 turns = np.zeros(n, np.int64)
                 offset = lo.copy()
@@ -255,9 +267,10 @@ def place(tri, tri_isl, n, active, turn_set, gap, fixed=None, base=None, powers=
         # the layout's side: from the origin with pinned islands (they stay), else from its own low corner (uv_pack
         # slides the layout there)
         F = apply(points[on], point_isl[on], active, turns, lo, offset, base)
-        side_px = float((F.max(0) - (0.0 if fixed_ids else F.min(0))).max())
-        if best is None or side_px < best[0]:
-            best = (side_px, turns, offset)
+        span = F.max(0) - (0.0 if fixed_ids else F.min(0))
+        size_px = float(span.prod() if rect else span.max())
+        if best is None or size_px < best[0]:
+            best = (size_px, turns, offset)
     return None if best is None else (best[1], lo, best[2])
 
 
@@ -301,7 +314,7 @@ def repair(tri, tri_isl, n, active, turn_set, gap, limit, fixed=None, aside=None
     n_left = c_int64(0)
     lo_a = np.ascontiguousarray(lo, np.float64)
     fixed_a = fixed.astype(np.uint8)
-    active_a = np.ascontiguousarray(active, np.uint8)
+    active_a = _per_island(active, n, np.uint8, 1)
     rc = _dll().fss_uv_repair(_ptr(grouped), _ptr(start_t), n, _ptr(lo_a), _ptr(key), _ptr(inside_a), _ptr(fixed_a),
                               _ptr(active_a), _ptr(turn_set), _ptr(base), gap, cell, _ptr(reach), len(reach), half,
                               float(lim[0]), float(lim[1]), _ptr(moved_a), _ptr(turns_a), _ptr(offset_a), _ptr(left_a),
