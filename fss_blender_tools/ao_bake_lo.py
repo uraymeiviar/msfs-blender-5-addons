@@ -783,7 +783,7 @@ def lo_item(item):
         last = [time.time()]
 
         def on_progress(p):
-            if not asked[0] and os.path.exists(R.CANCEL):
+            if not asked[0] and R.stop_asked():  # bake-panel journal decision 40: Pause too
                 asked[0] = True
                 bk.cancel_tile()
             if (p.get('views') or 1) > 1:
@@ -941,7 +941,7 @@ def lo_item(item):
         if bk is not None and (len(csel) or len(ssel)):
             got = native_values(i, rect)
             if got is None:  # cancelled in the tile: the job stops as after a tile (step closes this master)
-                if not os.path.exists(R.CANCEL):
+                if not R.stop_asked():  # the baker window's Cancel
                     with open(R.CANCEL, 'w', encoding='utf-8') as f:
                         f.write('cancel\n')
                 while True:

@@ -52,6 +52,7 @@ from . import ao_bake_blend as blend_mod
 from . import ao_bake_native as native
 from . import ao_bake_paint as paint_mod
 from . import ao_bake_preview as preview
+from . import ao_bake_queue as queue
 from . import ao_bake_store as store
 
 DEVICES = [('CPU', 'CPU', 'Bake on the CPU'), ('GPU', 'GPU', 'Bake on the first GPU type found (OptiX, CUDA, HIP, oneAPI)')]
@@ -1327,7 +1328,8 @@ class FSS_OT_AOBakeRefresh(bpy.types.Operator):
         return {'FINISHED'}
 
 
-def _poll_timer():
+def read_progress():
+    """The running bake's status.json into the panel's state."""
     st = _state()
     status = store.read_status()
     if status:
@@ -1347,6 +1349,10 @@ def _poll_timer():
         st.copy_name = status.get('copy_name', '') or ''
         st.copy_pose = status.get('copy_pose', 0) or 0
         st.copy_poses = status.get('copy_poses', 0) or 0
+
+
+def _poll_timer():
+    read_progress()
     if store.running():
         _redraw(sidebar_only=True)
         return 0.5
@@ -1488,14 +1494,15 @@ def finish_bake():
         if not materials:
             preview.request_update()  # light-occlusion journal Session 16: the shown preview follows the new masters
         if _run_next['objects'] is not None:  # decision 75: Run's apply after its bake (not after a cancelled one)
-            if status.get('state') == 'cancelled':
+            if status.get('state') in ('cancelled', 'paused'):
                 _run_next['objects'] = None
             elif bpy.app.background:
                 _start_queued_apply()
             else:
                 bpy.app.timers.register(_start_queued_apply, first_interval=0.1)
+        queue.bake_ended(status)  # bake-panel journal hand-off 2: the jobs queue's next step
 
-    if materials and status.get('state') != 'cancelled' and not ao_unavailable():
+    if materials and status.get('state') not in ('cancelled', 'paused') and not ao_unavailable():
         # decision 42: the bake's last step: the baked sets' copies for the Preview, then the bake reports done (and
         # Run's Apply starts: the copy reads the masters, Apply writes the textures)
         st.running, st.current = True, "Copying the preview"
@@ -1503,7 +1510,7 @@ def finish_bake():
         s = bpy.context.scene.fss_ao_bake
         preview.bake_copies(materials, preview.current_layer(s), preview.size_setting(s), done)
     else:
-        if materials and status.get('state') == 'cancelled':
+        if materials and status.get('state') in ('cancelled', 'paused'):
             preview.request_update()
         done()
 
@@ -1658,13 +1665,18 @@ PAINT_DESCRIPTION = ("Paint the selected faces of the objects in Edit Mode into 
 class FSS_OT_AORun(bpy.types.Operator):
     bl_idname = 'fss.ao_run'
     bl_label = 'Run'
-    bl_description = ("Run what is ticked for the selected objects: the bake (AO, CM) in a second Blender, then, "
-                      "when it has finished, the apply into their texture sets. In Edit Mode: paint the selected "
-                      "faces")
+    bl_description = ("Add what is ticked for the selected objects to the jobs queue, the bake and then the apply "
+                      "into their texture sets as two jobs, each with the settings as they are now, and run the "
+                      "queue (when it runs, is paused or stopped on a failed job: only add them). In Edit Mode: "
+                      "paint the selected faces")
     bl_options = {'REGISTER'}
 
     hidden: bpy.props.BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})  # tests: hidden, whatever the run mode
     wait: bpy.props.BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})  # tests: return when done
+    # tests: the bake job's options (ao_bake_start's)
+    test_tile_delay: bpy.props.FloatProperty(default=0.0, options={'HIDDEN', 'SKIP_SAVE'})
+    tile: bpy.props.IntProperty(default=0, min=0, options={'HIDDEN', 'SKIP_SAVE'})
+    enqueue_only: bpy.props.BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})  # tests: do not run
 
     @classmethod
     def description(cls, context, properties):
@@ -1674,8 +1686,11 @@ class FSS_OT_AORun(bpy.types.Operator):
     def poll(cls, context):
         if not _available(cls):
             return False
-        return (context.mode in ('OBJECT', 'EDIT_MESH') and bool(bpy.data.filepath) and not store.running()
-                and _apply_run['gen'] is None)
+        if not (context.mode in ('OBJECT', 'EDIT_MESH') and bool(bpy.data.filepath)):
+            return False
+        busy = store.running() or _apply_run['gen'] is not None
+        # bake-panel journal decision 1: jobs are added while the queue runs (the paint runs at once: not then)
+        return not busy or (context.mode == 'OBJECT' and queue.active())
 
     def _paint(self, context):
         """Light-occlusion journal decision 64: in Edit Mode, the selected faces painted into the masters (ao_bake_paint),
@@ -1740,23 +1755,23 @@ class FSS_OT_AORun(bpy.types.Operator):
         if problems:
             self.report({'WARNING'}, 'AO Run: ' + '; '.join(problems))
             return {'CANCELLED'}
-        names = [o.name for o in context.selected_objects]
-        _run_next['objects'] = None
-        if s.run_kind == 'BLEND':  # light-occlusion journal decision 70: AO, LO and GI mixed into the masters
-            got = bpy.ops.fss.ao_bake_start(scope='AUTO', hidden=self.hidden, wait=self.wait, then_apply=apply,
-                                            blend=True)
-            if got == {'FINISHED'} and (store.running() or self.wait):
-                return {'FINISHED'}
+        # bake-panel journal hand-off 2, step 7: the ticked bake and the ticked Apply as two jobs, the bake first
+        # (a Blend Run's bake: light-occlusion journal decision 70)
+        opts = dict(hidden=self.hidden, test_tile_delay=self.test_tile_delay, tile=self.tile)
+        # the queue runs when it is idle; while it runs, is paused or stopped on a failed job, the jobs only wait
+        # (decision 41: the artist intervenes; a script's Run with wait runs it)
+        startable = queue.Q['state'] == 'IDLE' and (self.wait or not queue.blocked())
+        jobs = []
+        if bake or s.run_kind == 'BLEND':
+            jobs.append(queue.enqueue(context, queue.BAKE, opts))
+        if apply:
+            jobs.append(queue.enqueue(context, queue.APPLY, opts))
+        self.report({'INFO'}, 'Jobs queue: ' + ', '.join(queue.label(j) for j in jobs) + ' added')
+        if self.enqueue_only or not startable:
+            return {'FINISHED'}
+        queue.run(wait=self.wait)
+        if self.wait and any(j['state'] in (queue.FAILED, queue.CANCELLED) for j in jobs):
             return {'CANCELLED'}
-        if bake:
-            got = bpy.ops.fss.ao_bake_start(scope='AUTO', hidden=self.hidden, wait=self.wait, then_apply=apply)
-            if got == {'FINISHED'} and (store.running() or self.wait):
-                return {'FINISHED'}  # the apply starts when the bake has finished
-        if apply:  # no bake, or nothing to bake
-            _run_next['objects'] = None
-            with context.temp_override(selected_objects=[bpy.data.objects[n] for n in names]):
-                bpy.ops.fss.ao_apply('INVOKE_DEFAULT' if context.window is not None and not self.wait
-                                     else 'EXEC_DEFAULT', scope='SELECTED')
         return {'FINISHED'}
 
 
@@ -1907,11 +1922,13 @@ class FSS_OT_AOBakeStart(bpy.types.Operator):
             blend = dict(mix=plan['mix'], mode=s.blend_mode, weight=float(s.blend_weight),
                          frame=float(context.scene.frame_current))
             job = store.make_job(context, stems, self.test_delay, self.tile, self.test_tile_delay, what=what,
-                                 baker_window=baker_window, lo=lo, folder=folder, blend=True)
+                                 baker_window=baker_window, lo=lo, folder=folder, blend=True,
+                                 resume=getattr(self, 'resume', False))
         else:
             job = store.make_job(context, stems, self.test_delay, self.tile, self.test_tile_delay, what=what,
                                  baker_window=baker_window, channels=channels,
-                                 channel_objects=channel_copies(context, channels), lo=lo)
+                                 channel_objects=channel_copies(context, channels), lo=lo,
+                                 resume=getattr(self, 'resume', False))
         proc = store.start_bake(job, hidden=not visible or baker_window)
         store._run['blend'] = blend
         st = _state(context)
@@ -1922,7 +1939,8 @@ class FSS_OT_AOBakeStart(bpy.types.Operator):
         if self.wait:
             proc.wait()
             finish_bake()
-        elif not bpy.app.timers.is_registered(_poll_timer):
+        elif getattr(self, 'own_timer', True) and not bpy.app.timers.is_registered(_poll_timer):
+            # bake-panel journal hand-off 2: a job of the queue is followed by the queue's timer instead
             bpy.app.timers.register(_poll_timer, first_interval=0.5)
         self.report({'INFO'}, f"{'Blend Run' if blend else 'AO Bake'}: {n_items} masters in a second Blender")
         return {'FINISHED'}
@@ -3435,7 +3453,9 @@ class FSS_PT_AOBake(bpy.types.Panel):
         why = ao_unavailable()
         if why:  # apply-native-copy decision 6: the reason on one line; the operators' polls grey the buttons
             layout.label(text=f'Not available: {why}', icon='ERROR')
-        if _draw_progress(layout, st):
+        # bake-panel journal hand-off 2: a job of the queue shows its progress in the Jobs Queue panel, the rest of
+        # the panel stays (jobs are added while it runs)
+        if not queue.active() and _draw_progress(layout, st):
             return
         _draw_masters(layout, context, s, st)
         _draw_object(layout, context)  # the active object's own settings, a box beside Bake and Texture Target
@@ -3457,7 +3477,7 @@ class FSS_PT_AORun(bpy.types.Panel):
     @classmethod
     def poll(cls, context):
         st = _state(context)
-        return not (st.running or st.applying)
+        return not (st.running or st.applying) or queue.active()  # bake-panel journal decision 1: added while running
 
     def draw(self, context):
         layout = self.layout
@@ -3611,6 +3631,8 @@ class FSS_PT_AORun(bpy.types.Panel):
         row.scale_y = 1.4
         row.enabled = not blocking
         text = {'text': 'Run: Paint Selected Faces'} if edit else ({'text': 'Blend Run'} if blend else {})
+        if not edit and not (queue.Q['state'] == 'IDLE' and not queue.blocked()):
+            text = {'text': 'Enqueue Blend Run' if blend else 'Enqueue'}  # hand-off 2: the queue runs, or waits
         row.operator('fss.ao_run', icon='PLAY', **text)
         for line in problems[:4]:
             layout.label(text=line, icon='INFO')

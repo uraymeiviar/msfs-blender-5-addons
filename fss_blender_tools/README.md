@@ -213,14 +213,14 @@ that bake does not bake.
    `SURROUNDINGS`, `MESH`, `MISSING`), the curvature's and denoise's grades and a grade per material channel
    (decision 80: only the mesh makes one stale). Shared meshes: one item, its copies listed; One Instance bakes the
    copy chosen from the selection (decision 77, `bake_instances`).
-2. **Bake** (`FSS_OT_AOBakeStart`, through Run): a job (`make_job`, the ticked channels, the vertex colour sources)
-   for a second Blender on a snapshot of the file (`ao_bake_runner.py`, never saved): per master the layout
+2. **Bake** (`FSS_OT_AOBakeStart`, a job of the jobs queue below): a job file (`make_job`, the ticked channels,
+   the vertex colour sources) for a second Blender on a snapshot of the file (`ao_bake_runner.py`, never saved): per master the layout
    (`layout_for`), the AO in tiles and bands (Cycles, or `aobaker.exe` through `ao_bake_native.py`), then the
    curvature, the denoise and the channels (`channel_item`: a temporary mesh of the master's triangles with every
    attribute of the evaluated mesh; an Emission material routed from the Principled BSDF's socket, or from a Color
    Attribute node for a vertex colour source; Cycles `EMIT` at Channel Samples, default 64).
-3. **Apply** (`ao_bake_apply.py`, through Run): per texture set and ticked channel, `ao_bake_core.copy_master` in the
-   C++ DLL (`ao_bake_copy.py`, `lib/ao_copy/`, source `native/ao_copy/`), with padding (decision 78: beyond a fold
+3. **Apply** (`ao_bake_apply.py`, a job of the jobs queue below): per texture set and ticked channel,
+   `ao_bake_core.copy_master` in the C++ DLL (`ao_bake_copy.py`, `lib/ao_copy/`, source `native/ao_copy/`), with padding (decision 78: beyond a fold
    over 30 degrees the padding continues its own face; decision 118: every texel a face touches is filled, a texel
    whose centre no face covers as padding step 1 with the value of the touching face nearest its centre, the padding
    growing from it too up to its width; between objects a covered centre first, then the smaller step, at step 1 a
@@ -238,6 +238,21 @@ that bake does not bake.
    formula, the values and the objects whose LO was missing, stale or flattened. GI is not written.
 4. **Fetch** (`fss.ao_fetch_vertex_color`, in `ao_bake_apply.py`): the masters read at every face corner into the
    colour attribute named by Read (decisions 93, 94).
+
+**The jobs queue** (`ao_bake_queue.py`, [the bake-panel journal](../docs/journal/20261209.bake-panel-redesign.md),
+hand-off 2, decisions 1, 8, 9, 13, 29, 40, 41): Run (`fss.ao_run`) adds the ticked bake and the ticked Apply as two
+jobs, the bake first, and runs the queue when it is idle. A job keeps the selected objects by name, each mesh's hash,
+the active object, the frame and copies of the stored settings at the click (the scene's Bake settings, the objects'
+and meshes' own, the texture sets' Apply settings); they replace the panel's values while the job plans and writes
+its snapshot (Apply: while each of its steps runs), then the panel's come back. A bake job runs `FSS_OT_AOBakeStart`'s
+`_plan` and `_launch` in a second Blender; an Apply job runs `apply_steps` on the queue's timer in this Blender
+(Skip for layers baked for an older mesh). An object renamed, deleted or with another mesh hash at the job's start,
+or a failed bake, fails the job and stops the queue. Pause: a `pause` file makes the runner stop after the current
+tile (FSS OptiX inside it); every tile of a master of several tiles is kept as it is baked (`TileStore`, in
+`<bake>/paused/`), a paused master keeps them with what they were baked for, and the resumed job (`resume` in the job
+file, the items not finished) reads them back at their tile size when the master, its surroundings and the settings
+are unchanged, so the composition gives the master of a bake without a pause; Apply pauses between texture set
+layers (`apply_steps(skip=)`). The queue lives in memory (cleared at a file load).
 
 **Vertex colour sources** (decisions 88 to 95): per channel a checkbox (AO from red, Roughness from green, Metal from
 blue, Albedo and Emissive from RGB), Overwrite or Multiply (Multiply edits the master, compounds, and acts as Overwrite

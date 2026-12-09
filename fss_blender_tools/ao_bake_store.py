@@ -1825,14 +1825,16 @@ def write_snapshot(folder):
 
 
 def make_job(context, stems, test_delay_s=0.0, tile_px=0, test_tile_delay_s=0.0, what=None, baker_window=False,
-             channels=None, channel_objects=None, lo=None, folder=None, blend=False):
+             channels=None, channel_objects=None, lo=None, folder=None, blend=False, resume=False):
     """The job file of a bake, and the snapshot of the current state the bake opens. what: {stem: (ao, cm, dn)}
     (decisions 55, 56), else the AO of each, with the curvature when CM is ticked. baker_window: FSS OptiX shows its
     window although the second Blender runs in the background (OptiX baker decision 28). channels: {stem: [groups]},
     the material channels to bake (decision 79), from the copy channel_objects names ({stem: object name}, a shared
     mesh's bake choice; else the master's object). folder: where the job, the snapshot and the masters go (the bake
     folder). blend (light-occlusion journal decision 70): a Blend Run's job: every item in the current frame, one
-    pose, a shared mesh's selected copies (item['blend_copies']) averaged."""
+    pose, a shared mesh's selected copies (item['blend_copies']) averaged. resume (bake-panel journal decision 40): the
+    job continues a paused one, whose master in the middle reads its kept tiles (pause_folder) when it is baked for
+    the same."""
     scene = context.scene
     folder = folder or bake_folder()
     os.makedirs(folder, exist_ok=True)
@@ -1875,7 +1877,8 @@ def make_job(context, stems, test_delay_s=0.0, tile_px=0, test_tile_delay_s=0.0,
     source = write_snapshot(folder)
     job = dict(schema=core.SCHEMA, blend=bpy.data.filepath, source=source, folder=folder, settings=settings_dict(scene),
                items=items, created=time.strftime('%Y-%m-%d %H:%M:%S'), test_delay_s=float(test_delay_s),
-               tile_px=int(tile_px), test_tile_delay_s=float(test_tile_delay_s), baker_window=bool(baker_window))
+               tile_px=int(tile_px), test_tile_delay_s=float(test_tile_delay_s), baker_window=bool(baker_window),
+               pause_folder=pause_folder(), resume=bool(resume))
     path = os.path.join(folder, 'job.json')
     core.write_json(path, job)  # light-occlusion journal decision 50: safe against a crash
     return path
@@ -1887,7 +1890,7 @@ def start_bake(job_path, hidden=False):
     folder = os.path.dirname(job_path)
     with open(job_path, encoding='utf-8') as f:
         source = json.load(f).get('source') or bpy.data.filepath
-    for name in ('status.json', 'cancel'):
+    for name in ('status.json', 'cancel', 'pause'):
         try:
             os.remove(os.path.join(folder, name))
         except OSError:
@@ -1931,6 +1934,26 @@ def cancel():
     if folder:
         with open(os.path.join(folder, 'cancel'), 'w', encoding='utf-8') as f:
             f.write('cancel\n')
+
+
+def pause_folder(folder=None):
+    """Bake-panel journal decision 40: where a paused master's tiles wait for Resume (in the bake folder)."""
+    return os.path.join(folder or bake_folder(), 'paused')  # not 'pause': the runner's Pause file
+
+
+def pause():
+    """Bake-panel journal decision 40: the runner stops after the current tile (FSS OptiX inside it), keeps the
+    tiles of the master it bakes and quits."""
+    folder = _run.get('folder')
+    if folder:
+        with open(os.path.join(folder, 'pause'), 'w', encoding='utf-8') as f:
+            f.write('pause\n')
+
+
+def drop_paused(folder=None):
+    """The kept tiles of a paused master removed (its job cancelled, removed or started again)."""
+    import shutil
+    shutil.rmtree(pause_folder(folder), ignore_errors=True)
 
 
 def finish_run():

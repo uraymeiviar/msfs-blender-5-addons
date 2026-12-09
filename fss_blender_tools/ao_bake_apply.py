@@ -1517,10 +1517,11 @@ def apply(context, materials, objects=None, outdated='APPLY', faces=None):
     return _finish(apply_steps(context, materials, objects, outdated, faces))
 
 
-def apply_steps(context, materials, objects=None, outdated='APPLY', faces=None):
+def apply_steps(context, materials, objects=None, outdated='APPLY', faces=None, skip=0):
     """Apply for several texture sets as a generator (decision 45): yields (set index, number of sets, material name,
     fraction of this set done, what is being done); returns the reports. A set's error becomes its report. faces
-    (light-occlusion journal decision 64): only the pixels of the selected faces (apply_set_steps)."""
+    (light-occlusion journal decision 64): only the pixels of the selected faces (apply_set_steps). skip (bake-panel
+    journal decision 40): the first sets (a set: a texture set's layer) already written before a Pause."""
     reports = []
     n = len(materials)
     kinds = apply_kinds(context.scene)
@@ -1530,6 +1531,8 @@ def apply_steps(context, materials, objects=None, outdated='APPLY', faces=None):
     n = len(jobs)
     ctx_cache = {}  # decision 82: a master's copy_context once for a texture set's channels
     for i, (material, kind) in enumerate(jobs):
+        if i < skip:
+            continue
         gen = apply_set_steps(context, material, objects, kind=kind, ctx_cache=ctx_cache, outdated=outdated,
                               faces=faces)
         try:
