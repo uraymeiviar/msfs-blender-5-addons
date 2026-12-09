@@ -547,18 +547,22 @@ def test_panel():
     ops = [a[0] for n, a, _k in calls if n == 'operator']
     assert {'fss.ao_queue_run', 'fss.ao_queue_cancel', 'fss.ao_queue_clear', 'fss.ao_queue_remove'} <= set(ops), ops
     assert any(n == 'progress' for n, _a, _k in calls), calls
-    calls = []
-    bpy.types.FSS_PT_ao_run.draw(SimpleNamespace(layout=tb._Layout(calls)), bpy.context)
-    texts = [k.get('text') for n, a, k in calls if n == 'operator' and a[0] == 'fss.ao_run']
-    assert texts == [None], texts  # idle, not blocked: Run
-    queue.Q['jobs'][0]['state'] = 'FAILED'
-    calls = []
-    bpy.types.FSS_PT_ao_run.draw(SimpleNamespace(layout=tb._Layout(calls)), bpy.context)
-    texts = [k.get('text') for n, a, k in calls if n == 'operator' and a[0] == 'fss.ao_run']
-    assert texts == ['Enqueue'], texts
+    # bake-panel hand-off 3a: each layer tab's Enqueue (Run is the Jobs Queue's only), enabled while a job failed
+    import sys
+    panel = sys.modules['fss_blender_tools.ao_bake_panel']
+    tb.select(['A'])
+    bpy.context.window_manager.fss_bake_panel.tab_AO = 'BAKE'
+    for state in ('WAITING', 'FAILED'):
+        queue.Q['jobs'][0]['state'] = state
+        calls = []
+        cls = bpy.types.FSS_PT_bake_sel_ao
+        cls.draw(tb._PanelSelf(cls, tb._Layout(calls)), bpy.context)
+        texts = [k.get('text') for n, a, k in calls if n == 'operator' and a[0] == 'fss.bake_enqueue']
+        assert texts == ['Enqueue: AO Bake Master on 1 Object (Replace)'], texts
+        assert not panel.enqueue_problem(bpy.context, 'AO', 'BAKE'), panel.enqueue_problem(bpy.context, 'AO', 'BAKE')
     assert bpy.ops.fss.ao_queue_clear() == {'FINISHED'} and not queue.Q['jobs']
-    print('PASS: test_panel (the queue drawn with Run, Cancel, Clear, X and the bar; Run says Enqueue after a failed '
-          'job)')
+    print('PASS: test_panel (the queue drawn with Run, Cancel, Clear, X and the bar; the AO tab Enqueue drawn and '
+          'enabled with a job waiting and after a failed one)')
 
 
 def test_pause_in_tile():

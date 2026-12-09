@@ -562,12 +562,12 @@ def enqueue_problem(context, layer, tab):
 
 def enqueue_text(context, layer, tab):
     s = context.scene.fss_ao_bake
-    if context.mode == 'EDIT_MESH':
+    if context.mode == 'EDIT_MESH' and tab == 'TO':
         objs = paint_mod.edit_objects(context)
         n_f = sum(o.data.total_face_sel for o in objs)
         how = 'Multiply' if s.run_kind == 'BLEND' and s.blend_mode == 'MULTIPLY' else 'Replace'
-        return f"Paint {LAYER[layer]['title']} on {n_f} Faces of {len(objs)} Object{'s' if len(objs) != 1 else ''}" \
-               f" ({how})"
+        return f"Paint {LAYER[layer]['title']} on {n_f} Face{'s' if n_f != 1 else ''} of {len(objs)} " \
+               f"Object{'s' if len(objs) != 1 else ''} ({how})"
     n = len(selected_meshes(context))
     _kind, over, title, _w = job_spec(context, layer, tab)
     blend = over.get('run_kind') == 'BLEND' or over.get('vc_ao_mode') == 'MULTIPLY' or any(
@@ -835,6 +835,15 @@ def draw_layer(layout, context, layer):
     draw_preview(layout, context, layer)
 
 
+def frames_baked(obj, scene):
+    """The frames the object's AO bakes in: its Frames when it moves or something moves against it (the last
+    Refresh; before one, when it or a parent moves), else 1 (decision 34)."""
+    from . import ao_bake
+    info = ao_bake._motion_info(obj)
+    moves = store.is_mover(obj, scene) if info is None else bool(info['mover'] or info['against'])
+    return store.pose_count(obj, scene) if moves else 1
+
+
 def draw_ao_bake(layout, context, obj, sel, item):
     """Decision 18: Ambient Occlusion's Bake Master."""
     from . import ao_bake
@@ -842,13 +851,25 @@ def draw_ao_bake(layout, context, obj, sel, item):
     o = obj.fss_ao_bake
     old_row(layout, 'poses', obj, sel, 'Frames', 'pose_mode',
             extra=lambda r, g: r.prop(g, 'poses', text='') if g.pose_mode == 'MANUAL' else None)
-    if store.pose_count(obj, scene) > 1:
+    if frames_baked(obj, scene) > 1:  # decision 18: with 2 or more frames
         old_row(layout, 'pose_combine', obj, sel, 'Frame Blending')
     copies = copies_of(context, obj)
     if len(copies) > 1:  # decision 47: one master for the copies
         old_row(layout, 'combine', obj, sel, 'Shared Mesh Blending')
-        if len(ao_bake.selected_copies(context, obj.data)) > 1 and store.shared_combine(obj.data, scene) == 'ONE':
+        names = ao_bake.selected_copies(context, obj.data)
+        if len(names) > 1:  # decision 18: with several copies selected
             layout.prop(obj.data.fss_ao_shared, 'bake_copy', text='Bake Copy')
+        if store.shared_combine(obj.data, scene) == 'ONE':  # decision 77: the copy One Instance bakes
+            if item is not None and item.get('combine') == 'ONE':  # from the last Refresh
+                shown = item.get('baked_from')
+                if shown:
+                    layout.label(text=f'One Instance: baked from {shown}', icon='INFO')
+                else:
+                    shown = min(item['users'])
+                    layout.label(text=f'One Instance: {shown} (first by name)', icon='INFO')
+                choice = ao_bake.bake_copy_choice(context, obj.data, names)
+                if choice and choice != shown:
+                    layout.label(text=f'Enqueue bakes {choice}', icon='BLANK1')
     old_row(layout, 'occluders', obj, sel, 'Occluders')
     if o.occluders == 'CUSTOM':  # decisions 23, 60
         layout.prop(o, 'custom_scene', text='Scene as Occluders')
@@ -885,7 +906,7 @@ def draw_ao_advanced(col, context, obj, sel, copies):
     if resolved(context, 'falloff', obj):
         value_row(col, 'falloff_steps', obj, sel)
         value_row(col, 'falloff_curve', obj, sel, 'Falloff Curve')
-    if store.pose_count(obj, scene) > 1 or len(copies) > 1:
+    if frames_baked(obj, scene) > 1 or len(copies) > 1:
         value_row(col, 'sample_quality', obj, sel, 'Blending Quality')
     baker = scene.fss_ao_bake.baker  # decision 18: the samples of the baker set in General; Auto: one row each
     if baker != 'CYCLES':

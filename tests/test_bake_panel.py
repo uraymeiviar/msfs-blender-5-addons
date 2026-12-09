@@ -453,8 +453,112 @@ def test_default_grading():
           f'{grades["A"]}, B with its own 0.1 m {grades["B"]})')
 
 
-TESTS = [test_defaults, test_draw, test_mixed, test_shared_value, test_default_grading, test_per_object,
-         test_shared_occluders]
+def tab_draw(layer, tab, names, active=None):
+    """One layer panel drawn in one tab with these objects selected: (prop names, labels, operator texts)."""
+    tb.select(names)
+    bpy.context.view_layer.objects.active = bpy.data.objects[active or names[0]]
+    if len(panel.LAYER[layer]['tabs']) > 1:
+        setattr(bpy.context.window_manager.fss_bake_panel, f'tab_{layer}', tab)
+    cls = getattr(bpy.types, f'FSS_PT_bake_sel_{layer.lower()}')
+    calls = []
+    cls.draw(_Self(cls, _Layout(calls)), bpy.context)
+    props = [a[1] for n, a, _k in calls if n == 'prop' and len(a) > 1]
+    labels = [k.get('text') for n, _a, k in calls if n == 'label']
+    ops = [k.get('text') for n, _a, k in calls if n == 'operator']
+    return props, labels, ops
+
+
+def test_layer_tabs():
+    """The Run grid's, the Object box's and the Texture Target's draw tests (test_panels, retired with them in
+    hand-off 3a) over the layer tabs: AO bake decisions 77, 87, 88, 91, 93, 96, 99; light-occlusion journal decisions
+    16 and 35. Each tab's rows, its job's values (item_settings, job_spec) and the occluder rows' operator."""
+    build()
+    scene = bpy.context.scene
+    a, b = bpy.data.objects['A'], bpy.data.objects['B']
+    seen = {}
+    # Roughness To Master: the Source row; Vertex Color: Read; Custom: the object's value, a line when they differ
+    props, labels, _o = tab_draw('ROUGH', 'TO', ['A'])
+    assert 'v_rough_source' in props and 'v_vc_attribute' not in props and 'rough_value' not in props, props
+    assert 'v_channel_samples_mode' in props, props  # Advanced: Samples (Default, Manual)
+    a.fss_ao_bake.v_rough_source = 'VERTEX_COLOR'
+    props, labels, _o = tab_draw('ROUGH', 'TO', ['A'])
+    assert 'v_vc_attribute' in props, props
+    st = store.item_settings(scene, a)
+    assert set(st['vertex_color']) == {'rough'} and st['custom_value'] == {} and st['vc_attribute'] == 'SECOND', st
+    a.fss_ao_bake.v_vc_attribute = 'ACTIVE'
+    assert store.item_settings(scene, a)['vc_attribute'] == 'ACTIVE'
+    assert store.item_settings(scene, b)['vc_attribute'] == 'SECOND'  # B at Default
+    a.fss_ao_bake.v_rough_source = 'CUSTOM'
+    a.fss_ao_bake.rough_value = 0.3
+    props, labels, _o = tab_draw('ROUGH', 'TO', ['A'])
+    assert 'rough_value' in props and not any('differ' in (t or '') for t in labels), (props, labels)
+    st = store.item_settings(scene, a)
+    assert set(st['custom_value']) == {'rough'} and st['vertex_color'] == {}, st
+    b.fss_ao_bake.v_rough_source = 'CUSTOM'
+    b.fss_ao_bake.rough_value = 0.7
+    props, labels, _o = tab_draw('ROUGH', 'TO', ['A', 'B'])
+    assert any('values differ' in (t or '') for t in labels), labels
+    seen['rough'] = 'Source, Read with Vertex Color, the value and the differ line with Custom'
+    # the job of To Master: the channel baked, its source's Overwrite (Replace)
+    tb.select(['A'])
+    kind, over, title, _w = panel.job_spec(bpy.context, 'ROUGH', 'TO')
+    assert kind == queue.BAKE and over['bake_rough'] and over['vc_rough_mode'] == 'OVERWRITE' and \
+        over['cv_rough_mode'] == 'OVERWRITE' and not over['bake_ao'], over
+    # a shared mesh with both copies selected: Bake Copy for Albedo, Shared Mesh Blending for Emissive (decision 87)
+    props, _l, _o = tab_draw('ALBEDO', 'TO', ['S1', 'S2'])
+    assert 'bake_copy' in props and 'combine' not in props, props
+    props, _l, _o = tab_draw('EMIS', 'TO', ['S1', 'S2'])
+    assert 'combine' in props and 'bake_copy' not in props, props
+    props, _l, _o = tab_draw('AO', 'BAKE', ['S1', 'S2'])
+    assert 'bake_copy' in props and 'combine' in props, props  # decision 18's table
+    # From Master into the vertex colour (Fetch, decision 93): before a Refresh greyed with its reason
+    bpy.context.window_manager.fss_bake_panel.into_AO = 'VERTEX'
+    props, labels, ops = tab_draw('AO', 'FROM', ['A'])
+    assert 'Refresh first' in labels and 'Read' in labels, labels
+    kind, _over, _t, what = panel.job_spec(bpy.context, 'AO', 'FROM')
+    assert kind == queue.FETCH and what == 'ORM', (kind, what)
+    bpy.context.window_manager.fss_bake_panel.into_AO = 'TEXTURE'
+    # From Master into the texture set (decisions 96, 97): the set chosen, its target, the Enqueue
+    props, labels, ops = tab_draw('ALBEDO', 'FROM', ['A'])
+    assert 'Refresh to see the texture sets' in labels, labels
+    tb.refresh()
+    props, labels, ops = tab_draw('ALBEDO', 'FROM', ['A'])
+    assert 'from_set' in props and any('write it' in (t or '') for t in labels), (props, labels)
+    assert any((t or '').startswith('Enqueue: Albedo From Master on 1 Object') for t in ops), ops
+    kind, over, _t, _w = panel.job_spec(bpy.context, 'ALBEDO', 'FROM')
+    assert kind == queue.APPLY and over['apply_albedo'] and not over['apply_ao'], over
+    seen['from'] = 'Fetch and Apply jobs, the set and its target'
+    # LO and GI (light-occlusion decision 16): the ticks, Frames, Flatten LO, the list, Advanced's values
+    props, labels, ops = tab_draw('LO', 'BAKE', ['A'])
+    want = {'bake_lo', 'bake_gi', 'lo_pose_mode', 'lo_flatten', 'v_lo_bounce', 'v_lo_grey_mode',
+            'v_lo_bounces_mode', 'v_lo_samples_mode', 'v_lo_density', 'v_lo_passthrough'}
+    assert want <= set(props), sorted(want - set(props))
+    assert 'Tick LO, GI or both' in labels, labels
+    assert store.item_settings(scene, a)['lo'] == store.settings_dict(scene)['lo']
+    _set_own(a, lo_bounces=3)  # a mesh value (decision 52)
+    assert store.item_settings(scene, a)['lo']['bounces'] == 3 != store.settings_dict(scene)['lo']['bounces']
+    # the occluder rows (decisions 23, 35): Light Occluders edited alone, the AO's list untouched
+    a.fss_ao_bake.custom.add().object = bpy.data.objects['OC']
+    a.fss_ao_bake.lo_custom.add().object = bpy.data.objects['OB']
+    props, labels, ops = tab_draw('LO', 'BAKE', ['A'])
+    assert 'Light Occluders: Scene + 1 listed' in labels, labels
+    for action, check in (('EXCLUDE', lambda r: r.ignore), ('INCLUDE', lambda r: not r.ignore),
+                          ('CHILDREN', lambda r: r.children != children)):
+        children = a.fss_ao_bake.lo_custom[0].children
+        assert bpy.ops.fss.bake_occluder_row(object='A', which='LO', index=0, action=action) == {'FINISHED'}
+        assert check(a.fss_ao_bake.lo_custom[0]), action
+        assert not a.fss_ao_bake.custom[0].ignore and len(a.fss_ao_bake.custom) == 1
+    assert bpy.ops.fss.bake_occluder_row(object='A', which='LO', action='CLEAR') == {'FINISHED'}
+    assert len(a.fss_ao_bake.lo_custom) == 0 and len(a.fss_ao_bake.custom) == 1
+    assert bpy.ops.fss.bake_occluder_row(object='A', which='AO', index=0, action='REMOVE') == {'FINISHED'}
+    assert len(a.fss_ao_bake.custom) == 0
+    seen['lo'] = 'the ticks, Frames, Flatten LO, Advanced; the rows Exclude, Include, Children, Clear, Remove'
+    print(f"PASS: test_layer_tabs (To Master: {seen['rough']}; Bake Copy and Shared Mesh Blending; From Master: "
+          f"{seen['from']}; LO: {seen['lo']})")
+
+
+TESTS = [test_defaults, test_draw, test_mixed, test_shared_value, test_layer_tabs, test_default_grading,
+         test_per_object, test_shared_occluders]
 
 
 if __name__ == '__main__':
