@@ -972,7 +972,7 @@ def lo_item(item):
             cm = A[2] if A is not None else np.zeros((h, w), bool)
             sm = np.zeros((h, w), bool)
             if B is not None:
-                sm = (~cm) & B[2] & (core.rect_window(m['rects'], x0, y0, w, h) >= 0)
+                sm = (~cm) & B[2] & core.skirt_ok(m, x0, y0, w, h)
             for X, mask in ((A, cm), (B, sm)):
                 if X is None or not mask.any():
                     continue

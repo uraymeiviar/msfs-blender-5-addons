@@ -146,7 +146,6 @@ def bake_master(core, ch, name, pos, tris, cn, m, distance, samples, tile, seed=
     biggest = max(w * h for _x, _y, w, h in grid)
     a_off, b_off, o_off = 0, biggest * 4, 2 * biggest * 4
     tile_block = client.make_block(f'{name}.tile', (4 if owners else 2) * biggest * 4)
-    rects = m['rects']
 
     def bake_tile(i, rect, win, baked):
         x0, y0, w, h = rect
@@ -170,7 +169,7 @@ def bake_master(core, ch, name, pos, tris, cn, m, distance, samples, tile, seed=
         # the runner's single-view rule (bake_tile without poses or views)
         cm = A >= 0
         win[cm] = core.quantize16(A[cm])
-        sm = (~cm) & (B >= 0) & (core.rect_window(rects, x0, y0, w, h) >= 0)
+        sm = (~cm) & (B >= 0) & core.skirt_ok(m, x0, y0, w, h)
         win[sm] = core.quantize16(B[sm])
         baked |= cm | sm
         yield i

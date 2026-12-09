@@ -47,7 +47,7 @@ import numpy as np
 
 LIB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'lib', 'ao_copy', 'windows-x64')
 DLL = 'fss_ao_copy.dll'
-VERSION = 13  # the interface this module expects (fss_ao_copy_version)
+VERSION = 14  # the interface this module expects (fss_ao_copy_version)
 CPUS = os.cpu_count() or 2  # the PC's logical processors
 THREADS = max(2, CPUS // 2)  # Threads 0, Auto (apply-native-copy decision 5): half the logical processors, at least 2
 MAX_LEVEL = 64  # sub-samples per pixel axis the DLL takes at most (copy_master's kmax is 16)
@@ -66,7 +66,7 @@ class MasterStruct(Structure):
     _fields_ = [('W', c_int64), ('H', c_int64), ('tile', c_int64), ('tiles_x', c_int64), ('image', c_void_p),
                 ('code', c_void_p), ('muv', c_void_p), ('island', c_void_p), ('rects', c_void_p),
                 ('n_rects', c_int64), ('tri_normal', c_void_p), ('n_tris', c_int64), ('surface_cos', c_double),
-                ('surface', c_int64)]
+                ('surface', c_int64), ('runs', c_void_p), ('run_start', c_void_p), ('n_run_islands', c_int64)]
 
 
 class SoftenStruct(Structure):
@@ -113,7 +113,8 @@ class ComposeLayout(Structure):
     """fss_ao_compose_layout: a master's layout as compose_block reads it, every field 8 bytes."""
     _fields_ = [('fill', c_int64), ('corner_excess', c_int64), ('rects', c_void_p), ('n_rects', c_int64),
                 ('core_uv', c_void_p), ('core_face', c_void_p), ('n_core', c_int64), ('skirt_uv', c_void_p),
-                ('skirt_face', c_void_p), ('n_skirt', c_int64), ('corner', c_void_p), ('n_corner', c_int64)]
+                ('skirt_face', c_void_p), ('n_skirt', c_int64), ('corner', c_void_p), ('n_corner', c_int64),
+                ('runs', c_void_p), ('n_runs', c_int64), ('skirt_island', c_void_p)]
 
 
 class MapStats(Structure):
@@ -489,7 +490,7 @@ class Prepared:
     (memory-mapped page files, or contiguous arrays), the layout's arrays; None from prepare() when the master cannot
     be read by the DLL (ao_bake_core.copy_master refuses it: re-bake needed)."""
 
-    def __init__(self, W, H, tile, tiles_x, image_addr, code_addr, muv, island, rects, keep=()):
+    def __init__(self, W, H, tile, tiles_x, image_addr, code_addr, muv, island, rects, keep=(), runs=None):
         self.W, self.H, self.tile, self.tiles_x = W, H, tile, tiles_x
         self.image_addr, self.code_addr = image_addr, code_addr
         self.muv = np.ascontiguousarray(muv, np.float64)
@@ -497,6 +498,13 @@ class Prepared:
         r = np.ascontiguousarray(np.asarray(rects, np.int64).reshape(-1, 4))
         self.n_rects = len(r)
         self.rects = r if len(r) else np.zeros((1, 4), np.int64)
+        self.runs = self.run_start = None
+        if runs is not None:  # hand-off B: the territories by island, then y and x0
+            ru = np.asarray(runs, np.int32).reshape(-1, 4)
+            ru = np.ascontiguousarray(ru[np.lexsort((ru[:, 2], ru[:, 1], ru[:, 0]))])
+            n = max(self.n_rects, int(ru[:, 0].max()) + 1 if len(ru) else 0)
+            self.run_start = np.ascontiguousarray(np.searchsorted(ru[:, 0], np.arange(n + 1)).astype(np.int64))
+            self.runs = ru if len(ru) else np.zeros((1, 4), np.int32)
         self.keep = keep  # the arrays the addresses point into
 
     def struct(self, tri_normal, surface_cos, surface):
@@ -504,7 +512,10 @@ class Prepared:
         s = MasterStruct(W=self.W, H=self.H, tile=self.tile, tiles_x=self.tiles_x, image=self.image_addr,
                          code=self.code_addr, muv=_addr(self.muv), island=_addr(self.island),
                          rects=_addr(self.rects), n_rects=self.n_rects, tri_normal=_addr(tn), n_tris=len(self.muv),
-                         surface_cos=float(surface_cos if surface_cos is not None else 2.0), surface=int(surface))
+                         surface_cos=float(surface_cos if surface_cos is not None else 2.0), surface=int(surface),
+                         runs=None if self.runs is None else _addr(self.runs),
+                         run_start=None if self.runs is None else _addr(self.run_start),
+                         n_run_islands=0 if self.runs is None else len(self.run_start) - 1)
         return s, tn
 
 
@@ -524,7 +535,7 @@ def prepare(master, paged_types):
             code = filled.base
             if code.dtype == np.int32 and code.shape == M.shape and code.T == M.T and M.ntx == code.ntx:
                 prep = Prepared(W, H, M.T, M.ntx, M.address(), code.address(), master['muv'], master['island'],
-                                master['rects'])
+                                master['rects'], runs=master.get('runs'))
         elif isinstance(M, np.ndarray) and isinstance(filled, np.ndarray) and (face is None
                                                                                 or isinstance(face, np.ndarray)):
             if filled.shape == M.shape and (face is None or (face.shape == M.shape
@@ -534,7 +545,7 @@ def prepare(master, paged_types):
                 if f.min(initial=-1) >= -1 and f.max(initial=-1) < (1 << 30):
                     code = np.ascontiguousarray(((f + 1) * 2 + (np.asarray(filled) != 0)).astype(np.int32))
                     prep = Prepared(W, H, 0, 0, _addr(img), _addr(code), master['muv'], master['island'],
-                                    master['rects'], keep=(img, code))
+                                    master['rects'], keep=(img, code), runs=master.get('runs'))
     master['_native'] = prep if prep is not None else 'no'
     return prep
 
@@ -925,7 +936,15 @@ class Layout:
         corner = None
         if pairs is not None and len(pairs[0]):
             corner = np.ascontiguousarray(np.stack([np.asarray(a, np.int64) for a in pairs], axis=1))
-        self.arrays = (rects, core, core_uv, skirt_uv, skirt_face, corner)  # the addresses point into these
+        runs = m.get('runs')  # hand-off B: the territories of interlocked islands, sorted by y and x0
+        if runs is not None:
+            runs = np.ascontiguousarray(np.asarray(runs, np.int32).reshape(-1, 4)) if len(runs) else None
+        skirt_island = None
+        if runs is not None and has_skirt:
+            skirt_island = np.ascontiguousarray(m['skirt_island'], np.int64).reshape(-1)
+            if len(skirt_island) != len(skirt_uv):
+                raise ValueError('compose_layout: a skirt_island per skirt triangle')
+        self.arrays = (rects, core, core_uv, skirt_uv, skirt_face, corner, runs, skirt_island)  # the addresses' arrays
         n_skirt = len(skirt_uv) if has_skirt else 0
         self.struct = ComposeLayout(
             fill=int(fill), corner_excess=int(corner_excess), rects=_addr(rects) if len(rects) else None,
@@ -933,7 +952,8 @@ class Layout:
             core_face=_addr(core) if len(core) else None, n_core=len(core),
             skirt_uv=_addr(skirt_uv) if n_skirt else None, skirt_face=_addr(skirt_face) if n_skirt else None,
             n_skirt=n_skirt, corner=None if corner is None else _addr(corner),
-            n_corner=0 if corner is None else len(corner))
+            n_corner=0 if corner is None else len(corner), runs=None if runs is None else _addr(runs),
+            n_runs=0 if runs is None else len(runs), skirt_island=None if skirt_island is None else _addr(skirt_island))
 
 
 def compose_layout(m, fill, corner_excess):

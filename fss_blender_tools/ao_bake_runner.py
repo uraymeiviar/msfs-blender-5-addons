@@ -893,7 +893,7 @@ def bake_item(item, coll):
         cm = ccnt > 0
         win[cm] = core.quantize16(csum[cm] / ccnt[cm])
         counts['core_px'] += int(cm.sum())
-        sm = (~cm) & (scnt > 0) & (core.rect_window(m['rects'], x0, y0, w, h) >= 0)
+        sm = (~cm) & (scnt > 0) & core.skirt_ok(m, x0, y0, w, h)
         win[sm] = core.quantize16(ssum[sm] / scnt[sm])
         counts['skirt_px'] += int(sm.sum())
         baked |= cm | sm
@@ -957,7 +957,7 @@ def bake_item(item, coll):
         val = ctot if combine in ('LIGHTEST', 'DARKEST') else ctot / np.maximum(ccn, 1)
         win[cm] = core.quantize16(np.clip(val[cm], 0.0, 1.0))
         counts['core_px'] += int(cm.sum())
-        sm = (~cm) & (scn > 0) & (core.rect_window(m['rects'], x0, y0, w, h) >= 0)
+        sm = (~cm) & (scn > 0) & core.skirt_ok(m, x0, y0, w, h)
         sval = stot if combine in ('LIGHTEST', 'DARKEST') else stot / np.maximum(scn, 1)
         win[sm] = core.quantize16(np.clip(sval[sm], 0.0, 1.0))
         counts['skirt_px'] += int(sm.sum())
@@ -1016,7 +1016,7 @@ def bake_item(item, coll):
             cm = A >= 0
             win[cm] = core.quantize16(A[cm])
             counts['core_px'] += int(cm.sum())
-            sm = (~cm) & (B >= 0) & (core.rect_window(m['rects'], x0, y0, w, h) >= 0)
+            sm = (~cm) & (B >= 0) & core.skirt_ok(m, x0, y0, w, h)
             win[sm] = core.quantize16(B[sm])
             counts['skirt_px'] += int(sm.sum())
             baked |= cm | sm
@@ -1045,7 +1045,7 @@ def bake_item(item, coll):
                         counts['core_px'] += int(cm.sum())
                     sm = np.zeros((h, w), dtype=bool)
                     if B is not None:
-                        sm = (~cm) & (B >= 0) & (core.rect_window(m['rects'], x0, y0, w, h) >= 0)
+                        sm = (~cm) & (B >= 0) & core.skirt_ok(m, x0, y0, w, h)
                         win[sm] = core.quantize16(B[sm])
                         counts['skirt_px'] += int(sm.sum())
                     baked |= cm | sm
@@ -2207,7 +2207,7 @@ def channel_item(item, coll, ao=False):
 
         def covered(csel, ssel, x0, y0, w, h, rect_ok):
             """Decision 101: the pixels of a tile a bake fills: the core triangles' (pixel centres inside), then the
-            skirt's within the island rectangles where the core is not."""
+            skirt's within the island rectangles where the core is not (hand-off B: core.skirt_ok)."""
             cm = np.zeros((h, w), bool)
             sm = np.zeros((h, w), bool)
             if len(csel):
@@ -2233,7 +2233,7 @@ def channel_item(item, coll, ao=False):
             csel = core.tris_in_window(cuv, x0, y0, w, h)
             ssel = core.tris_in_window(m['skirt_uv'], x0, y0, w, h) if S else np.zeros(0, dtype=np.int64)
             if len(csel) or len(ssel):
-                rect_ok = core.rect_window(m['rects'], x0, y0, w, h) >= 0
+                rect_ok = core.skirt_ok(m, x0, y0, w, h)
                 img = px = None
                 objs = []
                 dm = None

@@ -64,7 +64,7 @@ def bake_native(bk, sc):
         A, B, _done = bk.bake_tile(rect, tile=i + 1, tiles=len(grid))
         cm = A >= 0
         win[cm] = core.quantize16(A[cm])
-        sm = (~cm) & (B >= 0) & (core.rect_window(m['rects'], x0, y0, w, h) >= 0)
+        sm = (~cm) & (B >= 0) & core.skirt_ok(m, x0, y0, w, h)
         win[sm] = core.quantize16(B[sm])
         baked |= cm | sm
         yield i

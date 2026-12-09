@@ -28,7 +28,7 @@
 extern "C" {
 #endif
 
-#define FSS_AO_COPY_VERSION 13
+#define FSS_AO_COPY_VERSION 14
 
 #define FSS_AO_COPY_OK 0
 #define FSS_AO_COPY_E_ARGS (-1)     /* a null pointer, a size or a level out of range */
@@ -60,6 +60,11 @@ typedef struct fss_ao_master {
     int64_t n_tris;
     double surface_cos;       /* surface != 0: texels of faces whose normal is within this cosine count */
     int64_t surface;          /* 1: the surface-aware bilinear read (_surface_bilinear); 0: plain bilinear */
+    /* interface version 14 (bake panel journal, hand-off B): a master of interlocked islands; runs null: rectangles */
+    const int32_t *runs;      /* (n_runs, 4) the islands' territories: island, y, x0, x1 (x1 exclusive), sorted by
+                                 island, y, x0; a read counts inside its island's runs instead of its rectangle */
+    const int64_t *run_start; /* (n_run_islands + 1) where each island's runs start */
+    int64_t n_run_islands;
 } fss_ao_master;
 
 /* The library's version (FSS_AO_COPY_VERSION). */
@@ -321,6 +326,12 @@ typedef struct fss_ao_compose_layout {
     int64_t n_skirt;           /* 0 when the master has no skirt */
     const int64_t *corner;     /* (n_corner, 4) the corner rule's pairs cy, cx, iy, ix, sorted by cy */
     int64_t n_corner;
+    /* interface version 14 (bake panel journal, hand-off B): interlocked islands; n_runs 0: the rectangles */
+    const int32_t *runs;       /* (n_runs, 4) the islands' territories: island, y, x0, x1 (x1 exclusive), sorted by
+                                  y, x0, no two overlapping; they take the rectangles' place */
+    int64_t n_runs;
+    const int64_t *skirt_island; /* (n_skirt) with runs: each skirt triangle's island; its face is drawn only in that
+                                    island's territory (the last skirt triangle covering a pixel) */
 } fss_ao_compose_layout;
 
 /* compose_block(m, M16e, baked_e, ex0, ey0, (x0, y0, w, h)): the composition of the window x0, y0, w, h of a master
