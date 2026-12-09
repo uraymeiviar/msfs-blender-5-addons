@@ -12,6 +12,14 @@ tile), writes status.json (object n of m, tile i of n) and stops when a file `ca
 between objects, or between tiles, in which case the object keeps its old master. It never saves the .blend and quits
 without saving when done.
 
+Pause (bake-panel redesign journal decision 40): a file `pause` stops the job as `cancel` does (FSS OptiX inside its
+tile), the status says paused; every tile of a master of several tiles is kept as it is baked (TileStore, in the bake
+folder's `paused`), and a paused master keeps them with what they were baked for. The job that resumes it
+(JOB['resume']) reads those tiles back instead of baking them, at their tile size, when the master is baked for the
+same (the job item with its surroundings, the settings, the baker, the mesh, the size): the composition then runs over
+every band as in a bake without a pause; else the master starts again from its first tile. The material channels, the
+curvature alone and LO and GI start again from their first tile.
+
 Per master (P35, decisions 15 and 30; the prototype's step3_master.py): the target's evaluated triangles of a texture
 set (a material: decision 112, any), in world space moved so the target's bounds are centred at the origin; the
 occluders the job lists (evaluated, moved the same way), as temporary objects in a scene of
@@ -106,6 +114,10 @@ with open(JOB_PATH, encoding='utf-8') as _f:
 FOLDER = JOB['folder']
 STATUS = os.path.join(FOLDER, 'status.json')
 CANCEL = os.path.join(FOLDER, 'cancel')
+# bake-panel journal decision 40: a file `pause` stops the job as Cancel does, but the master being baked keeps its
+# tiles (TileStore) for the job that resumes it
+PAUSE = os.path.join(FOLDER, 'pause')
+PAUSE_FOLDER = JOB.get('pause_folder') or os.path.join(FOLDER, 'paused')
 LOG = os.path.join(FOLDER, 'bake.log')
 SET = JOB['settings']
 SPLIT = bool(SET.get('sample_split'))  # decision 49: averaged views share the sample count
@@ -123,6 +135,85 @@ BAKER = SET.get('baker', 'CYCLES')  # OptiX baker decision 22: AUTO, OPTIX or CY
 OPTIX_SAMPLES = int(SET.get('optix_samples') or 4096)  # decision 24: FSS OptiX's own samples
 NATIVE = dict(baker=None, why='', failed=False)  # the running FSS OptiX baker, or why Cycles bakes
 STATUS_EVERY_S = 0.5  # status.json during a tile of FSS OptiX at most this often
+
+
+def stop_asked():
+    """Cancel or Pause asked (the job's `cancel` or `pause` file)."""
+    return os.path.exists(CANCEL) or os.path.exists(PAUSE)
+
+
+def pausing():
+    """Bake-panel journal decision 40: Pause asked and not Cancel (Cancel wins)."""
+    return os.path.exists(PAUSE) and not os.path.exists(CANCEL)
+
+
+class TileStore:
+    """Bake-panel journal decision 40: the tiles of a master of several tiles, each kept as baked (its values, uint16,
+    and its baked mask) in <pause folder>/<key>/ with the pixels it counted, so that a Pause loses no tile. A paused
+    master keeps the folder with state.json (what the tiles were baked for: the job item, the settings, the baker,
+    the mesh hash, the master's size and the tile size); a resumed job (JOB['resume']) whose master was baked for the
+    same reads its tiles back instead of baking them, so the master equals one baked without a pause; another master,
+    a finished one or a cancelled one removes the folder."""
+
+    def __init__(self, key, finger):
+        import hashlib
+        self.dir = os.path.join(PAUSE_FOLDER, hashlib.sha1(key.encode('utf-8')).hexdigest()[:16])
+        self.finger = finger
+        self.kept = set()  # the tiles (tile_grid's index) readable from the folder
+        self.tile = None  # their tile size
+        self.saved = set()
+        st = None
+        if JOB.get('resume'):
+            try:
+                with open(os.path.join(self.dir, 'state.json'), encoding='utf-8') as f:
+                    st = json.load(f)
+            except (OSError, ValueError):
+                st = None
+        if st is not None and st.get('finger') == finger:
+            self.tile = int(st['tile'])
+            self.kept = {int(i) for i in st.get('tiles') or () if os.path.exists(self._path(int(i)))}
+            self.saved = set(self.kept)
+        else:
+            self.drop()
+
+    def _path(self, i):
+        return os.path.join(self.dir, f'tile_{i:05d}.npz')
+
+    def get(self, i):
+        """(values, baked, (core_px, skirt_px)) of tile i, or None when it is not kept."""
+        if i not in self.kept:
+            return None
+        with np.load(self._path(i)) as z:
+            return z['v'], z['b'], (int(z['c'][0]), int(z['c'][1]))
+
+    def put(self, i, tile, values, baked, counted):
+        os.makedirs(self.dir, exist_ok=True)
+        if self.tile is None:
+            self.tile = int(tile)
+        with open(self._path(i), 'wb') as f:
+            np.savez(f, v=np.ascontiguousarray(values), b=np.ascontiguousarray(baked),
+                     c=np.array(counted, dtype=np.int64))
+        self.saved.add(i)
+
+    def keep(self):
+        """Pause: the tiles baked (bake_paged's order: the bands from the top), and what they were baked for."""
+        if not self.saved:
+            self.drop()
+            return 0
+        core.write_json(os.path.join(self.dir, 'state.json'), dict(finger=self.finger, tile=self.tile,
+                                                                   tiles=sorted(self.saved)))
+        return len(self.saved)
+
+    def drop(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
+def tile_finger(item, mh, W, H, baker):
+    """What a master's tiles depend on, besides the tile size: the job item (its occluders, poses, surroundings and
+    mesh hashes, as Refresh gave them), the job's settings but its threads, the baker, the mesh as baked, the size."""
+    sets = {k: v for k, v in SET.items() if k != 'threads'}
+    return json.dumps(dict(item=item, settings=sets, baker=baker, mesh_hash=mh, W=int(W), H=int(H),
+                           seed_offset=SEED_OFFSET), sort_keys=True)
 
 
 class NativeFailed(RuntimeError):
@@ -691,7 +782,11 @@ def bake_item(item, coll):
     # the tile size, which is also the band's height (decisions 32, 33): forced by a test, else the largest that fits
     ws0, _peak0 = core.process_memory()
     forced = int(JOB.get('tile_px') or 0)
-    if forced:
+    # bake-panel journal decision 40: a master paused in an earlier job continues with its kept tiles and their size
+    kept_tiles = TileStore(item['key'], tile_finger(item, mh, W, H, native.NAME if bk is not None else 'Cycles'))
+    if kept_tiles.tile:
+        tile, est, fits = kept_tiles.tile, None, True
+    elif forced:
         tile, est, fits = forced, None, True
     else:
         # decision 50: the bakes each tile gets (a shared mesh's copies times their poses, or the poses)
@@ -703,6 +798,11 @@ def bake_item(item, coll):
     tiles = core.tile_grid(W, H, tile)
     n = len(tiles)
     nb = len(core.tile_spans(H, tile))  # bands
+    if n < 2:  # one tile: nothing to keep across a pause
+        kept_tiles.drop()
+        kept_tiles = None
+    elif kept_tiles.kept:
+        log(f"  {item['name']}: resumed after a pause, {len(kept_tiles.kept)} of {n} tiles kept")
     gb = 2 ** 30
     if dist != float(SET['ao_distance']):
         log(f"  {item['name']}: AO distance {dist * 1000:g} mm (auto, its longest box axis)")
@@ -870,7 +970,7 @@ def bake_item(item, coll):
         last = [time.time()]
 
         def on_progress(p):
-            if not asked[0] and os.path.exists(CANCEL):
+            if not asked[0] and stop_asked():  # decision 40: Pause stops inside the tile too
                 asked[0] = True
                 bk.cancel_tile()
             if (p.get('views') or 1) > 1:
@@ -890,6 +990,15 @@ def bake_item(item, coll):
         done[0] += 1
         state['tile'] = done[0]
         write_status()
+        got_kept = kept_tiles.get(i) if kept_tiles is not None else None
+        if got_kept is not None:  # decision 40: baked before the pause
+            win[...] = got_kept[0]
+            baked[...] = got_kept[1]
+            counts['core_px'] += got_kept[2][0]
+            counts['skirt_px'] += got_kept[2][1]
+            yield done[0]
+            return
+        c0, s0 = counts['core_px'], counts['skirt_px']
         tt = time.time()
         off = np.array([x0, y0], dtype=np.float64)
         wh = np.array([w, h], dtype=np.float64)
@@ -898,7 +1007,7 @@ def bake_item(item, coll):
         if bk is not None and (len(csel) or len(ssel)):
             got = native_tile(rect)
             if got is None:  # cancelled in the tile: the job stops as after a tile (step closes this master)
-                if not os.path.exists(CANCEL):
+                if not stop_asked():  # the baker window's Cancel
                     with open(CANCEL, 'w', encoding='utf-8') as f:
                         f.write('cancel\n')
                 while True:
@@ -948,6 +1057,8 @@ def bake_item(item, coll):
             log(f"    tile {done[0]}/{n} at ({x0}, {y0}) {w} x {h}: {len(csel)} core and {len(ssel)} skirt "
                 f"triangles, {time.time() - tt:.2f} s")
         times['tiles'] += time.time() - tt
+        if kept_tiles is not None:
+            kept_tiles.put(i, tile, win, baked, (counts['core_px'] - c0, counts['skirt_px'] - s0))
         yield done[0]
 
     try:
@@ -1057,6 +1168,11 @@ def bake_item(item, coll):
         _remove(temps)
         if not finished:
             files.abort()
+        if kept_tiles is not None:  # decision 40: kept for the resumed job only when paused
+            if not finished and pausing():
+                log(f"  {item['name']}: paused, {kept_tiles.keep()} of {n} tiles kept")
+            else:
+                kept_tiles.drop()
         if bk is not None and NATIVE['baker'] is bk:
             try:
                 bk.release_master()
@@ -2405,7 +2521,7 @@ def _record(item, res):
     i = _run['i']
     res.update(key=item['key'], name=item['name'], seconds=round(time.time() - _run['t'], 2))
     state['results'].append(res)
-    cancelled = res['status'] == 'cancelled'
+    cancelled = res['status'] in ('cancelled', 'paused')
     if not cancelled:
         state['n_done'] = i + 1
     _run['i'] = i + 1
@@ -2429,7 +2545,7 @@ def step():
     Cancel is checked before each object and between tiles; a cancelled object keeps its old master."""
     if _run['gen'] is None:
         i = _run['i']
-        if i >= len(ITEMS) or os.path.exists(CANCEL):
+        if i >= len(ITEMS) or stop_asked():
             return False
         state['current'] = ITEMS[i]['name']
         state.update(tile=0, n_tiles=0, pose=0, n_poses=0, copy=0, n_copies=0, copy_pose=0, copy_poses=0)
@@ -2438,11 +2554,13 @@ def step():
         _run.update(t=time.time(), gen=run_item(ITEMS[i], _run['coll']), tiles_done=0)
     item = ITEMS[_run['i']]
     gen = _run['gen']
-    if _run['tiles_done'] and os.path.exists(CANCEL):
+    if _run['tiles_done'] and stop_asked():
+        paused = pausing()  # bake-panel journal decision 40: the master's tiles kept (bake_item's TileStore)
         gen.close()
-        res = dict(status='cancelled', reason=f"cancelled after tile {state.get('tile')} of {state.get('n_tiles')}"
-                   + (f", pose {state.get('pose')} of {state.get('n_poses')}" if (state.get('n_poses') or 0) > 1 else '')
-                   + '; its old master kept')
+        where = (f"after tile {state.get('tile')} of {state.get('n_tiles')}"
+                 + (f", pose {state.get('pose')} of {state.get('n_poses')}" if (state.get('n_poses') or 0) > 1 else ''))
+        res = (dict(status='paused', reason=f'paused {where}', tile=state.get('tile'), n_tiles=state.get('n_tiles'))
+               if paused else dict(status='cancelled', reason=f'cancelled {where}; its old master kept'))
         _record(item, res)
         return False
     try:
@@ -2514,9 +2632,9 @@ def close_baker():
 
 def finish():
     close_baker()
-    cancelled = os.path.exists(CANCEL) and (state['n_done'] < state['n_total']
-                                            or any(r['status'] == 'cancelled' for r in state['results']))
-    state['state'] = 'cancelled' if cancelled else 'done'
+    stopped = stop_asked() and (state['n_done'] < state['n_total']
+                                or any(r['status'] in ('cancelled', 'paused') for r in state['results']))
+    state['state'] = ('paused' if pausing() else 'cancelled') if stopped else 'done'
     state['current'] = ''
     write_status()
     counts = {}

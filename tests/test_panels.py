@@ -56,6 +56,7 @@ EXPECTED = {
     'FSS_PT_uv_marks_advanced': ("Advanced", 'FSS_PT_uv_marks', 1, MSFS),
     'FSS_PT_ao_bake': ("Bake", '', 8, MSFS),
     'FSS_PT_ao_run': ("Run", 'FSS_PT_ao_bake', 0, MSFS),  # AO bake journal decisions 75, 76
+    'FSS_PT_ao_queue': ("Jobs Queue", 'FSS_PT_ao_bake', 0, MSFS),  # bake-panel journal hand-off 2 (decision 29)
     'FSS_PT_tools': ("General", '', 0, TOOLS),
     'FSS_PT_empty_bounds': ("Empty Bounds", '', 1, TOOLS),
     'FSS_PT_uv_heatmap': ("Heatmap", '', 2, TOOLS),
