@@ -3886,11 +3886,14 @@ def test_unavailable():
                 raise AssertionError('Refresh ran')
             except RuntimeError as exc:
                 refused = str(exc)
-            assert f'AO Bake not available: {why}' in refused, refused
+            # Blender cuts a poll message off at a fixed length: a long path in `why` (a git worktree's) ends cut
+            msg = f'AO Bake not available: {why}'
+            tail = refused.split('.poll() ', 1)[-1]
+            assert msg in refused or (len(tail) >= 100 and msg.startswith(tail)), refused
             # a job started anyway fails in the second Blender, the reason in the log and the status
             reports = []
             op = SimpleNamespace(scope='SELECTED', hidden=True, wait=True, test_delay=0.0, tile=0, test_tile_delay=0.0,
-                                 then_apply=False,
+                                 then_apply=False, blend=False,  # blend: the operator's Blend Run (a26174c)
                                  report=lambda kind, msg: reports.append(msg))
             op._plan = lambda context: ao_bake.FSS_OT_AOBakeStart._plan(op, context)
             op._launch = lambda context, plan: ao_bake.FSS_OT_AOBakeStart._launch(op, context, plan)
