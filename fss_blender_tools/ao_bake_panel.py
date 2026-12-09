@@ -1,0 +1,1368 @@
+"""Bake: the panel of the redesign (bake-panel redesign journal 20261209.bake-panel-redesign.md, hand-off 3a: decisions
+2 to 7, 14 to 30, 38, 39, 52), in place of the five boxes and the Run subpanel (decision 2):
+
+- Masters (closed): Refresh in its header, the Layer filter, one row per state with its count as a button that
+  selects those objects, the line asking to save an unsaved file (decisions 3, 28).
+- Selected Objects (open): `[<] 2/43 [name] [>]`, the shared mesh's copies, the motion, the Master UV Layout with the
+  master's size and density, one row per layer with its state (decisions 4, 28, 30, 38); one panel per layer
+  (closed, decision 5) with its tabs Bake Master, To Master, From Master as the layer has them (decisions 10, 14, 24,
+  27), its rows, Advanced (closed), Add Job and Preview (decision 22). A value that differs across the selected
+  objects has a red label and a button that sets the shown object's value on all of them (decision 7).
+- Default Settings (closed): General, then the same layer panels without the Default item, each with Reset
+  (decisions 16, 39).
+- Jobs Queue (open): ao_bake_queue's panel (decision 29).
+
+The panels draw without writing (AGENTS.md): the values are stored by Blender's own property buttons and the
+operators.
+"""
+
+import os
+
+import bpy
+
+from . import ao_bake_apply as apply_mod
+from . import ao_bake_blend as blend_mod
+from . import ao_bake_native as native
+from . import ao_bake_paint as paint_mod
+from . import ao_bake_preview as preview
+from . import ao_bake_queue as queue
+from . import ao_bake_store as store
+from . import ao_bake_values as values
+
+CATEGORY = 'FSS MSFS Tools'
+PARENT = 'FSS_PT_ao_bake'
+
+# (key, title, its group in the store, its tabs) in the order of decision 5's drawing (Normal is hand-off 6)
+LAYERS = (('ALBEDO', 'Albedo', 'albedo', ('TO', 'FROM')),
+          ('AO', 'Ambient Occlusion', 'ao', ('BAKE', 'TO', 'FROM')),
+          ('LO', 'Lights Occlusion and GI', 'lo', ('BAKE',)),
+          ('CURV', 'Curvature', 'curv', ('BAKE', 'FROM')),
+          ('ROUGH', 'Roughness', 'rough', ('TO', 'FROM')),
+          ('METAL', 'Metal', 'metal', ('TO', 'FROM')),
+          ('EMIS', 'Emissive', 'emis', ('TO', 'FROM')))
+LAYER = {k: dict(title=t, group=g, tabs=tabs) for k, t, g, tabs in LAYERS}
+TAB_NAMES = {'BAKE': 'Bake Master', 'TO': 'To Master', 'FROM': 'From Master'}
+TAB_TIPS = {'BAKE': 'The master made from the geometry',
+            'TO': "Into the master from the object's source",
+            'FROM': "From the master into the texture set or the object's vertex colour"}
+CHANNELS = ('ALBEDO', 'ROUGH', 'METAL', 'EMIS')
+FETCH_OF = {'AO': 'ORM', 'ROUGH': 'ORM', 'METAL': 'ORM', 'ALBEDO': 'ALBEDO', 'EMIS': 'EMIS'}  # decision 93's Fetch
+PREVIEW_OF = {'AO': 'AO', 'LO': 'LO', 'CURV': 'CURV', 'ALBEDO': 'ALBEDO', 'ROUGH': 'ROUGH', 'METAL': 'METAL',
+              'EMIS': 'EMIS'}
+PREVIEW_CHOICES = {'AO': ('AO', 'AO_LO_MIX', 'AO_BASE_LOM'), 'LO': ('LO', 'GI', 'ALBEDO_GI')}
+
+# the masters' states (decision 28): their names, and their rank for a Layer filter of All (the worst counts)
+STATE_NAMES = dict(UP_TO_DATE='Up to Date', SURROUNDINGS='Surroundings Changed', SETTINGS='Settings Changed',
+                   SHAPE='Shape Changed', MESH='Mesh Changed', MISSING='Missing', NEEDS_AO='Needs an AO Master',
+                   WIDTH='Curvature Other Width', DENOISE='AO Denoise to Re-run', LAYOUT='Layout Changed',
+                   FLATTEN='Flatten LO Changed', WHITE='Flatten LO White', EXCLUDED='Excluded')
+STATE_ORDER = ('UP_TO_DATE', 'SURROUNDINGS', 'SETTINGS', 'SHAPE', 'MESH', 'MISSING', 'NEEDS_AO', 'WIDTH', 'DENOISE',
+               'LAYOUT', 'FLATTEN', 'WHITE')
+RANK = dict(MISSING=9, MESH=8, NEEDS_AO=7, SHAPE=6, SURROUNDINGS=5, SETTINGS=5, WIDTH=4, FLATTEN=3, LAYOUT=2,
+            DENOISE=2, WHITE=0, UP_TO_DATE=0)
+FILTERS = (('ALL', 'All', 'Every layer: an object counts under its worst layer (of the layers its master has)'),
+           ('AO', 'Ambient Occlusion', ''), ('CURV', 'Curvature', ''), ('LO', 'Lights Occlusion', ''),
+           ('GI', 'GI Lights', ''), ('ALBEDO', 'Albedo', ''), ('ROUGH', 'Roughness', ''), ('METAL', 'Metal', ''),
+           ('EMIS', 'Emissive', ''))
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# What the panel shows of the last Refresh
+# ---------------------------------------------------------------------------------------------------------------------
+
+def item_of(obj):
+    if obj is None:
+        return None
+    return store._state['items'].get(store._state['by_object'].get(obj.name))
+
+
+def layer_state(item, layer):
+    """A master's state in one layer (STATE_NAMES), None when the layer is not the master's (an AO of the material
+    channels alone)."""
+    if item is None:
+        return None
+    if layer == 'AO':
+        if item.get('channels_only'):
+            return None
+        g = item.get('grade', 'MISSING')
+        if g != 'UP_TO_DATE':
+            return g
+        if item.get('dn_grade') == 'STALE':
+            return 'DENOISE'
+        return 'LAYOUT' if item.get('layout_changed') else 'UP_TO_DATE'
+    if layer == 'CURV':
+        return None if item.get('channels_only') else item.get('cm_grade', 'MISSING')
+    if layer in ('LO', 'GI'):
+        if item.get('channels_only'):
+            return None
+        return (item.get('lo_grades') or {}).get(layer.lower(), 'MISSING')
+    g = LAYER[layer]['group']
+    return (item.get('ch_grades') or {}).get(g, 'MISSING')
+
+
+def has_layer(item, layer):
+    """The master has this layer (baked once): the layers a Layer filter of All counts (decision 28)."""
+    st = layer_state(item, layer)
+    if st is None:
+        return False
+    if layer == 'AO':
+        return True
+    return st not in ('MISSING', 'NEEDS_AO')
+
+
+def state_counts(layer):
+    """{state: [stems]} of the last Refresh for the Layer filter (decision 28); All: each master under its worst."""
+    out = {}
+    for stem, item in store._state['items'].items():
+        if layer == 'ALL':
+            got = [layer_state(item, k) for k in ('AO', 'CURV', 'LO', 'GI') + CHANNELS if has_layer(item, k)]
+            if not got:
+                got = ['MISSING']
+            st = max(got, key=lambda g: RANK.get(g, 0))
+        else:
+            st = layer_state(item, layer)
+        if st is not None:
+            out.setdefault(st, []).append(stem)
+    return out
+
+
+def copies_of(context, obj):
+    """The objects of the view layer that share the object's mesh (itself alone for a mesh of one user)."""
+    if getattr(obj.data, 'users', 1) < 2:
+        return [obj]
+    return [u for u in context.view_layer.objects if u.data is obj.data]
+
+
+def selected_meshes(context):
+    return sorted((o for o in getattr(context, 'selected_objects', None) or () if o.type == 'MESH'),
+                  key=lambda o: o.name)
+
+
+def shown_object(context, sel=None):
+    """Decision 4: the object the Selected Objects panel shows: the active object when it is a selected mesh, else the
+    first selected mesh by name."""
+    sel = selected_meshes(context) if sel is None else sel
+    active = getattr(context, 'active_object', None)
+    if active is not None and active in sel:
+        return active
+    return sel[0] if sel else None
+
+
+def motion_text(obj, item):
+    """Decision 28: Static, Move Alongside Parent or Moving Object, and a second line when others move near it."""
+    if item is None:
+        return 'Refresh to see the motion', ''
+    src = next((c for c in item.get('copies') or () if c['object'] == obj.name), None) or item
+    mover = bool(src.get('mover'))
+    if not mover:
+        what = 'Static'
+    elif store._has_animation(obj) or store.deformers(obj):
+        what = 'Moving Object'
+    else:
+        what = 'Move Alongside Parent'
+    against = src.get('against') or []
+    second = ''
+    if against:
+        rng = src.get('pose_range')
+        span = f', frames {rng[0]:g} to {rng[1]:g}' if rng else ''
+        n = len(against)
+        second = f"{'Moves against' if mover else 'Moving nearby:'} {n} object{'s' if n != 1 else ''}{span}"
+    elif src.get('pose_note'):
+        second = src['pose_note']
+    return what, second
+
+
+def master_size(item):
+    """Decision 38: (text, ratio to the texture's density or None) of the master: its size as baked (index.json), or
+    the density its layout settings give."""
+    if item is None or not store._state.get('folder'):
+        return '', None
+    entry = store.read_index(store._state['folder']).get('masters', {}).get(item['key'])
+    tex = item.get('tex_density') or 0.0
+    if entry and entry.get('W'):
+        d = float(entry.get('density') or 0.0)
+        text = f"Master {entry['W']} x {entry['H']} px"
+    else:
+        lay = item.get('layout') or {}
+        d = (float(lay['density']) * 100.0 * float(lay.get('unit_scale') or 1.0)
+             if lay.get('density_mode') == 'PX_CM' and lay.get('density') else
+             float(lay.get('density') or 0.0) * tex if lay.get('density_mode') == 'TEXTURE' else 0.0)
+        text = 'Not baked'
+    ratio = d / tex if tex > 0 and d > 0 else None
+    return text, ratio
+
+
+def assigned(obj, layer):
+    """Decision 28: the object's material has a texture for a layer without a master."""
+    from . import ao_bake
+    for sl in getattr(obj, 'material_slots', ()):
+        m = sl.material
+        if m is None:
+            continue
+        if layer in ('AO', 'ROUGH', 'METAL') and apply_mod.orm_image(m) is not None:
+            return True
+        if layer in ('ALBEDO', 'EMIS'):
+            prop = ao_bake.CH_TARGETS[LAYER[layer]['group']][1]
+            if isinstance(getattr(m, prop, None), bpy.types.Image):
+                return True
+    return False
+
+
+def state_line(obj, item, layer):
+    st = layer_state(item, layer)
+    if layer == 'LO':
+        a, b = layer_state(item, 'LO'), layer_state(item, 'GI')
+        if a is None:
+            return 'No LO (material channels only)', 'BLANK1'
+        if a == b:
+            return STATE_NAMES.get(a, a), 'CHECKMARK' if a in ('UP_TO_DATE', 'WHITE') else 'ERROR'
+        return f'LO {STATE_NAMES.get(a, a)}, GI {STATE_NAMES.get(b, b)}', 'ERROR'
+    if item is None:
+        return 'Refresh to see the state', 'BLANK1'
+    if st is None:
+        return 'Not baked (material channels only)', 'BLANK1'
+    if st == 'MISSING' and layer != 'CURV':
+        return ('Assigned (No Master)' if assigned(obj, layer) else 'Not Assigned (No Master)'), 'BLANK1'
+    return STATE_NAMES.get(st, st), 'CHECKMARK' if st == 'UP_TO_DATE' else 'ERROR'
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Rows of values (decisions 6, 7, 17)
+# ---------------------------------------------------------------------------------------------------------------------
+
+def _mixed_button(row, key, shown):
+    op = row.operator('fss.bake_value_to_selected', text='', icon='PASTEDOWN')
+    op.key, op.source = key, shown.name
+
+
+def value_row(layout, key, shown, sel, text=None):
+    """One per-object (or per-mesh) value: Default first (decision 17); a number's own value beside Manual; a red
+    label and the set-for-all button when it differs across the selected objects (decision 7)."""
+    group = values.group_of(key, shown)
+    if group is None:
+        return None
+    mixed = len(sel) > 1 and values.differs(key, sel)
+    row = layout.row(align=True)
+    label = text if text is not None else values._SCENE_ANN[key].keywords.get('name', key)
+    split = row.split(factor=0.4, align=True)
+    lab = split.row(align=True)
+    lab.alert = mixed
+    lab.label(text=label + (' (mixed)' if mixed else ''))
+    right = split.row(align=True)
+    if values.SPEC[key]['kind'] == 'NUM':
+        right.prop(group, f'v_{key}_mode', text='')
+        if getattr(group, f'v_{key}_mode') == 'MANUAL':
+            right.prop(group, 'v_lo_loss' if key == 'lo_grey' and text == 'Lost per Bounce' else f'v_{key}',
+                       text='')
+    else:
+        right.prop(group, f'v_{key}', text='')
+    if mixed:
+        _mixed_button(right, key, shown)
+    return row
+
+
+def old_row(layout, key, shown, sel, text, prop=None, extra=None):
+    """A per-object value that existed before (AO Occluders, Frames, Frame Blending, Flatten LO, Shared Mesh
+    Blending), drawn as value_row draws the new ones."""
+    group = values.group_of(key, shown)
+    if group is None:
+        return None
+    mixed = len(sel) > 1 and values.differs(key, sel)
+    row = layout.row(align=True)
+    split = row.split(factor=0.4, align=True)
+    lab = split.row(align=True)
+    lab.alert = mixed
+    lab.label(text=text + (' (mixed)' if mixed else ''))
+    right = split.row(align=True)
+    right.prop(group, prop or key, text='')
+    if extra is not None:
+        extra(right, group)
+    if mixed:
+        _mixed_button(right, key, shown)
+    return row
+
+
+def resolved(context, key, shown):
+    return values.resolve(context.scene, key, shown)
+
+
+def section(layout, idname, title, default_closed=True):
+    """A collapsible part (Blender's layout panel): its body, or None while closed (nothing in it is drawn)."""
+    header, body = layout.panel(idname, default_closed=default_closed)
+    header.label(text=title)
+    return body
+
+
+def lines(layout, text, icon='INFO'):
+    for i, line in enumerate(text.splitlines()):
+        layout.label(text=line, icon=icon if i == 0 else 'BLANK1')
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# The panel's own state (in the window manager: nothing of it is saved)
+# ---------------------------------------------------------------------------------------------------------------------
+
+_set_items = []  # Blender keeps no reference to a dynamic enum's strings: kept here
+
+
+def from_set_items(self, context):
+    """The shown object's texture sets (decision 15: From Master writes the texture set the object is in)."""
+    context = context or bpy.context
+    obj = shown_object(context)
+    names = (item_of(obj) or {}).get('sets') or sorted({sl.material.name for sl in getattr(obj, 'material_slots', ())
+                                                         if sl.material is not None}) if obj is not None else []
+    _set_items[:] = [(n, n, f'The texture set {n}', i) for i, n in enumerate(names)] or [
+        ('NONE', 'No Texture Set', 'The object has no texture set (material)', 0)]
+    return _set_items
+
+
+def _tab_prop(tabs):
+    return bpy.props.EnumProperty(name='Tab', items=[(t, TAB_NAMES[t], TAB_TIPS[t]) for t in tabs])
+
+
+class FSS_BakePanelState(bpy.types.PropertyGroup):
+    __annotations__ = {f'tab_{k}': _tab_prop(tabs) for k, _t, _g, tabs in LAYERS}
+    __annotations__.update({
+        f'into_{k}': bpy.props.EnumProperty(name='Write Into', items=[
+            ('TEXTURE', 'Texture Set', "Apply: the master into the texture set's texture (the object's texture "
+             "set, every object of it)"),
+            ('VERTEX', 'Vertex Color', "Fetch: the master into the object's colour attribute (Read), at every face "
+             "corner, to paint over and bake back")]) for k in ('AO', 'ALBEDO', 'ROUGH', 'METAL', 'EMIS')})
+    __annotations__.update(
+        masters_layer=bpy.props.EnumProperty(name='Layer', items=FILTERS, description="The layer the counts are for"),
+        from_set=bpy.props.EnumProperty(name='Texture Set', items=from_set_items,
+                                        description="The texture set From Master writes"))
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Operators
+# ---------------------------------------------------------------------------------------------------------------------
+
+class FSS_OT_BakeSelectState(bpy.types.Operator):
+    bl_idname = 'fss.bake_select_state'
+    bl_label = 'Select'
+    bl_description = 'Select the objects whose masters are in this state (from the last Refresh)'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    layer: bpy.props.StringProperty(options={'SKIP_SAVE'})
+    state: bpy.props.StringProperty(options={'SKIP_SAVE'})
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == 'OBJECT' and store._state['refreshed'] is not None
+
+    def execute(self, context):
+        if self.state == 'EXCLUDED':
+            names = set(store._state.get('excluded') or {})
+        else:
+            stems = state_counts(self.layer).get(self.state, [])
+            items = store._state['items']
+            names = {n for st in stems for n in items[st]['users']}
+        n = 0
+        for obj in context.view_layer.objects:
+            want = obj.name in names
+            obj.select_set(want)
+            n += want and obj.select_get()
+        first = next((o for o in context.view_layer.objects if o.name in names and o.select_get()), None)
+        if first is not None:
+            context.view_layer.objects.active = first
+        self.report({'INFO'}, f'{n} objects selected')
+        return {'FINISHED'}
+
+
+class FSS_OT_BakeSelectObject(bpy.types.Operator):
+    bl_idname = 'fss.bake_select_object'
+    bl_label = 'Select'
+    bl_description = 'Select this object alone (Copies: every copy of its shared mesh) and make it active'
+    bl_options = {'REGISTER', 'UNDO', 'INTERNAL'}
+
+    name: bpy.props.StringProperty(options={'SKIP_SAVE'})
+    copies: bpy.props.BoolProperty(default=False, options={'SKIP_SAVE'})
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == 'OBJECT'
+
+    def execute(self, context):
+        obj = bpy.data.objects.get(self.name)
+        if obj is None:
+            return {'CANCELLED'}
+        want = ({o for o in context.view_layer.objects if o.data is obj.data} if self.copies else {obj})
+        for o in context.view_layer.objects:
+            o.select_set(o in want)
+        context.view_layer.objects.active = obj
+        return {'FINISHED'}
+
+
+class FSS_OT_BakeDefaultsReset(bpy.types.Operator):
+    bl_idname = 'fss.bake_defaults_reset'
+    bl_label = 'Reset'
+    bl_description = "Set this layer's Default Settings back to the add-on's (All: every layer and General)"
+    bl_options = {'REGISTER', 'UNDO', 'INTERNAL'}
+
+    layer: bpy.props.StringProperty(options={'SKIP_SAVE'})
+
+    def execute(self, context):
+        s = context.scene.fss_ao_bake
+        keys = DEFAULT_KEYS['GENERAL'] + sum((v for k, v in DEFAULT_KEYS.items() if k != 'GENERAL'), []) \
+            if self.layer == 'ALL' else DEFAULT_KEYS.get(self.layer, [])
+        for k in keys:
+            s.property_unset(k)
+        return {'FINISHED'}
+
+
+class FSS_OT_BakeOccluderRow(bpy.types.Operator):
+    bl_idname = 'fss.bake_occluder_row'
+    bl_label = 'Occluder'
+    bl_description = 'Edit this row of the list'
+    bl_options = {'REGISTER', 'UNDO', 'INTERNAL'}
+
+    object: bpy.props.StringProperty(options={'SKIP_SAVE'})
+    which: bpy.props.EnumProperty(items=[('AO', 'AO Occluders', ''), ('LO', 'Light Occluders', '')],
+                                  options={'SKIP_SAVE'})
+    index: bpy.props.IntProperty(default=-1, options={'SKIP_SAVE'})
+    action: bpy.props.EnumProperty(items=[
+        ('REMOVE', 'Remove', 'Remove this object from the list'),
+        ('INCLUDE', 'Include', 'It darkens (AO) or blocks the light of (LO) this object'),
+        ('EXCLUDE', 'Exclude', 'It never darkens (AO) or blocks the light of (LO) this object'),
+        ('CHILDREN', 'With Its Children', "The row also covers the object's children at every depth (a row on a "
+         "child wins)"),
+        ('CLEAR', 'Clear', 'Empty the list')], options={'SKIP_SAVE'})
+
+    @classmethod
+    def description(cls, context, properties):
+        return cls.bl_rna.properties['action'].enum_items[properties.action].description
+
+    def execute(self, context):
+        obj = bpy.data.objects.get(self.object)
+        if obj is None:
+            return {'CANCELLED'}
+        s = obj.fss_ao_bake
+        refs = s.lo_custom if self.which == 'LO' else s.custom
+        if self.action == 'CLEAR':
+            refs.clear()
+            return {'FINISHED'}
+        if not 0 <= self.index < len(refs):
+            return {'CANCELLED'}
+        if self.action == 'REMOVE':
+            refs.remove(self.index)
+        elif self.action == 'CHILDREN':
+            refs[self.index].children = not refs[self.index].children
+        else:
+            refs[self.index].ignore = self.action == 'EXCLUDE'
+        return {'FINISHED'}
+
+
+class FSS_UL_BakeOccluders(bpy.types.UIList):
+    """Decision 23: each row `[X] [+ | -] [C] name`: X removes it, + or - includes or excludes the object, C switches
+    its children with it."""
+
+    def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
+        which = 'LO' if active_propname == 'lo_custom_index' else 'AO'
+        obj = data.id_data
+        row = layout.row(align=True)
+
+        def op(action, icon_, depress=False):
+            o = row.operator('fss.bake_occluder_row', text='', icon=icon_, depress=depress)
+            o.object, o.which, o.index, o.action = obj.name, which, index, action
+        op('REMOVE', 'X')
+        if item.object is None:
+            row.label(text='(deleted)', icon='ERROR')
+            return
+        op('INCLUDE', 'ADD', not item.ignore)
+        op('EXCLUDE', 'REMOVE', item.ignore)
+        op('CHILDREN', 'CON_CHILDOF', item.children)
+        sub = row.row(align=True)
+        sub.alert = item.ignore
+        sub.label(text=item.object.name)
+
+
+def _blend_methods(layer, tab):
+    """Decision 22: the Blend methods a job of this layer and tab can run today; 3b brings the rest."""
+    if tab == 'BAKE' and layer in ('AO', 'LO'):
+        return [k for k, _n, _d in blend_mod.MODES]  # light-occlusion journal decision 70: the Blend Run
+    if tab == 'TO':
+        return ['MULTIPLY']  # decision 89: the vertex colour and Custom sources' Multiply
+    return []
+
+
+def job_spec(context, layer, tab):
+    """What an Enqueue of this layer's tab adds: (kind, overrides, title, fetch what), and why it cannot (''
+    when it can)."""
+    s = context.scene.fss_ao_bake
+    st = context.window_manager.fss_bake_panel
+    off = dict(bake_ao=False, curvature=False, vc_ao=False, bake_lo=False, bake_gi=False,
+               **{f'bake_{g}': False for g in store.core.CHANNEL_GROUPS},
+               apply_ao=False, apply_cm=False, **{f'apply_{g}': False for g in store.core.CHANNEL_GROUPS})
+    title = f"{LAYER[layer]['title'] if layer != 'AO' else 'AO'} {TAB_NAMES[tab]}"
+    blend = s.run_kind == 'BLEND' and s.blend_mode in _blend_methods(layer, tab)
+    if tab == 'FROM':
+        g = LAYER[layer]['group']
+        if layer != 'CURV' and getattr(st, f'into_{layer}') == 'VERTEX':
+            return queue.FETCH, dict(off), f"{title} (Vertex Color)", FETCH_OF[layer]
+        key = 'apply_cm' if layer == 'CURV' else f'apply_{g}'
+        return queue.APPLY, dict(off, **{key: True}), title, None
+    if layer == 'AO' and tab == 'BAKE':
+        return queue.BAKE, dict(off, bake_ao=True, run_kind='BLEND' if blend else 'REPLACE'), title, None
+    if layer == 'AO' and tab == 'TO':  # decision 88: the AO from the vertex colour's red, not traced
+        return queue.BAKE, dict(off, bake_ao=True, vc_ao=True, run_kind='REPLACE',
+                                vc_ao_mode='MULTIPLY' if blend else 'OVERWRITE'), title, None
+    if layer == 'CURV':
+        return queue.BAKE, dict(off, curvature=True, run_kind='REPLACE'), title, None
+    if layer == 'LO':
+        return queue.BAKE, dict(off, bake_lo=bool(s.bake_lo), bake_gi=bool(s.bake_gi),
+                                run_kind='BLEND' if blend else 'REPLACE'), title, None
+    g = LAYER[layer]['group']  # decisions 19, 27: Replace is Overwrite, Blend Multiply is Multiply
+    mode = 'MULTIPLY' if blend else 'OVERWRITE'
+    return queue.BAKE, dict(off, **{f'bake_{g}': True, f'vc_{g}_mode': mode, f'cv_{g}_mode': mode},
+                            run_kind='REPLACE'), title, None
+
+
+def enqueue_problem(context, layer, tab):
+    """Why Enqueue of this layer's tab cannot add a job ('' when it can), on one line (decision 22: greyed with its
+    reason)."""
+    from . import ao_bake
+    why = ao_bake.ao_unavailable()
+    if why:
+        return f'Not available: {why}'
+    if not bpy.data.filepath:
+        return 'Save the file once: the masters are kept beside it'
+    if context.mode == 'EDIT_MESH':
+        if tab != 'TO':
+            return 'Object Mode: in Edit Mode only To Master paints the selected faces'
+        return '' if paint_mod.has_selection(context) else 'Select the faces to paint'
+    if context.mode != 'OBJECT':
+        return 'Object Mode'
+    sel = selected_meshes(context)
+    if not sel:
+        return 'Select the objects'
+    s = context.scene.fss_ao_bake
+    if tab == 'FROM' and store._state['refreshed'] is None:
+        return 'Refresh first'
+    if layer == 'LO' and not (s.bake_lo or s.bake_gi):
+        return 'Tick LO, GI or both'
+    if tab == 'FROM':
+        kind, over, _t, what = job_spec(context, layer, tab)
+        if kind == queue.FETCH:
+            from . import ao_bake as ab
+            return ab.fetch_problems(context).get(what, '')
+        g = 'curv' if layer == 'CURV' else LAYER[layer]['group']
+        for name in sorted(ao_bake.selected_sets(context) or ()):
+            mat = bpy.data.materials.get(name)
+            if mat is not None:
+                probs = ao_bake.target_problems(context, mat, {g})
+                if probs:
+                    return f'{name}: {probs[0]}'
+    if layer == 'CURV' and tab == 'BAKE' and store._state['refreshed'] is not None:
+        items = [item_of(o) for o in sel]
+        if items and all(it is not None and it.get('cm_grade') == 'NEEDS_AO' for it in items):
+            return 'Needs an AO master first (its layout)'
+    return ''
+
+
+def enqueue_text(context, layer, tab):
+    s = context.scene.fss_ao_bake
+    if context.mode == 'EDIT_MESH':
+        objs = paint_mod.edit_objects(context)
+        n_f = sum(o.data.total_face_sel for o in objs)
+        how = 'Multiply' if s.run_kind == 'BLEND' and s.blend_mode == 'MULTIPLY' else 'Replace'
+        return f"Paint {LAYER[layer]['title']} on {n_f} Faces of {len(objs)} Object{'s' if len(objs) != 1 else ''}" \
+               f" ({how})"
+    n = len(selected_meshes(context))
+    _kind, over, title, _w = job_spec(context, layer, tab)
+    blend = over.get('run_kind') == 'BLEND' or over.get('vc_ao_mode') == 'MULTIPLY' or any(
+        k.endswith('_mode') and v == 'MULTIPLY' for k, v in over.items())
+    how = ''
+    if tab != 'FROM':
+        how = f" (Blend {blend_mod.MODE_NAMES.get(s.blend_mode, '')})" if blend else ' (Replace)'
+    return f"Enqueue: {title} on {n} Object{'s' if n != 1 else ''}{how}"
+
+
+class FSS_OT_BakeEnqueue(bpy.types.Operator):
+    bl_idname = 'fss.bake_enqueue'
+    bl_label = 'Enqueue'
+    bl_description = ("Add a job of this layer's tab for the selected objects to the Jobs Queue, with their values "
+                      "as they are now; Run in the Jobs Queue runs it. In Edit Mode, To Master paints the selected "
+                      "faces at once")
+    bl_options = {'REGISTER'}
+
+    layer: bpy.props.StringProperty(options={'SKIP_SAVE'})
+    tab: bpy.props.StringProperty(options={'SKIP_SAVE'})
+    hidden: bpy.props.BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})  # tests: hidden
+
+    @classmethod
+    def description(cls, context, properties):
+        why = enqueue_problem(context, properties.layer, properties.tab) if properties.layer else ''
+        return f"{cls.bl_description}. Cannot now: {why}" if why else cls.bl_description
+
+    def execute(self, context):
+        why = enqueue_problem(context, self.layer, self.tab)
+        if why:
+            self.report({'WARNING'}, f'Enqueue: {why}')
+            return {'CANCELLED'}
+        if context.mode == 'EDIT_MESH':
+            return self._paint(context)
+        kind, over, title, what = job_spec(context, self.layer, self.tab)
+        job = queue.enqueue(context, kind, dict(hidden=self.hidden), overrides=over, title=title, what=what)
+        self.report({'INFO'}, f'Jobs queue: {queue.label(job)} added')
+        return {'FINISHED'}
+
+    def _paint(self, context):
+        """Light-occlusion journal decision 64, as Run painted: the object's Custom value on the selected faces,
+        Overwrite (Replace) or Multiply (Blend Multiply), in this Blender (the queue does not hold a paint)."""
+        from . import ao_bake
+        s = context.scene.fss_ao_bake
+        g = LAYER[self.layer]['group']
+        groups = [g] if g in paint_mod.GROUPS else []
+        if g == 'albedo':  # decision 111: the albedo's alpha with it
+            groups.append('alpha')
+        if not groups:
+            self.report({'WARNING'}, f"{LAYER[self.layer]['title']} is not painted")
+            return {'CANCELLED'}
+        mode = 'MULTIPLY' if s.run_kind == 'BLEND' and s.blend_mode == 'MULTIPLY' else 'OVERWRITE'
+        objs = paint_mod.edit_objects(context)
+        if store._state['refreshed'] is None or any(o.name not in store._state['by_object'] for o in objs):
+            store.refresh(context)
+            ao_bake.sync_state(context)
+        preview.cancel_copy('the masters painted')
+        rep = paint_mod.paint(context, groups, {k: mode for k in groups}, store.bake_folder())
+        if rep['painted']:
+            preview.drop_baked({stem: set(gs) for stem, gs in rep['painted'].items()})
+            preview.request_update()
+        head = f"Paint: {len(rep['painted'])} master(s) painted"
+        ao_bake._state(context).report = '\n'.join([head] + rep['lines'])
+        self.report({'INFO'} if not (rep['refused'] or rep['failed']) else {'WARNING'},
+                    head + ('; ' + '; '.join(rep['lines']) if rep['lines'] else ''))
+        return {'FINISHED'} if rep['painted'] else {'CANCELLED'}
+
+
+class FSS_OT_BakePreviewLayer(bpy.types.Operator):
+    bl_idname = 'fss.bake_preview_layer'
+    bl_label = 'Preview'
+    bl_description = 'Show this layer in the viewport as Apply would write it (Selected or All objects), or Off'
+    bl_options = {'REGISTER', 'INTERNAL'}
+
+    layer: bpy.props.StringProperty(options={'SKIP_SAVE'})
+    mode: bpy.props.EnumProperty(items=[('SELECTED', 'Selected', ''), ('ALL', 'All', ''), ('OFF', 'Off', '')],
+                                 options={'SKIP_SAVE'})
+
+    def execute(self, context):
+        if self.mode == 'OFF':
+            return bpy.ops.fss.ao_preview_off()
+        key = self.layer
+        if key not in preview.available_layers():
+            self.report({'WARNING'}, f'No {preview.NAMES.get(key, key)} master to show (Refresh)')
+            return {'CANCELLED'}
+        context.scene.fss_ao_bake.preview_layer = key
+        op = bpy.ops.fss.ao_preview if self.mode == 'SELECTED' else bpy.ops.fss.ao_preview_all
+        return op('INVOKE_DEFAULT') if context.window is not None else op()
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Masters (decisions 3, 28)
+# ---------------------------------------------------------------------------------------------------------------------
+
+class FSS_PT_BakeMasters(bpy.types.Panel):
+    bl_idname = 'FSS_PT_bake_masters'
+    bl_label = 'Masters'
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = CATEGORY
+    bl_parent_id = PARENT
+    bl_options = {'DEFAULT_CLOSED'}
+    bl_order = 0
+
+    def draw_header_preset(self, context):
+        self.layout.operator('fss.ao_bake_refresh', text='Refresh', icon='FILE_REFRESH')
+
+    def draw(self, context):
+        layout = self.layout
+        st = context.window_manager.fss_bake_panel
+        if not bpy.data.filepath:
+            layout.label(text='Save the file once: the masters are kept beside it', icon='ERROR')
+        problem = store.index_problems.get(store.bake_folder()) if bpy.data.filepath else None
+        if problem:
+            layout.label(text=problem, icon='ERROR')
+        if store._state['refreshed'] is None:
+            layout.label(text='Refresh to see the masters', icon='INFO')
+            return
+        layout.prop(st, 'masters_layer')
+        counts = state_counts(st.masters_layer)
+        col = layout.column(align=True)
+        for state in STATE_ORDER:
+            stems = counts.get(state)
+            if not stems and state not in ('UP_TO_DATE', 'MISSING'):
+                continue
+            row = col.row(align=True)
+            row.label(text=STATE_NAMES[state])
+            op = row.operator('fss.bake_select_state', text=str(len(stems or ())))
+            op.layer, op.state = st.masters_layer, state
+        n_ex = len(store._state.get('excluded') or {})
+        row = col.row(align=True)
+        row.label(text=STATE_NAMES['EXCLUDED'])
+        op = row.operator('fss.bake_select_state', text=str(n_ex))
+        op.layer, op.state = st.masters_layer, 'EXCLUDED'
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Selected Objects (decisions 4, 28, 30, 38)
+# ---------------------------------------------------------------------------------------------------------------------
+
+class FSS_PT_BakeSelected(bpy.types.Panel):
+    bl_idname = 'FSS_PT_bake_selected'
+    bl_label = 'Selected Objects'
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = CATEGORY
+    bl_parent_id = PARENT
+    bl_order = 1
+
+    def draw(self, context):
+        layout = self.layout
+        sel = selected_meshes(context)
+        obj = shown_object(context, sel)
+        if obj is None:
+            layout.label(text='Select the objects to bake', icon='INFO')
+            return
+        names = [o.name for o in sel]
+        row = layout.row(align=True)  # decision 28: [<] 2/43 [name] [>]
+        row.operator('fss.ao_object_step', text='', icon='TRIA_LEFT').step = -1
+        row.label(text=f'{names.index(obj.name) + 1}/{len(sel)}')
+        op = row.operator('fss.bake_select_object', text=obj.name, icon='OBJECT_DATA')
+        op.name, op.copies = obj.name, False
+        row.operator('fss.ao_object_step', text='', icon='TRIA_RIGHT').step = 1
+        item = item_of(obj)
+        copies = copies_of(context, obj)
+        row = layout.row(align=True)
+        if len(copies) > 1:
+            op = row.operator('fss.bake_select_object', text=f'{len(copies)} Copies', icon='LINKED')
+            op.name, op.copies = obj.name, True
+        what, second = motion_text(obj, item)
+        row.label(text=what, icon='ANIM' if what not in ('Static', 'Refresh to see the motion') else 'NONE')
+        if second:
+            layout.label(text=second, icon='BLANK1')
+        value_row(layout, 'master_layout', obj, sel, 'Master UV Layout')  # decisions 30, 48: the mesh's
+        text, ratio = master_size(item)
+        if text:
+            row = layout.row(align=True)
+            row.label(text=text, icon='BLANK1')
+            if ratio is not None:  # decision 38: red below 1 x the texture's density
+                sub = row.row(align=True)
+                sub.alert = ratio < 1.0
+                sub.label(text=f'{ratio:.2f} x texture')
+        body = section(layout, 'fss_bake_sel_layout', 'Master Layout')
+        if body is not None:
+            draw_layout_values(body, context, obj, sel)
+        col = layout.column(align=True)
+        for key, title, _g, _t in LAYERS:
+            text, icon = state_line(obj, item, key)
+            r = col.row(align=True)
+            r.label(text=title)
+            r.label(text=text, icon=icon)
+
+
+def draw_layout_values(layout, context, obj, sel):
+    """Decision 48: the master's layout values, the mesh's (Fold Unwrap's angle, shape cut and seams, the density)."""
+    method = resolved(context, 'master_layout', obj)
+    if method == 'OBJECT_UV':
+        layout.label(text="Object UV: the object's own UV map", icon='INFO')
+        return
+    value_row(layout, 'fold_angle', obj, sel)
+    if method == 'AUTO':
+        value_row(layout, 'shape_cut', obj, sel)
+        value_row(layout, 'split_seams', obj, sel)
+    value_row(layout, 'density_mode', obj, sel, 'Master Density')
+    if resolved(context, 'density_mode', obj) == 'PX_CM':
+        value_row(layout, 'density_px_cm', obj, sel)
+    else:
+        value_row(layout, 'density_factor', obj, sel)
+
+
+class _LayerPanel:
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = CATEGORY
+    bl_parent_id = 'FSS_PT_bake_selected'
+    bl_options = {'DEFAULT_CLOSED'}
+    layer = ''
+
+    @classmethod
+    def poll(cls, context):
+        return shown_object(context) is not None
+
+    def draw_header_preset(self, context):
+        obj = shown_object(context)
+        text, icon = state_line(obj, item_of(obj), self.layer)
+        self.layout.label(text=text, icon=icon)
+
+    def draw(self, context):
+        draw_layer(self.layout, context, self.layer)
+
+
+def draw_layer(layout, context, layer):
+    """One layer panel of the shown object (decision 5): the tabs, the tab's rows, Add Job, Preview."""
+    sel = selected_meshes(context)
+    obj = shown_object(context, sel)
+    if obj is None:
+        return
+    st = context.window_manager.fss_bake_panel
+    tabs = LAYER[layer]['tabs']
+    if len(tabs) > 1:
+        layout.row(align=True).prop(st, f'tab_{layer}', expand=True)
+    tab = getattr(st, f'tab_{layer}')
+    item = item_of(obj)
+    if layer == 'AO':
+        if tab == 'BAKE':
+            draw_ao_bake(layout, context, obj, sel, item)
+        elif tab == 'TO':
+            draw_ao_to(layout, context, obj, sel)
+        else:
+            draw_from(layout, context, obj, layer)
+    elif layer == 'LO':
+        draw_lo_bake(layout, context, obj, sel, item)
+    elif layer == 'CURV':
+        if tab == 'BAKE':
+            value_row(layout, 'curv_width', obj, sel)
+            if store._state['refreshed'] is not None and (item or {}).get('cm_grade') == 'NEEDS_AO':
+                layout.label(text='Bakes into the AO master\'s layout: an AO master first', icon='INFO')
+        else:
+            draw_from(layout, context, obj, layer)
+    elif tab == 'TO':
+        draw_channel_to(layout, context, obj, sel, item, layer)
+    else:
+        draw_from(layout, context, obj, layer)
+    draw_add_job(layout, context, layer, tab)
+    draw_preview(layout, context, layer)
+
+
+def draw_ao_bake(layout, context, obj, sel, item):
+    """Decision 18: Ambient Occlusion's Bake Master."""
+    from . import ao_bake
+    scene = context.scene
+    o = obj.fss_ao_bake
+    old_row(layout, 'poses', obj, sel, 'Frames', 'pose_mode',
+            extra=lambda r, g: r.prop(g, 'poses', text='') if g.pose_mode == 'MANUAL' else None)
+    if store.pose_count(obj, scene) > 1:
+        old_row(layout, 'pose_combine', obj, sel, 'Frame Blending')
+    copies = copies_of(context, obj)
+    if len(copies) > 1:  # decision 47: one master for the copies
+        old_row(layout, 'combine', obj, sel, 'Shared Mesh Blending')
+        if len(ao_bake.selected_copies(context, obj.data)) > 1 and store.shared_combine(obj.data, scene) == 'ONE':
+            layout.prop(obj.data.fss_ao_shared, 'bake_copy', text='Bake Copy')
+    old_row(layout, 'occluders', obj, sel, 'Occluders')
+    if o.occluders == 'CUSTOM':  # decisions 23, 60
+        layout.prop(o, 'custom_scene', text='Scene as Occluders')
+        layout.template_list('FSS_UL_BakeOccluders', 'ao', o, 'custom', o, 'custom_index', rows=3)
+        row = layout.row(align=True)
+        row.prop(o, 'pick', text='Pick', icon='EYEDROPPER')
+        op = row.operator('fss.bake_occluder_row', text='Clear', icon='TRASH')
+        op.object, op.which, op.action = obj.name, 'AO', 'CLEAR'
+    info = ao_bake._motion_info(obj)
+    if info is not None and info['against']:
+        rng = info['pose_range']
+        n = len(info['against'])
+        span = f', frames {rng[0]:g} to {rng[1]:g}' if rng else ''
+        layout.label(text=f"{'Moves against' if info['mover'] else 'Moving nearby:'} {n} object"
+                          f"{'s' if n != 1 else ''}{span}", icon='INFO')
+    ao_bake._draw_blends(layout, item, 0)
+    body = section(layout, 'fss_bake_ao_detected', 'Detected Occluders')
+    if body is not None:
+        ao_bake.draw_detected(body, context, obj, o)
+    adv = section(layout, 'fss_bake_ao_advanced', 'Advanced')
+    if adv is not None:
+        draw_ao_advanced(adv, context, obj, sel, copies)
+
+
+def draw_ao_advanced(col, context, obj, sel, copies):
+    scene = context.scene
+    value_row(col, 'distance', obj, sel, 'Max Distance')
+    value_row(col, 'auto_distance', obj, sel)
+    if resolved(context, 'auto_distance', obj):
+        value_row(col, 'auto_distance_factor', obj, sel)
+        first = sorted(copies, key=lambda u: u.name)[0] if len(copies) > 1 else obj
+        col.label(text=f'Distance used: {store.item_distance(first, scene) * 1000:.4g} mm', icon='DRIVER_DISTANCE')
+    value_row(col, 'falloff', obj, sel, 'Distance Falloff')
+    if resolved(context, 'falloff', obj):
+        value_row(col, 'falloff_steps', obj, sel)
+        value_row(col, 'falloff_curve', obj, sel, 'Falloff Curve')
+    if store.pose_count(obj, scene) > 1 or len(copies) > 1:
+        value_row(col, 'sample_quality', obj, sel, 'Blending Quality')
+    baker = scene.fss_ao_bake.baker  # decision 18: the samples of the baker set in General; Auto: one row each
+    if baker != 'CYCLES':
+        value_row(col, 'optix_samples', obj, sel, 'FSS OptiX Samples')
+    if baker != 'OPTIX':
+        value_row(col, 'samples', obj, sel, 'Cycles Samples')
+    value_row(col, 'denoise', obj, sel)
+    if resolved(context, 'denoise', obj):
+        value_row(col, 'dn_strength', obj, sel)
+        value_row(col, 'dn_method', obj, sel)
+        if resolved(context, 'dn_method', obj) == 'FILTER':
+            body = section(col, 'fss_bake_ao_filter', 'Filter')
+            if body is not None:
+                for key, text in (('dn_radius', None), ('dn_levels', None), ('dn_detail', None),
+                                  ('dn_normal', None), ('dn_curv_mode', 'Curvature'), ('dn_curv_threshold', None),
+                                  ('dn_noise', None)):
+                    if key == 'dn_curv_threshold' and resolved(context, 'dn_curv_mode', obj) == 'OFF':
+                        continue
+                    value_row(body, key, obj, sel, text)
+            if resolved(context, 'dn_curv_mode', obj) != 'OFF':
+                value_row(col, 'curv_width', obj, sel, 'Curvature Width')
+
+
+def draw_ao_to(layout, context, obj, sel):
+    """AO's To Master over what the bake does today (decision 88): the vertex colour's red, or in Edit Mode the
+    object's AO value painted on the selected faces (light-occlusion journal decision 64)."""
+    if context.mode == 'EDIT_MESH':
+        layout.prop(obj.fss_ao_bake, 'ao_value', slider=True)
+        return
+    row = layout.row(align=True)
+    row.label(text='Source')
+    row.label(text='Vertex Color Red')
+    value_row(layout, 'vc_attribute', obj, sel, 'Read')
+
+
+def draw_lo_bake(layout, context, obj, sel, item):
+    """Decision 24: Lights Occlusion and GI's Bake Master."""
+    from . import ao_bake
+    s = context.scene.fss_ao_bake
+    o = obj.fss_ao_bake
+    row = layout.row(align=True)
+    row.label(text='Bake')
+    row.prop(s, 'bake_lo', text='LO', toggle=True)
+    row.prop(s, 'bake_gi', text='GI', toggle=True)
+    old_row(layout, 'lo_poses', obj, sel, 'Frames', 'lo_pose_mode',
+            extra=lambda r, g: r.prop(g, 'lo_poses', text='') if g.lo_pose_mode == 'MANUAL' else None)
+    own, shared_n = store.lo_pose_count(obj, context.scene), store.lo_pose_count_shared(obj, context.scene)
+    if shared_n > own:  # decision 74
+        layout.label(text=f'Baked in {shared_n} frames: another copy of its mesh has {shared_n}', icon='INFO')
+    old_row(layout, 'lo_flatten', obj, sel, 'Flatten LO')
+    flat = store.lo_flatten(obj, context.scene, item)
+    if item is not None and flat != item.get('lo_flat'):  # decision 54
+        words = {'WHITE': 'white', 'MEAN': 'mean'}
+        layout.label(text=f"Used: {words.get(item.get('lo_flat'), 'as baked')} until a bake", icon='INFO')
+    n_lo = sum(1 for r in o.lo_custom if r.object is not None)
+    body = section(layout, 'fss_bake_lo_occluders', f'Light Occluders: Scene + {n_lo} listed' if n_lo
+                   else 'Light Occluders: Scene', default_closed=False)
+    if body is not None:
+        body.template_list('FSS_UL_BakeOccluders', 'lo', o, 'lo_custom', o, 'lo_custom_index', rows=3)
+        row = body.row(align=True)
+        row.prop(o, 'lo_pick', text='Pick', icon='EYEDROPPER')
+        op = row.operator('fss.bake_occluder_row', text='Clear', icon='TRASH')
+        op.object, op.which, op.action = obj.name, 'LO', 'CLEAR'
+    movers = (store._state.get('lo_scene') or {}).get('movers')
+    if item is not None and store.lo_pose_count(obj, context.scene) > 1 and not movers and not item.get('mover'):
+        layout.label(text='Nothing that blocks light moves: one LO view', icon='INFO')
+    ao_bake._draw_blends(layout, item, 1)
+    adv = section(layout, 'fss_bake_lo_advanced', 'Advanced')
+    if adv is not None:
+        value_row(adv, 'lo_bounce', obj, sel, 'Bounce Surfaces')
+        if resolved(context, 'lo_bounce', obj) == 'SURFACE':
+            value_row(adv, 'lo_loss_scale', obj, sel)
+            value_row(adv, 'lo_grey', obj, sel, 'Fallback Grey')
+        else:
+            value_row(adv, 'lo_grey', obj, sel, 'Lost per Bounce')
+        value_row(adv, 'lo_passthrough', obj, sel)
+        if resolved(context, 'lo_passthrough', obj):
+            value_row(adv, 'lo_passthrough_amount', obj, sel)
+        value_row(adv, 'lo_bounces', obj, sel)
+        value_row(adv, 'lo_samples', obj, sel)
+        value_row(adv, 'lo_density', obj, sel)
+        if s.baker != 'CYCLES' and not native.available()[0]:
+            adv.label(text='LO and GI bake with Cycles here', icon='INFO')
+
+
+def draw_channel_to(layout, context, obj, sel, item, layer):
+    """Decision 27 over what the bake does today: the source (Material, Vertex Color, Custom), the object's Custom
+    value, the colour attribute; a shared mesh's Bake Copy, the Emissive's Shared Mesh Blending; Advanced: Samples."""
+    from . import ao_bake
+    g = LAYER[layer]['group']
+    o = obj.fss_ao_bake
+    if context.mode == 'EDIT_MESH':  # light-occlusion journal decision 64: the value painted on the selected faces
+        layout.prop(o, f'{g}_value', slider=True)
+        if g == 'albedo':
+            layout.prop(o, 'albedo_alpha', slider=True)
+        return
+    value_row(layout, f'{g}_source', obj, sel, 'Source')
+    src = resolved(context, f'{g}_source', obj)
+    if src == 'VERTEX_COLOR':
+        value_row(layout, 'vc_attribute', obj, sel, 'Read')
+    elif src == 'CUSTOM':
+        layout.prop(o, f'{g}_value', slider=True)
+        if g == 'albedo':
+            layout.prop(o, 'albedo_alpha', slider=True)
+        differ = [o2.name for o2 in sel if repr(paint_mod.custom_value(o2, g)) != repr(paint_mod.custom_value(obj, g))]
+        if differ:
+            row = layout.row()
+            row.alert = True
+            row.label(text='The selected objects\' values differ: each bakes its own', icon='ERROR')
+    copies = copies_of(context, obj)
+    if len(copies) > 1:
+        if g == 'emis':  # decision 87: the emissive combined over the copies
+            old_row(layout, 'combine', obj, sel, 'Shared Mesh Blending')
+        elif len(ao_bake.selected_copies(context, obj.data)) > 1:
+            layout.prop(obj.data.fss_ao_shared, 'bake_copy', text='Bake Copy')
+    adv = section(layout, f'fss_bake_{g}_advanced', 'Advanced')
+    if adv is not None:
+        value_row(adv, 'channel_samples', obj, sel, 'Samples')
+
+
+def draw_from(layout, context, obj, layer):
+    """From Master over today's Apply and Fetch (decisions 14, 15, 93): Write Into the texture set (its targets) or
+    the vertex colour; the set named with how many objects share it."""
+    from . import ao_bake
+    s = context.scene.fss_ao_bake
+    st = context.window_manager.fss_bake_panel
+    g = 'curv' if layer == 'CURV' else LAYER[layer]['group']
+    if layer != 'CURV':
+        layout.row(align=True).prop(st, f'into_{layer}', expand=True)
+        if getattr(st, f'into_{layer}') == 'VERTEX':
+            what = FETCH_OF[layer]
+            attr = resolved(context, 'vc_attribute', obj)
+            layout.label(text={'ORM': 'AO in red, roughness in green, metal in blue',
+                               'ALBEDO': 'The albedo colour', 'EMIS': 'The emissive colour'}[what], icon='INFO')
+            row = layout.row(align=True)
+            row.label(text='Read')
+            row.label(text={'SECOND': 'Second Color Attribute', 'ACTIVE': 'Active Attribute'}.get(attr, attr))
+            return
+    if store._state['refreshed'] is None:
+        layout.label(text='Refresh to see the texture sets', icon='INFO')
+        return
+    layout.prop(st, 'from_set')
+    material = bpy.data.materials.get(st.from_set)
+    if material is None:
+        return
+    row = store._state['sets'].get(material.name) or {}
+    n = len({u for k in row.get('items', ()) for u in store._state['items'][k]['users']})
+    layout.label(text=f'{material.name}: {n} object{"s" if n != 1 else ""} write it', icon='MATERIAL')
+    a = material.fss_ao_apply
+    col = layout.column(align=True)
+    if g in ('ao', 'rough', 'metal'):
+        r = col.row(align=True)
+        r.label(text='Target')
+        r.prop(a, 'target', expand=True)
+        if g == 'ao' and any((it.get('lo_base') or {}).get('lo', 'MISSING') not in ('MISSING', 'WHITE')
+                             for it in store._state['items'].values() if material.name in it['sets']):
+            col.prop(s, 'apply_occlusion', text='Occlusion')
+            if s.apply_occlusion != 'AO':
+                for prop in ('preview_lo_level', 'preview_lo_contrast', 'preview_lo_pivot', 'preview_lo_base'):
+                    col.prop(s, prop)
+        if a.target == 'FILE':
+            col.prop(s, 'output_folder')
+            if g == 'ao':
+                col.prop(a, 'file_name')
+            else:
+                col.label(text=f'{apply_mod.channel_name(material, g)} beside it', icon='FILE')
+        elif g != 'ao':
+            col.label(text=f"Into the ORM texture's {'green' if g == 'rough' else 'blue'}", icon='INFO')
+    elif g == 'curv':
+        col.prop(s, 'curv_output_folder')
+        col.prop(a, 'curv_file_name')
+    else:
+        ao_bake._draw_channel_target(col, context, s, a, material, g)
+    for problem in ao_bake.target_problems(context, material, {g}):
+        layout.label(text=problem, icon='ERROR')
+    adv = section(layout, f'fss_bake_{g}_from_advanced', 'Advanced')
+    if adv is None:
+        return
+    col = adv.column(align=True)
+    if g == 'ao':
+        ao_bake.draw_ao_target_advanced(col, context, s, a, material)
+    elif g == 'curv':
+        ao_bake._draw_size(col, a, 'curv_resolution', os.path.join(apply_mod.output_folder(context.scene, 'curv'),
+                                                                   apply_mod.curvature_name(material)))
+        col.prop(s, 'curv_padding')
+    elif g in ('albedo', 'emis'):
+        ao_bake._draw_channel_advanced(col, context, s, a, material, g)
+    else:
+        col.prop(s, 'padding')
+
+
+def draw_add_job(layout, context, layer, tab):
+    """Decision 22: Replace Master or Blend with Master and Blend's method (Bake Master and To Master), Enqueue
+    naming the layer, the tab, the objects (in Edit Mode the faces) and the blend, greyed with its reason."""
+    s = context.scene.fss_ao_bake
+    body = section(layout, f'fss_bake_{layer}_add_job', 'Add Job', default_closed=False)
+    if body is None:
+        return
+    methods = _blend_methods(layer, tab)
+    if tab != 'FROM' and context.mode != 'EDIT_MESH' or (context.mode == 'EDIT_MESH' and tab == 'TO'):
+        row = body.row(align=True)
+        row.prop_enum(s, 'run_kind', 'REPLACE', text='Replace Master')
+        sub = row.row(align=True)
+        sub.enabled = bool(methods)
+        sub.prop_enum(s, 'run_kind', 'BLEND', text='Blend with Master')
+        if s.run_kind == 'BLEND' and methods:
+            row = body.row(align=True)
+            row.prop(s, 'blend_mode', text='Method')
+            if s.blend_mode == 'AVERAGE':
+                row.prop(s, 'blend_weight')
+            if s.blend_mode not in methods:
+                body.label(text=f"{blend_mod.MODE_NAMES[s.blend_mode]}: not for {TAB_NAMES[tab]} here: Replace",
+                           icon='INFO')
+            elif tab == 'BAKE':
+                body.label(text=f'In frame {context.scene.frame_current}, as one frame', icon='INFO')
+    why = enqueue_problem(context, layer, tab)
+    row = body.row()
+    row.scale_y = 1.3
+    row.enabled = not why
+    op = row.operator('fss.bake_enqueue', text=enqueue_text(context, layer, tab), icon='ADD')
+    op.layer, op.tab = layer, tab
+    if why:
+        body.label(text=why, icon='INFO')
+
+
+def draw_preview(layout, context, layer):
+    """Decision 22: Selected, All, Off, pressed while this layer is shown; the layer's own display values."""
+    s = context.scene.fss_ao_bake
+    body = section(layout, f'fss_bake_{layer}_preview', 'Preview')
+    if body is None:
+        return
+    choices = PREVIEW_CHOICES.get(layer, (PREVIEW_OF[layer],))
+    have = preview.available_layers()
+    current = s.preview_layer if have else None  # without masters the stored choice matches no item
+    key = current if current in choices else choices[0]
+    if len(choices) > 1:
+        row = body.row(align=True)
+        for c in choices:
+            sub = row.row(align=True)
+            sub.enabled = c in have
+            op = sub.operator('fss.bake_preview_layer', text=preview.NAMES[c], depress=c == key)
+            op.layer, op.mode = c, 'SELECTED'
+    on = bool(preview._state['on']) and preview._state['layer'] in choices
+    sel = preview._state['need'] is not None
+    row = body.row(align=True)
+    row.enabled = key in have or on
+    for mode, text, icon, pressed in (('SELECTED', 'Selected', 'SHADING_TEXTURE', on and sel),
+                                      ('ALL', 'All', 'SHADING_RENDERED', on and not sel),
+                                      ('OFF', 'Off', 'HIDE_ON', not on)):
+        op = row.operator('fss.bake_preview_layer', text=text, icon=icon, depress=pressed)
+        op.layer, op.mode = key, mode
+    if key not in have:
+        body.label(text=f'No {preview.NAMES[key]} master in the last Refresh', icon='INFO')
+    if key == 'ALBEDO_GI':
+        body.prop(s, 'preview_gi_strength')
+    if key in preview.M_LAYERS:
+        col = body.column(align=True)
+        for prop in ('preview_lo_level', 'preview_lo_contrast', 'preview_lo_pivot'):
+            col.prop(s, prop)
+        if key in preview.LO_BASE_LAYERS:
+            col.prop(s, 'preview_lo_base')
+    if key in preview.OCCLUSION_LAYERS:
+        row = body.row(align=True)
+        row.prop(s, 'preview_lo_albedo')
+        row.prop(s, 'preview_lo_full')
+    if on and preview._state['notes']:
+        for line in preview._state['notes'][:3]:
+            body.label(text=line, icon='BLANK1')
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Default Settings (decisions 16, 39)
+# ---------------------------------------------------------------------------------------------------------------------
+
+DEFAULT_KEYS = {
+    'GENERAL': ['baker', 'device', 'threads', 'run_mode', 'master_layout', 'preview_resolution', 'preview_depth',
+                'fold_angle', 'shape_cut', 'split_seams', 'density_mode', 'density_px_cm', 'density_factor'],
+    'AO': ['poses', 'pose_combine', 'shared_combine', 'occluders', 'distance', 'auto_distance',
+           'auto_distance_factor', 'falloff', 'falloff_steps', 'falloff_curve', 'sample_quality', 'samples',
+           'optix_samples', 'denoise', 'dn_method', 'dn_strength', 'dn_radius', 'dn_levels', 'dn_detail',
+           'dn_normal', 'dn_curv_mode', 'dn_curv_threshold', 'dn_noise'],
+    'LO': ['lo_poses', 'lo_flatten', 'lo_bounce', 'lo_grey', 'lo_loss_scale', 'lo_passthrough',
+           'lo_passthrough_amount', 'lo_bounces', 'lo_samples', 'lo_density'],
+    'CURV': ['curv_width'],
+    'ALBEDO': ['vc_albedo', 'cv_albedo', 'vc_attribute', 'channel_samples'],
+    'ROUGH': ['vc_rough', 'cv_rough', 'vc_attribute', 'channel_samples'],
+    'METAL': ['vc_metal', 'cv_metal', 'vc_attribute', 'channel_samples'],
+    'EMIS': ['vc_emis', 'cv_emis', 'vc_attribute', 'channel_samples'],
+}
+
+
+class FSS_PT_BakeDefaults(bpy.types.Panel):
+    bl_idname = 'FSS_PT_bake_defaults'
+    bl_label = 'Default Settings'
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = CATEGORY
+    bl_parent_id = PARENT
+    bl_options = {'DEFAULT_CLOSED'}
+    bl_order = 2
+
+    def draw(self, context):
+        self.layout.label(text='Every object at Default uses these values', icon='INFO')
+
+
+class FSS_PT_BakeDefaultsGeneral(bpy.types.Panel):
+    bl_idname = 'FSS_PT_bake_defaults_general'
+    bl_label = 'General'
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = CATEGORY
+    bl_parent_id = 'FSS_PT_bake_defaults'
+    bl_order = 0
+
+    def draw_header_preset(self, context):
+        self.layout.operator('fss.bake_defaults_reset', text='Reset All', icon='LOOP_BACK').layer = 'ALL'
+
+    def draw(self, context):
+        s = context.scene.fss_ao_bake
+        layout = self.layout
+        row = layout.row(align=True)
+        row.label(text='Baker')
+        row.prop(s, 'baker', expand=True)
+        if s.baker != 'CYCLES':
+            have, why = native.available()
+            if not have:
+                lines(layout, f'{why}: Cycles bakes')
+        if s.baker != 'OPTIX':
+            row = layout.row(align=True)
+            row.label(text='Device')
+            row.prop(s, 'device', expand=True)
+        layout.prop(s, 'threads')
+        row = layout.row(align=True)
+        row.label(text='Run In')
+        row.prop(s, 'run_mode', expand=True)
+        layout.prop(s, 'master_layout')
+        row = layout.row(align=True)
+        row.prop(s, 'preview_resolution', text='Preview')
+        row.prop(s, 'preview_depth', text='')
+        adv = section(layout, 'fss_bake_defaults_general_adv', 'Advanced')
+        if adv is not None:
+            if s.master_layout != 'OBJECT_UV':
+                adv.prop(s, 'fold_angle')
+                if s.master_layout == 'AUTO':
+                    adv.prop(s, 'shape_cut')
+                    adv.prop(s, 'split_seams')
+                row = adv.row(align=True)
+                row.prop(s, 'density_mode', text='Master Density')
+                row.prop(s, 'density_px_cm' if s.density_mode == 'PX_CM' else 'density_factor', text='')
+
+
+class _DefaultsLayerPanel:
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = CATEGORY
+    bl_parent_id = 'FSS_PT_bake_defaults'
+    bl_options = {'DEFAULT_CLOSED'}
+    layer = ''
+
+    def draw_header_preset(self, context):
+        self.layout.operator('fss.bake_defaults_reset', text='Reset', icon='LOOP_BACK').layer = self.layer
+
+    def draw(self, context):
+        draw_defaults(self.layout, context, self.layer)
+
+
+def draw_defaults(layout, context, layer):
+    """Decision 16: the layer's rows without the Default item (Default Settings' own values)."""
+    s = context.scene.fss_ao_bake
+    if layer == 'AO':
+        layout.prop(s, 'poses')
+        if s.poses > 1:
+            layout.prop(s, 'pose_combine')
+        layout.prop(s, 'shared_combine', text='Shared Mesh Blending')
+        layout.prop(s, 'occluders', text='Occluders')
+        adv = section(layout, 'fss_bake_defaults_ao_adv', 'Advanced')
+        if adv is None:
+            return
+        adv.prop(s, 'distance', text='Max Distance')
+        row = adv.row(align=True)
+        row.prop(s, 'auto_distance')
+        sub = row.row(align=True)
+        sub.active = s.auto_distance
+        sub.prop(s, 'auto_distance_factor')
+        row = adv.row(align=True)
+        row.prop(s, 'falloff')
+        sub = row.row(align=True)
+        sub.active = s.falloff
+        sub.prop(s, 'falloff_steps')
+        r = adv.row(align=True)
+        r.active = s.falloff
+        r.prop(s, 'falloff_curve')
+        adv.prop(s, 'sample_quality', text='Blending Quality')
+        if s.baker != 'CYCLES':
+            adv.prop(s, 'optix_samples', text='FSS OptiX Samples')
+        if s.baker != 'OPTIX':
+            adv.prop(s, 'samples', text='Cycles Samples')
+        row = adv.row(align=True)
+        row.prop(s, 'denoise')
+        sub = row.row(align=True)
+        sub.active = s.denoise
+        sub.prop(s, 'dn_strength')
+        if s.denoise:
+            row = adv.row(align=True)
+            row.label(text='Method')
+            row.prop(s, 'dn_method', expand=True)
+            if s.dn_method == 'FILTER':
+                for prop in ('dn_radius', 'dn_levels', 'dn_detail', 'dn_normal'):
+                    adv.prop(s, prop)
+                row = adv.row(align=True)
+                row.prop(s, 'dn_curv_mode', text='Curvature')
+                cell = row.row(align=True)
+                cell.active = s.dn_curv_mode != 'OFF'
+                cell.prop(s, 'dn_curv_threshold')
+                adv.prop(s, 'dn_noise')
+    elif layer == 'LO':
+        layout.prop(s, 'lo_poses')
+        layout.prop(s, 'lo_flatten')
+        adv = section(layout, 'fss_bake_defaults_lo_adv', 'Advanced')
+        if adv is None:
+            return
+        row = adv.row(align=True)
+        row.label(text='Bounce Surfaces')
+        row.prop(s, 'lo_bounce', expand=True)
+        if s.lo_bounce == 'SURFACE':
+            adv.prop(s, 'lo_loss_scale')
+            adv.prop(s, 'lo_grey', text='Fallback Grey')
+        else:
+            adv.prop(s, 'lo_loss')
+        row = adv.row(align=True)
+        row.prop(s, 'lo_passthrough')
+        sub = row.row(align=True)
+        sub.enabled = s.lo_passthrough
+        sub.prop(s, 'lo_passthrough_amount')
+        adv.prop(s, 'lo_bounces')
+        if s.lo_bounce == 'GREY':
+            from . import ao_bake
+            adv.label(text=ao_bake.lo_loss_text(s), icon='LIGHT')
+        adv.prop(s, 'lo_samples')
+        row = adv.row(align=True)
+        row.label(text='LO Density')
+        row.prop(s, 'lo_density', expand=True)
+    elif layer == 'CURV':
+        layout.prop(s, 'curv_width')
+    else:
+        g = LAYER[layer]['group']
+        layout.prop(s, f'{g}_source', text='Source')
+        if getattr(s, f'{g}_source') == 'VERTEX_COLOR':
+            layout.prop(s, 'vc_attribute')
+        adv = section(layout, f'fss_bake_defaults_{g}_adv', 'Advanced')
+        if adv is not None:
+            adv.prop(s, 'channel_samples', text='Samples')
+
+
+def _make(base, idname, label, parent, layer, order):
+    return type(idname, (base, bpy.types.Panel), dict(bl_idname=idname, bl_label=label, bl_parent_id=parent,
+                                                     layer=layer, bl_order=order))
+
+
+LAYER_PANELS = tuple(_make(_LayerPanel, f'FSS_PT_bake_sel_{k.lower()}', t, 'FSS_PT_bake_selected', k, i)
+                     for i, (k, t, _g, _tabs) in enumerate(LAYERS))
+DEFAULT_PANELS = tuple(_make(_DefaultsLayerPanel, f'FSS_PT_bake_defaults_{k.lower()}', t, 'FSS_PT_bake_defaults', k,
+                             i + 1) for i, (k, t, _g, _tabs) in enumerate(LAYERS))
+
+CLASSES = ((FSS_BakePanelState, FSS_OT_BakeSelectState, FSS_OT_BakeSelectObject, FSS_OT_BakeDefaultsReset,
+            FSS_OT_BakeOccluderRow, FSS_UL_BakeOccluders, FSS_OT_BakeEnqueue, FSS_OT_BakePreviewLayer,
+            FSS_PT_BakeMasters, FSS_PT_BakeSelected) + LAYER_PANELS
+           + (FSS_PT_BakeDefaults, FSS_PT_BakeDefaultsGeneral) + DEFAULT_PANELS)
+
+
+def register():
+    for cls in CLASSES:
+        bpy.utils.register_class(cls)
+    bpy.types.WindowManager.fss_bake_panel = bpy.props.PointerProperty(type=FSS_BakePanelState)
+
+
+def unregister():
+    del bpy.types.WindowManager.fss_bake_panel
+    for cls in reversed(CLASSES):
+        bpy.utils.unregister_class(cls)

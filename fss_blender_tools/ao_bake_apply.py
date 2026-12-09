@@ -1000,10 +1000,13 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
             if entry.get('surround_hash') != item['surround_hash'] and not curv and not chan:
                 ops.append(('append', 'outdated', item['name']))
             baked_w = (entry.get('curvature') or {}).get('width')
-            if curv and baked_w is not None and baked_w != round(curv_width, 6):
+            # bake-panel redesign hand-off 3a: the object's own Curvature Width (Default: Default Settings')
+            item_w = float((item.get('want') or {}).get('curv_width', curv_width))
+            if curv and baked_w is not None and baked_w != round(item_w, 6):
                 ops.append(('append', 'warnings', f"{item['name']}: curvature baked at "
                                                   f"{entry['curvature']['width'] * 1000:g} mm, the setting is "
-                                                  f"{curv_width * 1000:g} mm (re-bake)"))
+                                                  f"{item_w * 1000:g} mm (re-bake)"))
+            job['width'] = item_w
             if kind == 'lo':  # light-occlusion journal decision 24: a moving object's LO as its mean
                 flatten = item.get('lo_flat') == 'MEAN'  # decision 54: as the last bake recorded it
         job.update(work=True, stem=stem, src=src, ev=ev, in_set=in_set, tri_ids=tri_ids, uvpx_all=uvpx_all,
@@ -1189,7 +1192,7 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
             if curv:  # decision 55: islands where the width is under CURV_MIN_PX texture pixels
                 bw = job['baked_w']
                 got = narrow_islands(pos_w, ev, tris[sel], uvpx[sel], W, H,
-                                     float(bw if bw is not None else curv_width), threads=calls())
+                                     float(bw if bw is not None else job.get('width', curv_width)), threads=calls())
                 if got:
                     ops.append(('append', 'narrow', (name,) + got))
             ops.append(('append_new', 'page_loads', [int(p.loads) for p in master.get('pages', ())]))
