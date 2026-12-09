@@ -9,7 +9,7 @@
 #define FSS_UV_API __attribute__((visibility("default")))
 #endif
 
-#define FSS_UV_PACK_VERSION 2
+#define FSS_UV_PACK_VERSION 3
 
 extern "C" {
 
@@ -24,13 +24,14 @@ FSS_UV_API int32_t fss_uv_solid(const double *T, int64_t k, uint8_t *out, int64_
 // start[i + 1]; lo: each island's low corner (n x 2); order: the islands to place, in that order; turn_set per island
 // (0 Upright, 1 Flip, 2 Quarter, 3 Eighth) and base (radians, turned first: a Free island straightened); reach: the
 // reach table; grid_cells: the raster's side asked for; fixed_ids: islands painted where they are first. Writes turns
-// (in eighths, 45 degrees, after base) and offset (n x 2) of the placed islands. Returns 1, 0 when an island fits
-// nowhere, -1 on an error.
+// (in eighths, 45 degrees, after base) and offset (n x 2) of the placed islands. rect 0: each island where the layout's
+// square side grows least (texture sets); 1: where its width x height grows least (bake masters, no aspect limit).
+// Returns 1, 0 when an island fits nowhere, -1 on an error. Every per-island array holds n values.
 FSS_UV_API int32_t fss_uv_place_once(const double *tri, const int64_t *start, int64_t n, const double *lo,
                                      const int64_t *order, int64_t n_order, const uint8_t *turn_set,
                                      const double *base, double gap, double cell, const int32_t *reach,
                                      int64_t n_reach, int64_t grid_cells, const int64_t *fixed_ids, int64_t n_fixed,
-                                     int32_t *turns, double *offset);
+                                     int32_t rect, int32_t *turns, double *offset);
 
 // The work of uv_fill.repair after its setup. inside (n) is updated (an island too close to a fixed one is no longer
 // inside). Writes moved, turns and offset of the islands placed inside, and left (n_left of them): the islands that fit

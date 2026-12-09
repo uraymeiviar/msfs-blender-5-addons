@@ -1693,6 +1693,40 @@ def test_fill_per_island_values():
           f"place, repair, straighten on {n} islands; arrays of other lengths refused)")
 
 
+def test_fill_rectangle():
+    """Native UV packer Session 12 (bake panel decisions 37 and 49): rect=True places each island where the layout's
+    width x height grows least, with no limit on the aspect; the default stays the smallest square."""
+    rng = np.random.default_rng(12)
+    tri, isl = [], []
+    sizes = [(1000.0, 12.0)] * 10 + [tuple(rng.uniform(4, 30, 2)) for _ in range(60)]
+    for i, (a, b) in enumerate(sizes):
+        x, y = rng.uniform(0, 3000, 2)
+        tri += [[(x, y), (x + a, y), (x + a, y + b)], [(x, y), (x + a, y + b), (x, y + b)]]
+        isl += [i, i]
+    tri, isl = np.array(tri), np.array(isl)
+    n, gap = len(sizes), 4.0
+    active = np.ones(n, bool)
+    quarter = np.full(n, uv_fill.QUARTER, np.uint8)
+    spans = {}
+    for rect in (False, True):
+        t, origin, offset = uv_fill.place(tri, isl, n, active, quarter, gap, rect=rect)
+        moved = uv_fill.apply(tri.reshape(-1, 2), np.repeat(isl, 3), active, t, origin, offset).reshape(-1, 3, 2)
+        seg = np.concatenate([moved[:, [0, 1]], moved[:, [1, 2]], moved[:, [2, 0]]])
+        metrics, _offenders = uv_pack.layout_metrics(moved, isl, seg, np.tile(isl, 3), n, gap)
+        assert metrics['margin_violations'] == 0 and metrics['overlap_tri_pairs'] == 0, (rect, metrics)
+        assert np.abs(uv_pack.tri_area(moved) - uv_pack.tri_area(tri)).max() < 1e-6
+        spans[rect] = np.sort(moved.reshape(-1, 2).max(0) - moved.reshape(-1, 2).min(0))
+    default = uv_fill.place(tri, isl, n, active, quarter, gap)
+    square = uv_fill.place(tri, isl, n, active, quarter, gap, rect=False)
+    assert all(np.array_equal(u, v) for u, v in zip(default, square))
+    (s0, s1), (r0, r1) = spans[False], spans[True]
+    assert s1 >= 1000.0 and r1 >= 1000.0  # the strips' length bounds both
+    assert r0 * r1 < 0.6 * s0 * s1, (spans[False], spans[True])  # the rectangle is far smaller (measured 0.48)
+    assert r1 / r0 > 4.0, spans[True]  # and far from square
+    print(f"PASS: test_fill_rectangle (ten 1000 px strips and 60 small islands: square {s1:.0f} x {s0:.0f} px, "
+          f"rectangle {r1:.0f} x {r0:.0f} px, both without overlap and with the gap; the default stays square)")
+
+
 def test_fill_footprints():
     # the raster's promise: for random triangles, every point of a triangle lies in a cell of its spans
     rng = np.random.default_rng(3)
@@ -2602,6 +2636,7 @@ def main():
     test_island_override()
     test_layout_corner()
     test_fill_per_island_values()
+    test_fill_rectangle()
     test_fill_footprints()
     test_fill_native_matches_reference()
     test_refuses_without_library()

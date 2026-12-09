@@ -8,14 +8,14 @@ fit nowhere. There is no Python fallback: without the DLL, Pack and Check refuse
 reason (native UV packer decision 13). Design, decisions and measurements: the journal
 [20261116.native-uv-packer.md](../../docs/journal/20261116.native-uv-packer.md).
 
-Interface version 2 (`FSS_UV_PACK_VERSION` in `fss_uv_pack.h`, checked by `uv_fill.VERSION`; version 1 had no turn
-sets, only a quarter turn or none):
+Interface version 3 (`FSS_UV_PACK_VERSION` in `fss_uv_pack.h`, checked by `uv_fill.VERSION`; version 2 had no
+rectangle objective, version 1 no turn sets, only a quarter turn or none):
 
 | Export | What it does |
 | :--- | :--- |
 | `fss_uv_pack_version` | the interface version |
 | `fss_uv_solid` | the cells a set of triangles touches (an island's footprint) |
-| `fss_uv_place_once` | one placement of the islands on a raster of a given size, each turned as its turn set allows after its base angle; 0 when one fits nowhere |
+| `fss_uv_place_once` | one placement of the islands on a raster of a given size, each turned as its turn set allows after its base angle, each where the layout's square side grows least (`rect` 0, texture sets) or its width x height (`rect` 1, bake masters); 0 when one fits nowhere |
 | `fss_uv_repair` | the islands outside the texture moved into its free space, the ones that fit nowhere listed |
 | `fss_uv_straighten` | per island the angle that gives it its smallest bounding box (for Free islands) |
 

@@ -250,6 +250,25 @@ struct Found {
     bool inside = false;
 };
 
+// What a placement costs (native UV packer Session 12). Square (texture sets, UV decision 81): the side of the smallest
+// square from the raster's origin that holds the layout, side = what is placed so far. Rectangle (bake masters, bake
+// panel decisions 37 and 49): its width x height, h and w = what is placed so far, no limit on the aspect.
+struct Extent {
+    bool rect = false;
+    int64_t side = 0, h = 0, w = 0;
+    // the cost of a layout that reaches row y_end and column x_end (cells, from the origin); never below the current
+    int64_t cost(int64_t y_end, int64_t x_end) const {
+        if (!rect) return std::max(std::max(y_end, x_end), side);
+        return std::max(y_end, h) * std::max(x_end, w);
+    }
+    int64_t current() const { return rect ? h * w : side; }
+    void grow(int64_t y_end, int64_t x_end) {
+        side = std::max(side, std::max(y_end, x_end));
+        h = std::max(h, y_end);
+        w = std::max(w, x_end);
+    }
+};
+
 // uv_fill.Grid
 struct Grid {
     int c = 0, b = 0;
@@ -362,8 +381,8 @@ struct Grid {
             }
     }
 
-    // The best position of a Shape (uv_fill.Grid.find)
-    Found find(const Shape &s, int64_t extent, int64_t start) const {
+    // The best position of a Shape (uv_fill.Grid.find): the lowest cost for the layout (Extent)
+    Found find(const Shape &s, const Extent &extent, int64_t start) const {
         Found best;
         int li = 0;
         while (LEVELS[li] != s.side) ++li;
@@ -373,8 +392,8 @@ struct Grid {
         for (int by = 0; by < b; ++by)
             for (int bx = 0; bx < b; ++bx)
                 if (sq_any[li][(size_t)by * b + bx]) {
-                    int64_t cost = std::max(std::max((int64_t)by * BLOCK - s.py + s.inner_h + p,
-                                                     (int64_t)bx * BLOCK - s.px + s.inner_w + p), extent);
+                    int64_t cost = extent.cost((int64_t)by * BLOCK - s.py + s.inner_h + p,
+                                               (int64_t)bx * BLOCK - s.px + s.inner_w + p);
                     hits.push_back({by, bx, cost, hole_count[(size_t)by * b + bx] == 0, by + bx});
                 }
         if (hits.empty()) return best;
@@ -413,7 +432,7 @@ struct Grid {
             int64_t lowest = INT64_MAX;
             std::vector<int64_t> grown(kept);
             for (size_t i = 0; i < kept; ++i) {
-                grown[i] = std::max(std::max(ys[i] + p + s.inner_h, xs[i] + p + s.inner_w), extent);
+                grown[i] = extent.cost(ys[i] + p + s.inner_h, xs[i] + p + s.inner_w);
                 lowest = std::min(lowest, grown[i]);
             }
             std::vector<size_t> m;
@@ -452,7 +471,7 @@ struct Grid {
                 best.ok = true; best.lowest = lowest; best.y = cands[j].y; best.x = cands[j].x;
                 best.inside = cands[j].inside; best.touch = cands[j].touch;
             }
-            if (lowest <= extent) break;
+            if (lowest <= extent.current()) break;
         }
         return best;
     }
@@ -519,19 +538,21 @@ FSS_UV_API int32_t fss_uv_place_once(const double *tri, const int64_t *start, in
                                      const int64_t *order, int64_t n_order, const uint8_t *turn_set,
                                      const double *base, double gap, double cell, const int32_t *reach,
                                      int64_t n_reach, int64_t grid_cells, const int64_t *fixed_ids, int64_t n_fixed,
-                                     int32_t *turns, double *offset) {
+                                     int32_t rect, int32_t *turns, double *offset) {
     (void)n;
     try {
         const std::vector<int> rv = reach_vec(reach, n_reach);
         const int64_t shift = std::max((int64_t)rv.size() - 1, (int64_t)rv[0]) + 1;
         const int64_t first = shift + (int64_t)std::ceil(0.5 * gap / cell);
         Grid grid(grid_cells);
-        int64_t extent = shift;
+        Extent extent;
+        extent.rect = rect != 0;
+        extent.grow(shift, shift);
         for (int64_t f = 0; f < n_fixed; ++f) {
             int64_t i = fixed_ids[f], y, x;
             Mask solid = footprint(tri + start[i] * 6, (size_t)(start[i + 1] - start[i]), cell, shift, y, x);
             paint_footprint(grid, solid, y, x);
-            extent = std::max(extent, std::min(std::max(y + solid.h, x + solid.w), (int64_t)grid.c));
+            extent.grow(std::min(y + solid.h, (int64_t)grid.c), std::min(x + solid.w, (int64_t)grid.c));
         }
         std::vector<double> local;
         for (int64_t oi = 0; oi < n_order; ++oi) {
@@ -562,7 +583,8 @@ FSS_UV_API int32_t fss_uv_place_once(const double *tri, const int64_t *start, in
                 }
             }
             if (!have) return 0;
-            extent = best_pos.lowest;
+            extent.grow(best_pos.y + best_shape.pad + best_shape.inner_h,
+                        best_pos.x + best_shape.pad + best_shape.inner_w);
             grid.paint(best_shape.solid, (int)(best_pos.y + best_shape.pad), (int)(best_pos.x + best_shape.pad));
             turns[i] = best_shape.turn;
             offset[i * 2] = (double)(best_pos.x + best_shape.pad - shift) * cell - best_shape.low_x;
@@ -588,6 +610,8 @@ FSS_UV_API int32_t fss_uv_repair(const double *tri, const int64_t *start, int64_
         const int64_t wall_x = shift + (int64_t)std::floor(lim_x / cell) + half;
         const int64_t wall_y = shift + (int64_t)std::floor(lim_y / cell) + half;
         const int64_t wall = std::max(wall_x, wall_y);
+        Extent at_wall;  // square: any place inside the walls costs the same
+        at_wall.grow(wall, wall);
         Grid grid(wall + shift + BLOCK);
         const int64_t cells = grid.c;
         {
@@ -661,7 +685,7 @@ FSS_UV_API int32_t fss_uv_repair(const double *tri, const int64_t *start, int64_
             for (int t = 0; t < turn_count(turn_set[i]); ++t) {
                 Shape shape;
                 make_shape(local.data(), k, base[i], EIGHTHS[t], cell, rv, shape);
-                Found pos = grid.find(shape, wall, first);
+                Found pos = grid.find(shape, at_wall, first);
                 if (!pos.ok) continue;
                 double low_x = (double)(pos.x + shape.pad - shift) * cell;
                 double low_y = (double)(pos.y + shape.pad - shift) * cell;
