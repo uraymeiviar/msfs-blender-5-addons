@@ -630,6 +630,8 @@ def lo_layout(key, mh, tri_src, pos, tris, cnm, D, s=None, seam=None, poly=None)
     s = dict(s or core.LAYOUT_LEGACY)
     if s.get('method') == 'OBJECT_UV':
         s = dict(core.LAYOUT_LEGACY, **{k: v for k, v in s.items() if k != 'method'})
+        if core.LAYOUT_RULE:  # step 7: the rectangles by the FSS packer (the shelf only for the tests' recorded values)
+            s.pop('packing', None)
     old = (R._index_entry(key) or {}).get('lo') or {}
     _img, mp, npz = core.master_paths(R.FOLDER, key, 'lo')
     lay = None
