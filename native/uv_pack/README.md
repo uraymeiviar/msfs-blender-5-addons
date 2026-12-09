@@ -51,3 +51,6 @@ Output: `fss_blender_tools/lib/uv_pack/windows-x64/fss_uv_pack.dll` (committed);
 - The turns of step c and the later steps (priority, aligned edges) change the layouts on purpose; the finish lines of
   the journal judge them, not the reference.
 - Raise `FSS_UV_PACK_VERSION` and `uv_fill.VERSION` together whenever an export changes.
+- The exports take no array lengths: they read one value per island from every per-island array. `uv_fill` checks
+  them before each call (`_per_island`: a single value is repeated, any other length refused); a short array makes the
+  library read past it, which crashes the process only when the read reaches unmapped memory (journal, Session 11).

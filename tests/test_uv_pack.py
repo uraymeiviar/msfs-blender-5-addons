@@ -1655,6 +1655,44 @@ def test_fill_directions():
           f"Free islands tilted by 30 degrees straightened; k {r['k']:.3f})")
 
 
+def test_fill_per_island_values():
+    """Native UV packer Session 11: the library reads one turn set, base angle and active flag per island. A single
+    value given for all (uv_fill.QUARTER, True) once reached the library as an array of one, and fss_uv_place_once read
+    past it (an access violation with 16,465 islands). A single value is now repeated, any other length refused."""
+    rng = np.random.default_rng(11)
+    n, gap = 600, 4.0
+    x, y = rng.uniform(0, 3000, (2, n))
+    a, b = rng.uniform(3, 60, (2, n))
+    tri = np.stack([np.stack([x, y], 1), np.stack([x + a, y], 1), np.stack([x + a * 0.3, y + b], 1)], 1)
+    isl = np.arange(n)
+    every = np.ones(n, bool)
+    full = np.full(n, uv_fill.QUARTER, np.uint8)
+    base = uv_fill.straighten(tri, isl, n, every)
+    assert np.array_equal(uv_fill.straighten(tri, isl, n, True), base)
+    one = uv_fill.place(tri, isl, n, every, uv_fill.QUARTER, gap, base=base, powers=(uv_fill.BOX_POWER,))
+    per = uv_fill.place(tri, isl, n, every, full, gap, base=base, powers=(uv_fill.BOX_POWER,))
+    assert one is not None and per is not None
+    for u, v in zip(one, per):
+        assert np.array_equal(u, v)
+    assert (per[0] % 2 == 0).all() and (per[0] != 0).any(), np.unique(per[0])  # quarter turns, some taken
+    limit = 1200.0
+    r_one = uv_fill.repair(tri, isl, n, True, uv_fill.QUARTER, gap, limit, base=base)
+    r_per = uv_fill.repair(tri, isl, n, every, full, gap, limit, base=base)
+    for u, v in zip(r_one, r_per):
+        assert np.array_equal(u, v)
+    assert r_per[0].any()
+    for bad in (full[:1], full[:-1], np.full(n + 1, uv_fill.QUARTER, np.uint8), full.reshape(-1, 1)):
+        for call in (lambda: uv_fill.place(tri, isl, n, every, bad, gap, powers=(uv_fill.BOX_POWER,)),
+                     lambda: uv_fill.repair(tri, isl, n, every, bad, gap, limit)):
+            try:
+                call()
+            except ValueError:
+                continue
+            raise AssertionError(f'turn sets of shape {bad.shape} for {n} islands accepted')
+    print(f"PASS: test_fill_per_island_values (one turn set, base or active flag for all equals a full array: "
+          f"place, repair, straighten on {n} islands; arrays of other lengths refused)")
+
+
 def test_fill_footprints():
     # the raster's promise: for random triangles, every point of a triangle lies in a cell of its spans
     rng = np.random.default_rng(3)
@@ -2563,6 +2601,7 @@ def main():
     test_island_list()
     test_island_override()
     test_layout_corner()
+    test_fill_per_island_values()
     test_fill_footprints()
     test_fill_native_matches_reference()
     test_refuses_without_library()

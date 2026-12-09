@@ -153,7 +153,16 @@ def rotated(P, base, eighths):
 
 
 def _per_island(values, n, dtype, default):
-    return np.full(n, default, dtype) if values is None else np.ascontiguousarray(values, dtype)
+    """n values for the library, which reads one per island: None gives the default for all, a single value is
+    repeated, any other length is refused (the library would read past the array: native UV packer Session 11)."""
+    if values is None:
+        return np.full(n, default, dtype)
+    a = np.asarray(values, dtype)
+    if a.ndim == 0:
+        return np.full(n, a, dtype)
+    if a.shape != (n,):
+        raise ValueError(f'one value per island expected ({n}), got shape {a.shape}')
+    return np.ascontiguousarray(a)
 
 
 def straighten(tri, tri_isl, n, active):
@@ -161,7 +170,7 @@ def straighten(tri, tri_isl, n, active):
     (decision 10: 36 steps of 10 degrees, refined), 0 when it is already smallest; for Free islands."""
     grouped, start_t, _lo, _hi, _area = _islands(tri, tri_isl, n)
     base = np.zeros(n, np.float64)
-    act = np.ascontiguousarray(active, np.uint8)
+    act = _per_island(active, n, np.uint8, 1)
     if _dll().fss_uv_straighten(_ptr(grouped), _ptr(start_t), n, _ptr(act), _ptr(base)) != 1:
         raise RuntimeError('fss_uv_straighten failed')
     return base
@@ -301,7 +310,7 @@ def repair(tri, tri_isl, n, active, turn_set, gap, limit, fixed=None, aside=None
     n_left = c_int64(0)
     lo_a = np.ascontiguousarray(lo, np.float64)
     fixed_a = fixed.astype(np.uint8)
-    active_a = np.ascontiguousarray(active, np.uint8)
+    active_a = _per_island(active, n, np.uint8, 1)
     rc = _dll().fss_uv_repair(_ptr(grouped), _ptr(start_t), n, _ptr(lo_a), _ptr(key), _ptr(inside_a), _ptr(fixed_a),
                               _ptr(active_a), _ptr(turn_set), _ptr(base), gap, cell, _ptr(reach), len(reach), half,
                               float(lim[0]), float(lim[1]), _ptr(moved_a), _ptr(turns_a), _ptr(offset_a), _ptr(left_a),
