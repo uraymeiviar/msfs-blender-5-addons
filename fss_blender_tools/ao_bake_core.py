@@ -287,10 +287,33 @@ def _shrink(T, f=1e-6):
     return c + (T - c) * (1.0 - f)
 
 
+def _rect_area(h):
+    """The area of the smallest rectangle around the convex polygon h (k, 2) (turned to its best angle: one side on
+    an edge of the hull); 0 for fewer than 3 points."""
+    if len(h) < 3:
+        return 0.0
+    e = np.roll(h, -1, axis=0) - h
+    ang = -np.arctan2(e[:, 1], e[:, 0])
+    c, s = np.cos(ang), np.sin(ang)
+    x = h[None, :, 0] * c[:, None] - h[None, :, 1] * s[:, None]
+    y = h[None, :, 0] * s[:, None] + h[None, :, 1] * c[:, None]
+    return float(((x.max(1) - x.min(1)) * (y.max(1) - y.min(1))).min())
+
+
 class Islands:
-    def __init__(self, pos, tris):
+    """The master's islands (Fold Unwrap): each triangle laid flat with its exact shape, hinged onto its neighbours.
+
+    Bake panel redesign journal, hand-off 1: shape_cut (decision 33) refuses a join that would leave the island's
+    triangles covering less than that share of their smallest enclosing rectangle (0: off); blocked (T, 3) bool, edge
+    (corner i, corner i + 1) of a triangle never joined across (decision 35: the artist's marked seams); poly (T,) the
+    polygon of each triangle, given: only triangles of one polygon join (Per Face, decision 30)."""
+
+    def __init__(self, pos, tris, shape_cut=0.0, blocked=None, poly=None):
         self.pos = pos
         self.tris = tris
+        self.shape_cut = float(shape_cut or 0.0)
+        self.blocked = None if blocked is None else np.asarray(blocked, bool).reshape(-1, 3)
+        self.poly = None if poly is None else np.asarray(poly)
         self.w = weld_ids(pos)
         self.wt = self.w[tris]
         T = len(tris)
@@ -317,6 +340,30 @@ class Islands:
             self.grid[t] = {}
             self._grid_add(t, t, self.C[t])
         self.rejected = dict(overlap=0, nonmanifold=0)
+        if self.shape_cut > 0:  # decision 33: each island's convex hull and triangle area
+            self.hull = {t: self.C[t].copy() for t in self.members}
+            self.isl_area = {t: float(self.area[t]) for t in self.members}
+            self.rejected['shape'] = 0
+        self.seam_pairs = {}
+        if self.blocked is not None:
+            self.rejected['seam'] = 0
+            self.rejected['seam_closed'] = 0
+            # each seam edge between two triangles, from both sides: (i, j, the other triangle, its corners of the
+            # same vertices), so a join that would close an island across it (a fan around the seam's end) is refused
+            for lst in self.edges.values():
+                if len(lst) != 2:
+                    continue
+                (t1, i1, j1), (t2, i2, j2) = lst
+                if self.degenerate[t1] or self.degenerate[t2] or not (self.blocked[t1, i1] or self.blocked[t2, i2]):
+                    continue
+                r2 = list(self.wt[t2])
+                r1 = list(self.wt[t1])
+                self.seam_pairs.setdefault(t1, []).append((i1, j1, t2, r2.index(self.wt[t1, i1]),
+                                                           r2.index(self.wt[t1, j1])))
+                self.seam_pairs.setdefault(t2, []).append((i2, j2, t1, r1.index(self.wt[t2, i2]),
+                                                           r1.index(self.wt[t2, j2])))
+        if self.poly is not None:
+            self.rejected['polygon'] = 0
 
     def _cells(self, q):
         lo = np.floor(q.min(axis=0) / self.cell).astype(int)
@@ -383,6 +430,25 @@ class Islands:
             if ov.any():
                 self.rejected['overlap'] += 1
                 return False
+        if self.seam_pairs:  # decision 35: no seam edge continuous inside an island (closed around the seam's end)
+            tol = 1e-6 * self.cell
+            for q, t in zip(new, mem2):
+                for (i, j, u, ui, uj) in self.seam_pairs.get(t, ()):
+                    if (self.island_of[u] == I1 and np.abs(q[i] - self.C[u, ui]).max() <= tol
+                            and np.abs(q[j] - self.C[u, uj]).max() <= tol):
+                        self.rejected['seam_closed'] += 1
+                        return False
+        if self.shape_cut > 0:  # decision 33: the joined island must cover shape_cut of its smallest rectangle
+            h2 = (self.hull[I2] - pa2) @ R.T + pa1
+            h = _hull(np.vstack([self.hull[I1], h2]))
+            area = self.isl_area[I1] + self.isl_area[I2]
+            box = _rect_area(h)
+            if box > 0 and area < self.shape_cut * box * (1 - 1e-9):
+                self.rejected['shape'] += 1
+                return False
+            self.hull[I1] = h
+            self.isl_area[I1] = area
+            del self.hull[I2], self.isl_area[I2]
         self.C[mem2] = new
         for t, q in zip(mem2, new):
             self.island_of[t] = I1
@@ -401,6 +467,12 @@ class Islands:
                 continue
             (t1, i1, j1), (t2, i2, j2) = lst
             if self.degenerate[t1] or self.degenerate[t2]:
+                continue
+            if self.blocked is not None and (self.blocked[t1, i1] or self.blocked[t2, i2]):
+                self.rejected['seam'] += 1  # decision 35: a marked seam is never joined across
+                continue
+            if self.poly is not None and self.poly[t1] != self.poly[t2]:
+                self.rejected['polygon'] += 1  # Per Face: triangles of one polygon only
                 continue
             f = self.fold(t1, i1, j1, t2, i2, j2)
             L = float(np.linalg.norm(self.pos[self.tris[t1, i1]] - self.pos[self.tris[t1, j1]]))
@@ -517,7 +589,8 @@ def _clip(poly, clip):
     return out
 
 
-def build_master(pos, tris, cn, density, gutter=2, order='fold', mirror_open=False, fold_split=None):
+def build_master(pos, tris, cn, density, gutter=2, order='fold', mirror_open=False, fold_split=None, shape_cut=0.0,
+                 seam=None, poly=None):
     """Returns a dict with the master layout: per triangle island id and master UV in px; core and skirt meshes.
 
     mirror_open (P15): a border edge without a 3D neighbour (open mesh border) gets the face itself mirrored across
@@ -525,12 +598,14 @@ def build_master(pos, tris, cn, density, gutter=2, order='fold', mirror_open=Fal
     fold_split (P18, degrees): islands grow ('growlen' only) across folds of at most this angle, so an edge whose
     faces differ by more is never joined inside an island; and a border edge whose nearest 3D neighbour lies across
     such a fold gets the face itself mirrored as its skirt piece (the copy's surface-aware read would skip the
-    neighbour's texels), as mirror_open does at open edges. Such an edge is also never counted as an inner edge."""
+    neighbour's texels), as mirror_open does at open edges. Such an edge is also never counted as an inner edge.
+    Bake panel redesign journal, hand-off 1: shape_cut, seam ((T, 3) bool, a marked seam, also never an inner edge) and
+    poly (Per Face) as Islands takes them."""
     if fold_split is not None:
         if order != 'growlen':
             raise ValueError('fold_split needs order growlen')
         order = f'growlen{float(fold_split)}'
-    isl = Islands(pos, tris).build(order)
+    isl = Islands(pos, tris, shape_cut=shape_cut, blocked=seam, poly=poly).build(order)
     T = len(tris)
     island = np.full(T, -1, dtype=np.int64)
     for r, i in isl.island_ids.items():
@@ -578,7 +653,7 @@ def build_master(pos, tris, cn, density, gutter=2, order='fold', mirror_open=Fal
     return _finish_master(isl, island, muv, rect, W, H, pos, tris, cn, density, gutter, mirror_open, fold_split)
 
 
-def master_from_layout(pos, tris, cn, lay, gutter=2, mirror_open=False, fold_split=None):
+def master_from_layout(pos, tris, cn, lay, gutter=2, mirror_open=False, fold_split=None, seam=None):
     """Auto-bake decision 114: the master of a stored layout (core._layout of its .ao.npz: islands, rectangles, master
     UVs, size, density) with its skirt built again (the skirt is not stored), for a mesh whose hash is the master's.
     No unwrap: the islands are the stored ones, whatever build_master would make of the mesh now."""
@@ -587,7 +662,8 @@ def master_from_layout(pos, tris, cn, lay, gutter=2, mirror_open=False, fold_spl
     rect = np.asarray(lay['rects'], dtype=np.int64).reshape(-1, 4)
     if len(island) != len(tris) or muv.shape != (len(tris), 3, 2):
         raise ValueError(f'the stored layout has {len(island)} triangles, the mesh {len(tris)}')
-    return _finish_master(Islands(pos, tris), island, muv, rect, int(lay['W']), int(lay['H']), pos, tris, cn,
+    return _finish_master(Islands(pos, tris, blocked=seam), island, muv, rect, int(lay['W']), int(lay['H']), pos,
+                          tris, cn,
                           float(lay['density']), gutter, mirror_open, fold_split)
 
 
@@ -598,7 +674,7 @@ def _finish_master(isl, island, muv, rect, W, H, pos, tris, cn, density, gutter,
     # border edges and the skirt
     skirt_pos, skirt_uv, skirt_n, skirt_isl, skirt_src = [], [], [], [], []
     band = gutter + 1.0
-    n_border = n_no_neighbour = n_mirrored = n_mirrored_fold = n_fold_inner = 0
+    n_border = n_no_neighbour = n_mirrored = n_mirrored_fold = n_fold_inner = n_seam_inner = 0
     for t in range(T):
         i = island[t]
         if i < 0:
@@ -617,6 +693,13 @@ def _finish_master(isl, island, muv, rect, W, H, pos, tris, cn, density, gutter,
                           > fold_split]
                 n_fold_inner += len(folded)
                 inner = [u for u in inner if u not in folded]
+            if isl.blocked is not None and inner:
+                # hand-off 1 (decision 35): a marked seam is never an inner edge, even where a closing fan made it
+                # continuous
+                cut = [u for u in inner if isl.blocked[t, ci]
+                       or isl.blocked[u, [e for e in lst if e[0] == u][0][1]]]
+                n_seam_inner += len(cut)
+                inner = [u for u in inner if u not in cut]
             if inner:
                 continue
             n_border += 1
@@ -683,7 +766,8 @@ def _finish_master(isl, island, muv, rect, W, H, pos, tris, cn, density, gutter,
                 skirt_n=np.array(skirt_n).reshape(-1, 3, 3), skirt_island=np.array(skirt_isl, dtype=np.int64),
                 skirt_src=np.array(skirt_src, dtype=np.int64),
                 n_border_edges=n_border, n_border_without_neighbour=n_no_neighbour, n_mirrored=n_mirrored,
-                n_mirrored_fold=n_mirrored_fold, n_fold_inner_cut=n_fold_inner, fold_split=fold_split,
+                n_mirrored_fold=n_mirrored_fold, n_fold_inner_cut=n_fold_inner, n_seam_inner_cut=n_seam_inner,
+                fold_split=fold_split,
                 rejected=isl.rejected,
                 n_join_candidates=len(getattr(isl, 'join_order', ())))
 
@@ -1973,6 +2057,13 @@ GUTTER = 2
 ORDER = 'growlen'
 MIRROR_OPEN = True  # P15
 FOLD_SPLIT = 30.0  # P18, degrees
+# bake panel redesign journal, hand-off 1: a master's layout settings (decisions 30, 33 to 38), recorded with it
+LAYOUT_METHODS = ('AUTO', 'PER_FACE', 'OBJECT_UV')  # Fold Unwrap, Per Face, Object UV (decisions 30, 34)
+SHAPE_CUT = 0.5  # decision 33: an island covers at least this share of its smallest rectangle (0: off)
+SPLIT_SEAMS = True  # decision 35: Fold Unwrap splits at the artist's marked seams
+DENSITY_MODES = ('PX_CM', 'TEXTURE')  # decision 38
+DENSITY_PX_CM = 81.92  # decision 38: 8,192 master pixels per metre of surface
+LAYOUT_RULE = True  # hand-off 1 (False: every new layout as before it, for the tests' recorded values: LAYOUT_LEGACY)
 SURFACE_DEG = 30.0  # the copy's surface-aware read
 SURFACE_COS = math.cos(math.radians(SURFACE_DEG))
 PADDING_FOLD_COS = SURFACE_COS  # decision 78: padding beyond a sharper fold continues its own face (copy_master)
@@ -2064,6 +2155,100 @@ def master_density(pos, tris, uv_px, factor=DENSITY_FACTOR):
     if not ok.any():
         return 0.0
     return factor * weighted_median(dens[ok], a3[ok])
+
+
+# a master without a recorded layout (baked before hand-off 1): Fold Unwrap at 30 degrees, no shape cut, no seams, 4 x
+# the texture's median density
+LAYOUT_LEGACY = dict(method='AUTO', fold_angle=FOLD_SPLIT, shape_cut=0.0, seams=False, density_mode='TEXTURE',
+                     density=DENSITY_FACTOR)
+LAYOUT_DEFAULT = dict(method='AUTO', fold_angle=FOLD_SPLIT, shape_cut=SHAPE_CUT, seams=SPLIT_SEAMS,
+                      density_mode='PX_CM', density=DENSITY_PX_CM, unit_scale=1.0)
+
+
+def recorded_layout(entry):
+    """The layout settings a master (its index entry, or an older layout's record) was built with; LAYOUT_LEGACY for one
+    baked before they were recorded."""
+    return dict((entry or {}).get('layout') or LAYOUT_LEGACY)
+
+
+def layout_key(s):
+    """Hand-off 1, step 6: what of the layout settings s makes the layout; two masters' layouts differ when their keys
+    do. Object UV: the method alone (its islands are the UVs, decision 107). Per Face: no shape cut or seams. px/cm:
+    the scene's unit scale too (the surface in metres). seam_hash (with seams): the marked seams' hash."""
+    if not s:
+        return None
+    m = s.get('method') or 'AUTO'
+    k = dict(method=m)
+    if m == 'OBJECT_UV':
+        return k
+    k['fold_angle'] = round(float(s.get('fold_angle', FOLD_SPLIT)), 6)
+    if m == 'AUTO':
+        k['shape_cut'] = round(float(s.get('shape_cut') or 0.0), 6)
+        k['seams'] = bool(s.get('seams'))
+        if k['seams']:
+            k['seam_hash'] = s.get('seam_hash')
+    mode = s.get('density_mode') or 'TEXTURE'
+    k['density_mode'] = mode
+    k['density'] = round(float(s.get('density', DENSITY_FACTOR)), 6)
+    if mode == 'PX_CM':
+        k['unit_scale'] = round(float(s.get('unit_scale') or 1.0), 9)
+    return k
+
+
+def layout_density(pos, tris, uv_px, s):
+    """Decision 38: the master density (px per unit of pos, world space) of the layout settings s: px/cm of the
+    surface (the scene's unit scale applied: a unit is unit_scale metres; needs no UVs), or x Texture (the factor times
+    the area-weighted median texel density of uv_px; 0 without UV area)."""
+    s = s or LAYOUT_LEGACY
+    if (s.get('density_mode') or 'TEXTURE') == 'PX_CM':
+        return float(s['density']) * 100.0 * float(s.get('unit_scale') or 1.0)
+    return master_density(pos, tris, uv_px, float(s.get('density', DENSITY_FACTOR)))
+
+
+def build_layout(pos, tris, cn, density, s, seam=None, poly=None):
+    """build_master with the layout settings s (Fold Unwrap or Per Face; Object UV is object_uv_layout): the fold
+    angle, and Fold Unwrap's shape cut and marked seams (seam: (T, 3) bool, used when s['seams']), or Per Face's
+    polygons (poly (T,)). The result carries s as m['layout']."""
+    s = dict(s or LAYOUT_LEGACY)
+    kw = dict(gutter=GUTTER, order=ORDER, mirror_open=MIRROR_OPEN, fold_split=float(s.get('fold_angle', FOLD_SPLIT)))
+    if s.get('method') == 'PER_FACE':
+        if poly is None:
+            raise ValueError('Per Face needs the polygons')
+        m = build_master(pos, tris, cn, density, poly=poly, **kw)
+    else:
+        m = build_master(pos, tris, cn, density, shape_cut=float(s.get('shape_cut') or 0.0),
+                         seam=seam if s.get('seams') else None, **kw)
+    m['layout'] = s
+    return m
+
+
+def rebuild_layout(pos, tris, cn, lay, s, seam=None):
+    """master_from_layout for a stored layout built with the settings s (its fold angle and seams for the skirt)."""
+    s = s or LAYOUT_LEGACY
+    m = master_from_layout(pos, tris, cn, lay, gutter=GUTTER, mirror_open=MIRROR_OPEN,
+                           fold_split=float(s.get('fold_angle', FOLD_SPLIT)),
+                           seam=seam if s.get('method', 'AUTO') == 'AUTO' and s.get('seams') else None)
+    m['layout'] = dict(s)
+    return m
+
+
+def tri_seams(ev, tri_src=None):
+    """(T, 3) bool: edge (corner i, corner i + 1) of each evaluated triangle (of tri_src) is a marked seam
+    (ev['seam_edges'] (E, 2): the vertices of the evaluated mesh's seam edges, evaluated_triangles). A triangle's edge
+    inside a polygon (a diagonal) is no mesh edge, so never a seam."""
+    tris = np.asarray(ev['tris'] if tri_src is None else ev['tris'][tri_src], np.int64)
+    se = ev.get('seam_edges')
+    if se is None or not len(se) or not len(tris):
+        return np.zeros((len(tris), 3), bool)
+    n = len(ev['co'])
+    se = np.sort(np.asarray(se, np.int64).reshape(-1, 2), axis=1)
+    b = np.roll(tris, -1, axis=1)
+    return np.isin(np.minimum(tris, b) * n + np.maximum(tris, b), se[:, 0] * n + se[:, 1])
+
+
+def seam_hash(seam):
+    """The marked seams of a master's triangles ((T, 3) bool), the first 16 hex digits of their SHA-1."""
+    return hashlib.sha1(np.packbits(np.asarray(seam, bool).ravel()).tobytes()).hexdigest()[:16]
 
 
 FILL = 2 * GUTTER + 4  # the nearest fill and the face map grow this many pixels inside each island's rectangle
@@ -3297,7 +3482,7 @@ def deformers(obj):
 def evaluated_triangles(obj, depsgraph, uv_names=()):
     """The object's evaluated mesh (modifiers applied, current pose) as loop triangles, in object space:
     dict(co (V,3), tris (T,3) vertex ids, loops (T,3), poly (T,), mat (T,) material index, cn (T,3,3) corner normals,
-    uv {name: (T,3,2)}, matrix (4,4) world). Leaves no datablock behind. Light-occlusion journal Session 63: for a
+    uv {name: (T,3,2)}, seam_edges (E,2) the vertices of its edges marked as seams, matrix (4,4) world). Leaves no datablock behind. Light-occlusion journal Session 63: for a
     bent object (deformers), also own_co (V0,3): its mesh's own vertex positions, unbent, which its mesh_hash reads."""
     own_co = None
     if deformers(obj):
@@ -3321,6 +3506,14 @@ def evaluated_triangles(obj, depsgraph, uv_names=()):
         me.loop_triangles.foreach_get('polygon_index', poly)
         mat = np.empty(nt, dtype=np.int64)
         me.loop_triangles.foreach_get('material_index', mat)
+        seam_edges = np.zeros((0, 2), np.int64)  # bake panel redesign hand-off 1: the marked seams (tri_seams)
+        if len(me.edges):
+            se = np.zeros(len(me.edges), dtype=bool)
+            me.edges.foreach_get('use_seam', se)
+            if se.any():
+                ev_ = np.empty(len(me.edges) * 2, dtype=np.int64)
+                me.edges.foreach_get('vertices', ev_)
+                seam_edges = ev_.reshape(-1, 2)[se]
         cn = np.empty(len(me.loops) * 3, dtype=np.float32)
         me.corner_normals.foreach_get('vector', cn)
         cn = cn.reshape(-1, 3)[loops].reshape(nt, 3, 3)
@@ -3335,7 +3528,7 @@ def evaluated_triangles(obj, depsgraph, uv_names=()):
     finally:
         ev.to_mesh_clear()
     out = dict(co=co.reshape(-1, 3).astype(np.float64), tris=verts.reshape(nt, 3), loops=loops.reshape(nt, 3),
-               poly=poly, mat=mat, cn=cn.astype(np.float64), uv=uvs,
+               poly=poly, mat=mat, cn=cn.astype(np.float64), uv=uvs, seam_edges=seam_edges,
                matrix=np.array(obj.matrix_world, dtype=np.float64))
     if own_co is not None:
         out['own_co'] = own_co

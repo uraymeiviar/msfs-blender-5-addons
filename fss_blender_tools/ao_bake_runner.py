@@ -766,13 +766,14 @@ def bake_item(item, coll):
     cnm = cn[tri_src]
     size = np.array([float(sizes[str(int(m))]) for m in ev['mat'][tri_src]])
     uvpx = ev['uv'][uv_name][tri_src] * size[:, None, None]
-    D = core.master_density(pos, tris, uvpx)
+    D = core.layout_density(pos, tris, uvpx, item_layout(item))  # hand-off 1: px/cm or x Texture (decision 38)
+    seam, poly = core.tri_seams(ev, tri_src), ev['poly'][tri_src]
     del ev, pos_w, cn
     if D <= 0:
         return dict(status='skipped', reason='no face with UV area')
     tb = time.time()
     # decision 81: the master's layout is kept while its mesh is unchanged (its density, whatever the UVs are now)
-    m, kept, old_entry = layout_for(item, mh, tri_src, pos, tris, cnm, D, uvpx)
+    m, kept, old_entry = layout_for(item, mh, tri_src, pos, tris, cnm, D, uvpx, seam=seam, poly=poly)
     if kept or m.get('object_uv'):
         D = m['density']
     m['corner_pairs'] = core.corner_pairs(m, pos, tris)  # decision 57
@@ -1137,7 +1138,7 @@ def bake_item(item, coll):
         if not kept:  # light-occlusion journal decision 57: the layers not baked now kept in an older layout
             older, moved = move_aside(item['key'], old_entry, {'ao'} | ({'curv'} if cm_now or keep_curv else set()))
             if moved:
-                log(f"  {item['name']}: a new layout (the mesh changed): {', '.join(moved)} kept in its older layout "
+                log(f"  {item['name']}: a new layout: {', '.join(moved)} kept in its older layout "
                     f"(Mesh Changed until baked again)")
         ts = time.time()
         files.finish(m, tri_src, meta)
@@ -1212,6 +1213,7 @@ def bake_item(item, coll):
                  mesh_hash=mh, topo_hash=th, mesh_hash_at_job=item.get('mesh_hash'),
                  surround_hash=item['surround_hash'],
                  density=float(D), W=int(W), H=int(H), tris=int(len(tri_src)), islands=int(m['n_islands']),
+                 layout=layout_record(m, kept, old_entry),  # hand-off 1, step 6
                  samples=int(samples), ao_distance=dist, method=core.METHOD,
                  uv=uv_name, occluders=[o['name'] for o in item['occluders']], mover=bool(item.get('mover')),
                  frame=item.get('frame'), baked_at=time.strftime('%Y-%m-%d %H:%M:%S'), schema=core.SCHEMA,
@@ -1239,6 +1241,14 @@ def bake_item(item, coll):
     if pose_note:
         res['note'] = pose_note
     return res
+
+
+def layout_record(m, kept, old):
+    """Hand-off 1, step 6: the layout settings an index entry records: a kept layout's as recorded (none for one built
+    before they were recorded: core.recorded_layout reads it as core.LAYOUT_LEGACY), a new layout's its own."""
+    if kept:
+        return dict(method='OBJECT_UV') if m.get('object_uv') else (old or {}).get('layout')
+    return m.get('layout')
 
 
 def _index_entry(key):
@@ -1334,25 +1344,44 @@ def kept_layout(key, mh, tri_src):
     return lay, old
 
 
-def layout_for(item, mh, tri_src, pos, tris, cnm, D, uvpx=None):
+def item_layout(item):
+    """Bake panel redesign hand-off 1: the layout settings the item is baked with (its Refresh's, item['layout']);
+    a job of an older add-on: the layout before them (core.LAYOUT_LEGACY)."""
+    s = dict(item.get('layout') or core.LAYOUT_LEGACY)
+    if item.get('master_layout') == 'OBJECT_UV':
+        s['method'] = 'OBJECT_UV'
+    return s
+
+
+def layout_for(item, mh, tri_src, pos, tris, cnm, D, uvpx=None, seam=None, poly=None):
     """Decision 81: (m, kept, old entry). While the mesh is unchanged the master keeps its layout, whatever the
     texture set's UVs or size are now: built again at its stored density (the skirt is not stored) and used when it
     equals the stored one; otherwise (no master, the mesh changed, or it cannot be built again: said in the log) a new
     layout at density D. Decision 107: an Object UV item's layout from uvpx (the texture set's pixels), kept when the
-    stored one is the same."""
+    stored one is the same. Bake panel redesign hand-off 1 (decision 36): a master whose recorded layout settings are
+    not the item's (core.layout_key: method, fold angle, shape cut, seams, density) gets a new layout with the item's;
+    seam (T, 3) the marked seams, poly (T,) the polygons of the triangles (Per Face). m['layout']: the settings of the
+    layout returned (recorded with the master)."""
     lay, old = kept_layout(item['key'], mh, tri_src)
-    if item.get('master_layout') == 'OBJECT_UV' and uvpx is not None:  # decision 107: the object's own UVs
+    s = item_layout(item)
+    if s['method'] == 'OBJECT_UV' and uvpx is not None:  # decision 107: the object's own UVs
         m = core.object_uv_layout(pos, tris, cnm, uvpx, gutter=core.GUTTER)
+        m['layout'] = dict(method='OBJECT_UV')
         if lay is not None and (lay.get('meta') or {}).get('object_uv') == m['object_uv'] and not core.same_layout(m, lay):
             return m, True, old
         log(f"  {item['name']}: Object UV layout, {m['n_islands']} UV islands at {core.OBJECT_UV_SCALE} x "
             f"{core.OBJECT_UV_SCALE} px per texel")
         return m, False, old
-    kw = dict(gutter=core.GUTTER, order=core.ORDER, mirror_open=core.MIRROR_OPEN, fold_split=core.FOLD_SPLIT)
+    if s['method'] == 'OBJECT_UV':  # no UVs given: Fold Unwrap
+        s['method'] = 'AUTO'
     if lay is not None and (lay.get('meta') or {}).get('object_uv'):  # decision 107: back to Auto Unwrap
         lay = None
+    if lay is not None and core.layout_key(core.recorded_layout(old)) != core.layout_key(s):
+        log(f"  {item['name']}: the layout settings changed ({layout_words(core.recorded_layout(old))} to "
+            f"{layout_words(s)}): a new layout")
+        lay = None
     if lay is not None:
-        m = core.build_master(pos, tris, cnm, float(lay['density']), **kw)
+        m = core.build_layout(pos, tris, cnm, float(lay['density']), s, seam=seam, poly=poly)
         why = core.same_layout(m, lay)
         if not why:
             if abs(float(lay['density']) - float(D)) > 1e-9 * max(float(D), 1.0):
@@ -1363,14 +1392,35 @@ def layout_for(item, mh, tri_src, pos, tris, cnm, D, uvpx=None):
         # version's islands, or rounding); the skirt is built again for the stored islands. A new layout here would
         # throw away the master's AO and its other channels.
         try:
-            m = core.master_from_layout(pos, tris, cnm, lay, gutter=core.GUTTER, mirror_open=core.MIRROR_OPEN,
-                                        fold_split=core.FOLD_SPLIT)
+            m = core.rebuild_layout(pos, tris, cnm, lay, s, seam=seam)
         except ValueError as exc:
             log(f"  {item['name']}: its layout could not be used ({exc}): a new layout")
         else:
             log(f"  {item['name']}: its stored layout kept (built again it would differ: {why})")
             return m, True, old
-    return core.build_master(pos, tris, cnm, D, **kw), False, old
+    m = core.build_layout(pos, tris, cnm, D, s, seam=seam, poly=poly)
+    rej = m.get('rejected') or {}
+    log(f"  {item['name']}: a new layout, {layout_words(s)}: {m['n_islands']} islands"
+        + ''.join(f", {rej[k]} {w}" for k, w in (('shape', 'joins refused by the shape cut'),
+                                                 ('seam', 'seam edges split')) if rej.get(k)))
+    return m, False, old
+
+
+def layout_words(s):
+    """The layout settings s in words, for the log."""
+    s = s or core.LAYOUT_LEGACY
+    meth = s.get('method') or 'AUTO'
+    if meth == 'OBJECT_UV':
+        return 'Object UV'
+    words = ['Per Face' if meth == 'PER_FACE' else 'Fold Unwrap', f"{float(s.get('fold_angle', 30.0)):g} degrees"]
+    if meth == 'AUTO':
+        words.append(f"shape cut {float(s.get('shape_cut') or 0.0):g}")
+        words.append('marked seams' if s.get('seams') else 'no seams')
+    if (s.get('density_mode') or 'TEXTURE') == 'PX_CM':
+        words.append(f"{float(s['density']):g} px/cm")
+    else:
+        words.append(f"{float(s.get('density', core.DENSITY_FACTOR)):g} x the texture")
+    return ', '.join(words)
 
 
 def write_curvature(item, m, pos, tris, cn, width):
@@ -1982,7 +2032,8 @@ def channel_item(item, coll, ao=False):
     tris, cnm = ev['tris'][tri_src], cn[tri_src]
     size = np.array([float(sizes[str(int(m_))]) for m_ in ev['mat'][tri_src]])
     uvpx = ev['uv'][uv_name][tri_src] * size[:, None, None]
-    D = core.master_density(pos, tris, uvpx)
+    D = core.layout_density(pos, tris, uvpx, item_layout(item))  # hand-off 1 (decision 38)
+    seam, poly = core.tri_seams(ev, tri_src), ev['poly'][tri_src]
     if D <= 0:
         return dict(status='skipped', reason='no face with UV area')
     # rule item 6: a shared mesh's channels from one copy (the bake's choice); its mesh must be the master's
@@ -2029,7 +2080,7 @@ def channel_item(item, coll, ao=False):
     kinds_of = {g: KINDS[g] + (core.CHANNEL_EXTRA.get(g, ()) if g in cv and len(np.atleast_1d(cv_vals[g])) == 4
                                else ()) for g in groups}
     tb = time.time()
-    m, kept, old = layout_for(item, mh, tri_src, pos, tris, cnm, D, uvpx)
+    m, kept, old = layout_for(item, mh, tri_src, pos, tris, cnm, D, uvpx, seam=seam, poly=poly)
     t_build = time.time() - tb
     W, H = m['W'], m['H']
     src = channel_source(src_obj, dg, tri_src)
@@ -2321,7 +2372,7 @@ def channel_item(item, coll, ao=False):
         if not kept:  # light-occlusion journal decision 57: the layers not baked now kept in an older layout
             older, moved = move_aside(key, old, set(groups))
             if moved:
-                log(f"  {item['name']}: a new layout (the mesh changed): {', '.join(moved)} kept in its older layout "
+                log(f"  {item['name']}: a new layout: {', '.join(moved)} kept in its older layout "
                     f"(Mesh Changed until baked again)")
             _remove_files(list(core.image_paths(FOLDER, key)) + list(core.image_paths(FOLDER, key, 'curv'))
                           + list(core.image_paths(FOLDER, key, 'ao.raw')) + [os.path.join(FOLDER, key + core.THUMB_EXT)]
@@ -2366,7 +2417,8 @@ def channel_item(item, coll, ao=False):
         entry = dict(key=key, kind=item['kind'], name=item['name'], object=obj.name, mesh=obj.data.name,
                      mesh_hash=mh, topo_hash=th, density=float(m['density']), W=int(W), H=int(H),
                      tris=int(len(tri_src)),
-                     islands=int(m['n_islands']), uv=uv_name, method=core.METHOD, schema=core.SCHEMA, baked_at=stamp)
+                     islands=int(m['n_islands']), uv=uv_name, method=core.METHOD, schema=core.SCHEMA, baked_at=stamp,
+                     layout=m.get('layout'))  # hand-off 1, step 6
     ch = dict(entry.get('channels') or {})
     for g in groups:
         if g == 'ao':

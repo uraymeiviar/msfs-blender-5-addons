@@ -151,12 +151,19 @@ def _swap(values):
 
 @contextlib.contextmanager
 def job_values(job):
-    """The job's values in place of the panel's, back when the block ends."""
+    """The job's values in place of the panel's, back when the block ends; with the scene's unit scale of the click
+    (hand-off 1: a master's layout in px/cm reads it)."""
     prev = _swap(job['values'])
+    units = bpy.context.scene.unit_settings
+    scale0, scale = units.scale_length, job.get('unit_scale', units.scale_length)
+    if scale != scale0:
+        units.scale_length = scale
     try:
         yield
     finally:
         _swap(prev)
+        if scale != scale0:
+            units.scale_length = scale0
 
 
 @contextlib.contextmanager
@@ -195,10 +202,12 @@ def job_selection(job, objs):
 
 
 def mesh_hash(obj, depsgraph):
-    """Decision 8: what tells a mesh changed since the click (the evaluated triangles, as Refresh hashes them)."""
+    """Decision 8: what tells a mesh changed since the click (the evaluated triangles, as Refresh hashes them), and
+    its marked seams (hand-off 1: the master's layout cuts its islands at them)."""
     if obj.type != 'MESH':
         return None
-    return core.mesh_hash(core.evaluated_triangles(obj, depsgraph))
+    ev = core.evaluated_triangles(obj, depsgraph)
+    return core.mesh_hash(ev) + ':' + core.seam_hash(core.tri_seams(ev))
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -234,7 +243,8 @@ def enqueue(context, kind, opts=None):
                objects=[dict(name=o.name, hash=mesh_hash(o, dg), result='', reason='') for o in objs],
                active=active.name if active is not None else '', frame=(context.scene.frame_current,
                                                                         context.scene.frame_subframe),
-               values=capture(context, objs, mats), state=PENDING, opts=dict(opts or {}), open=False,
+               values=capture(context, objs, mats), unit_scale=context.scene.unit_settings.scale_length,
+               state=PENDING, opts=dict(opts or {}), open=False,
                plan=None, finished=[], n_items=0, results=[], reports=[], lines=[], spent=0.0, progress=0.0,
                segments=0, done_units=0, apply_sets=None, created=time.time())
     Q['next_id'] += 1

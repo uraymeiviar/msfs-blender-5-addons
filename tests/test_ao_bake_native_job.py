@@ -224,7 +224,8 @@ def suite():
 
     # finish line 1 on the suite: FSS OptiX
     st_o, log_o, t_o, f_o = bake_all('optix')
-    results = st_o.get('results', [])
+    # a Flatten LO White record (light-occlusion journal decision 54) is a job item without rays and without a baker
+    results = [r for r in st_o.get('results', []) if not r.get('flatten_only')]
     entries = index_entries(WORK / 'bake_optix')
     by = sorted({r.get('baker') for r in results})
     curv_by = sorted({(e.get('curvature') or {}).get('baker') for e in entries.values()})

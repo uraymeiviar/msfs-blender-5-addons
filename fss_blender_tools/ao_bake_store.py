@@ -43,6 +43,7 @@ The hashes are computed by refresh(), never while a panel draws.
 
 import hashlib
 import json
+import math
 import os
 import subprocess
 import time
@@ -137,6 +138,37 @@ def master_files(folder, stem):
     library; not read any more, decision 6); its third file, <stem>.ao.map (schema 2), is in core.master_paths."""
     image, _mp, npz = core.master_paths(folder, stem)
     return image, npz
+
+
+def layout_settings(scene, method='AUTO'):
+    """Bake panel redesign hand-off 1 (decisions 30, 33 to 38): the master layout settings of the panel (Default
+    Settings, Advanced) for a master laid out by `method` (AUTO Fold Unwrap, PER_FACE, OBJECT_UV); with
+    core.LAYOUT_RULE off (the tests' recorded values), core.LAYOUT_LEGACY's."""
+    if not core.LAYOUT_RULE:
+        return dict(core.LAYOUT_LEGACY, method=method)
+    if method == 'OBJECT_UV':
+        return dict(method=method)
+    s = scene.fss_ao_bake
+    px_cm = s.density_mode == 'PX_CM'
+    # the panel's values are float32: rounded to 4 decimals (30.000001 degrees is 30)
+    return dict(method=method, fold_angle=round(math.degrees(float(s.fold_angle)), 4),
+                shape_cut=round(float(s.shape_cut), 4), seams=bool(s.split_seams), density_mode=s.density_mode,
+                density=round(float(s.density_px_cm if px_cm else s.density_factor), 4),
+                unit_scale=round(float(scene.unit_settings.scale_length), 6))
+
+
+def layout_changed(item, entry, folder):
+    """Hand-off 1, step 6 (decision 36): the master's layout was built with other settings than the panel's now (its
+    recorded ones, core.layout_key). Not stale: the master stays as it is and Apply uses it; its next bake lays it out
+    anew. A master recorded before the settings were (core.LAYOUT_LEGACY) on an Object UV item: told by its
+    surroundings key (decision 107), not here."""
+    if entry is None or not folder or not item.get('layout'):
+        return False
+    if not os.path.isfile(core.master_paths(folder, item['key'])[2]):  # no layout (.ao.npz)
+        return False
+    if entry.get('layout') is None and item['layout'].get('method') == 'OBJECT_UV':
+        return False
+    return core.layout_key(core.recorded_layout(entry)) != core.layout_key(item['layout'])
 
 
 def has_files(folder, stem):
@@ -1493,6 +1525,8 @@ def refresh(context, relink=True, instances=None, blend_copies=None):
         # UVs of those faces and the texture size, so a UV change makes it stale
         layout = 'AUTO'
         # decision 62: the first user's own sets, as before (other users' materials leave the master's key alone)
+        if scene.fss_ao_bake.master_layout == 'PER_FACE':  # hand-off 1: every polygon its own island
+            layout = 'PER_FACE'
         if scene.fss_ao_bake.master_layout == 'OBJECT_UV' and len({slots[m].name for m in set_mats}) == 1:
             layout = 'OBJECT_UV'
             sel_t = np.isin(ev['mat'], np.array(set_mats))
@@ -1502,13 +1536,16 @@ def refresh(context, relink=True, instances=None, blend_copies=None):
                 sur = _hash(dict(sur=sur, **lay_key))
             else:
                 sur = _hash(dict(key, **lay_key))
+        lay_s = layout_settings(scene, layout)  # hand-off 1: the layout settings, recorded with the master
+        if lay_s.get('method') == 'AUTO' and lay_s.get('seams'):  # its marked seams (a change: Layout Changed)
+            lay_s['seam_hash'] = core.seam_hash(core.tri_seams(ev, np.nonzero(np.isin(ev['mat'], set_mats))[0]))
         item = dict(key=stem, kind=kind, name=name, object=first.name, mesh=me.name, users=[o.name for o in objs],
                     uv=uv, mesh_hash=mh, topo_hash=th, tris_now=tris_now,
                     surround_hash=sur, occluders=occ, mover=mover, frame=frame,
                     skip_slots=skip, tex_size=tex, sets=sets, grade='MISSING', occluder_mode=mode, poses=frames,
                     pose_note=pose_note, posed=posed, copies=copies, combine=combine, ao_distance=dist,
                     falloff=falloff, falloff_curve=curve if falloff else None, against=against, pose_range=rng,
-                    master_layout=layout, channels_only=chan, pose_combine=pose_combine(first, scene),
+                    master_layout=layout, layout=lay_s, channels_only=chan, pose_combine=pose_combine(first, scene),
                     lo_poses=None if shared else lo_frames(first, mover))
         if all_tris is not None:  # light-occlusion journal decision 75
             item['all_tris'] = all_tris
@@ -1553,6 +1590,7 @@ def refresh(context, relink=True, instances=None, blend_copies=None):
     _state['lo_want'] = lo_want
     for stem, item in items.items():
         item['grade'] = grade(item, masters.get(stem), folder)
+        item['layout_changed'] = layout_changed(item, masters.get(stem), folder)  # hand-off 1
         item['cm_grade'] = curv_grade(item, masters.get(stem), folder, width)
         item['dn_grade'] = dn_grade(item, masters.get(stem), folder, dn_want)
         item['ch_grades'] = channel_grades(item, masters.get(stem), folder)
@@ -1672,6 +1710,11 @@ def channel_choice(stems, groups, selected):
     return out
 
 
+def layout_count():
+    """Hand-off 1: the masters shown as Layout Changed."""
+    return sum(1 for item in _state['items'].values() if item.get('layout_changed'))
+
+
 def dn_counts():
     c = {g: 0 for g in DN_GRADES}
     for item in _state['items'].values():
@@ -1755,6 +1798,7 @@ def regrade():
             elif 'instance' in entry:
                 item['baked_from'] = entry['instance']
         item['grade'] = grade(item, masters.get(stem), folder)
+        item['layout_changed'] = layout_changed(item, masters.get(stem), folder)  # hand-off 1
         item['cm_grade'] = curv_grade(item, masters.get(stem), folder, _state.get('curv_width', 0.0))
         item['dn_grade'] = dn_grade(item, masters.get(stem), folder, _state.get('dn_want'))
         item['ch_grades'] = channel_grades(item, masters.get(stem), folder)
@@ -1851,6 +1895,7 @@ def make_job(context, stems, test_delay_s=0.0, tile_px=0, test_tile_delay_s=0.0,
                         ao_distance=item['ao_distance'], falloff=item.get('falloff', 0),
                         falloff_curve=item.get('falloff_curve') or 'LINEAR',
                         master_layout=item.get('master_layout') or 'AUTO',
+                        layout=item.get('layout'),  # bake panel redesign hand-off 1
                         pose_combine=item.get('pose_combine') or 'AVERAGE')
         ao, cm, dn = (what or {}).get(stem, (True, bool(scene.fss_ao_bake.curvature), False))
         job_item.update(ao=bool(ao), cm=bool(cm), dn=bool(dn))

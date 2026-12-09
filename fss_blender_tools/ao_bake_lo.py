@@ -622,15 +622,19 @@ def native_scene(bk):
 # One master's LO and GI
 # ---------------------------------------------------------------------------------------------------------------------
 
-def lo_layout(key, mh, tri_src, pos, tris, cnm, D):
-    """The LO layout: kept while the mesh and the LO density are the stored layout's (built again at its density, or
-    the stored islands when that differs, as the AO's decisions 81 and 114); else a new one at density D (the AO
-    master's islands, build_master at the LO density). Returns (m, kept)."""
-    kw = dict(gutter=core.GUTTER, order=core.ORDER, mirror_open=core.MIRROR_OPEN, fold_split=core.FOLD_SPLIT)
+def lo_layout(key, mh, tri_src, pos, tris, cnm, D, s=None, seam=None, poly=None):
+    """The LO layout: kept while the mesh, the LO density and the layout settings (bake panel redesign hand-off 1) are
+    the stored layout's (built again at its density, or the stored islands when that differs, as the AO's decisions 81
+    and 114); else a new one at density D (the AO master's islands: core.build_layout with the AO master's settings s
+    at the LO density; an Object UV AO master's LO is laid out by Fold Unwrap). Returns (m, kept)."""
+    s = dict(s or core.LAYOUT_LEGACY)
+    if s.get('method') == 'OBJECT_UV':
+        s = dict(core.LAYOUT_LEGACY, **{k: v for k, v in s.items() if k != 'method'})
     old = (R._index_entry(key) or {}).get('lo') or {}
     _img, mp, npz = core.master_paths(R.FOLDER, key, 'lo')
     lay = None
     if (old.get('mesh_hash') == mh and abs(float(old.get('density') or 0.0) - D) <= 1e-9 * max(D, 1.0)
+            and core.layout_key(core.recorded_layout(old)) == core.layout_key(s)
             and os.path.isfile(mp) and os.path.isfile(npz)):
         try:
             with np.load(npz) as z:
@@ -640,15 +644,14 @@ def lo_layout(key, mh, tri_src, pos, tris, cnm, D):
         if lay is not None and not np.array_equal(np.asarray(lay['tri_src'], np.int64), np.asarray(tri_src, np.int64)):
             lay = None
     if lay is not None:
-        m = core.build_master(pos, tris, cnm, float(lay['density']), **kw)
+        m = core.build_layout(pos, tris, cnm, float(lay['density']), s, seam=seam, poly=poly)
         if not core.same_layout(m, lay):
             return m, True
         try:
-            return core.master_from_layout(pos, tris, cnm, lay, gutter=core.GUTTER, mirror_open=core.MIRROR_OPEN,
-                                           fold_split=core.FOLD_SPLIT), True
+            return core.rebuild_layout(pos, tris, cnm, lay, s, seam=seam), True
         except ValueError as exc:
             R.log(f'    the LO layout could not be used ({exc}): a new layout')
-    return core.build_master(pos, tris, cnm, D, **kw), False
+    return core.build_layout(pos, tris, cnm, D, s, seam=seam, poly=poly), False
 
 
 FLATTEN_WORDS = {'WHITE': 'White', 'MEAN': 'Mean', None: 'Off (as baked)'}  # decision 54, for the log
@@ -701,17 +704,20 @@ def lo_item(item):
     size = np.array([float(sizes[str(int(m_))]) for m_ in ev['mat'][tri_src]])
     uvpx = ev['uv'][uv_name][tri_src] * size[:, None, None]
     old = R._index_entry(key)
+    seam, poly = core.tri_seams(ev, tri_src), ev['poly'][tri_src]
     if old and old.get('mesh_hash') == mh and float(old.get('density') or 0) > 0:
         D_ao, d_from = float(old['density']), 'the AO master'
+        lay_s = core.recorded_layout(old)  # hand-off 1: the AO master's islands
     else:
-        D_ao, d_from = core.master_density(pos, tris, uvpx), 'the UVs (no AO master of this mesh)'
+        lay_s = R.item_layout(item)  # hand-off 1: the layout settings of a new AO master (decision 38's density)
+        D_ao, d_from = core.layout_density(pos, tris, uvpx, lay_s), 'the layout settings (no AO master of this mesh)'
     del ev, pos_w, cn
     if D_ao <= 0:
         return dict(status='skipped', reason='no face with UV area')
     frac = int(st['density'])
     D = D_ao / frac
     tb = time.time()
-    m, kept = lo_layout(key, mh, tri_src, pos, tris, cnm, D)
+    m, kept = lo_layout(key, mh, tri_src, pos, tris, cnm, D, lay_s, seam=seam, poly=poly)
     t_build = time.time() - tb
     W, H = int(m['W']), int(m['H'])
     lo_scene()
@@ -1044,6 +1050,7 @@ def lo_item(item):
                          map_differs_px=int(differs))
     entry['lo'] = dict(W=W, H=H, density=float(D), ao_density=float(D_ao), fraction=frac, mesh_hash=mh,
                        tris=int(len(tri_src)), islands=int(m['n_islands']), layers=layers,
+                       layout=(old.get('lo') or {}).get('layout') if kept and old else m.get('layout'),  # hand-off 1
                        times=dict(build_s=round(t_build, 3), bake_s=round(times['bake'], 3),
                                   **(dict(trace_s=round(times['trace'], 3), native_scene_s=round(times['scene'], 3),
                                           target_s=round(times['target'], 3)) if bk is not None else {}),
