@@ -167,6 +167,11 @@ for name in ADDONS:
     addon_utils.enable(name, default_set=True)
     assert Path(sys.modules[name].__file__).resolve().is_relative_to(REPO_ROOT), sys.modules[name].__file__
 
+# bake panel redesign hand-off 1: this suite's and its importers' recorded values (the reference files, master sizes,
+# island counts) were made with the master layout before it (Fold Unwrap at 30 degrees, no shape cut, no seams, 4 x the
+# texture's density): they run under that rule; the new one is tested in tests/test_master_layout.py
+core.LAYOUT_RULE = False
+
 sys.path.insert(0, str(REPO_ROOT / 'tests'))
 from ao_native_reference import Reference  # noqa: E402  (decision 6: the Python code's values, recorded)
 
@@ -3886,11 +3891,14 @@ def test_unavailable():
                 raise AssertionError('Refresh ran')
             except RuntimeError as exc:
                 refused = str(exc)
-            assert f'AO Bake not available: {why}' in refused, refused
+            # Blender cuts a poll message off at a fixed length: a long path in `why` (a git worktree's) ends cut
+            msg = f'AO Bake not available: {why}'
+            tail = refused.split('.poll() ', 1)[-1]
+            assert msg in refused or (len(tail) >= 100 and msg.startswith(tail)), refused
             # a job started anyway fails in the second Blender, the reason in the log and the status
             reports = []
             op = SimpleNamespace(scope='SELECTED', hidden=True, wait=True, test_delay=0.0, tile=0, test_tile_delay=0.0,
-                                 then_apply=False,
+                                 then_apply=False, blend=False,  # blend: the operator's Blend Run (a26174c)
                                  report=lambda kind, msg: reports.append(msg))
             op._plan = lambda context: ao_bake.FSS_OT_AOBakeStart._plan(op, context)
             op._launch = lambda context, plan: ao_bake.FSS_OT_AOBakeStart._launch(op, context, plan)

@@ -41,6 +41,7 @@ file opens and after a bake.
 
 import fnmatch
 import json
+import math
 import os
 import time
 
@@ -285,14 +286,44 @@ class FSS_AOBakeSettings(bpy.types.PropertyGroup):
                 "distance: half)"),
                ('ROOT', "Root", "Stays strong far out, then drops near the distance: darker AO (half the "
                 "distance: 0.71)")])
-    master_layout: bpy.props.EnumProperty(  # decision 107
-        name="Master Layout", default='AUTO',
-        description="How the master's islands are laid out",
-        items=[('AUTO', "Auto Unwrap", "The master's own unwrap at 4 x the texture's median texel density: a UV "
-                "change needs only Apply"),
+    master_layout: bpy.props.EnumProperty(  # decision 107; bake panel redesign decisions 30, 34
+        name="Master UV Layout", default='AUTO',
+        description="How a new master's islands are laid out. Changing it leaves the masters as they are (shown "
+        "as Layout Changed after a Refresh); their next bake lays them out anew",
+        items=[('AUTO', "Fold Unwrap", "The master's own unwrap: islands grow across folds up to the Fold Angle, "
+                "every face laid flat with its exact shape (no stretch). A UV change of the texture needs only Apply"),
+               ('PER_FACE', "Per Face", "Every face its own island, laid flat with its exact shape: the smallest "
+                "master, with the most island borders"),
                ('OBJECT_UV', "Object UV", "The object's own UV map at 4 x 4 master pixels per texel; Apply averages "
-                "each texel's block. Objects whose baked faces use one texture set only (others stay on Auto "
+                "each texel's block. Objects whose baked faces use one texture set only (others stay on Fold "
                 "Unwrap). A UV or texture size change needs a re-bake")])
+    # bake panel redesign hand-off 1 (decisions 33 to 38): the layout of a new master
+    fold_angle: bpy.props.FloatProperty(
+        name="Fold Angle", default=math.radians(30.0), min=0.0, max=math.pi, subtype='ANGLE', precision=1,
+        description="Fold Unwrap and Per Face: an island grows across a fold between two faces up to this angle. "
+        "Smaller: more, flatter islands")
+    shape_cut: bpy.props.FloatProperty(
+        name="Shape Cut", default=0.5, min=0.0, max=1.0, precision=2,
+        description="Fold Unwrap: an island takes a face only while its faces cover at least this share of the "
+        "smallest rectangle around it, so long bent strips are cut into compact islands and the master gets "
+        "smaller. 0: off")
+    split_seams: bpy.props.BoolProperty(
+        name="Split at Marked Seams", default=True,
+        description="Fold Unwrap: the master's islands also split at the edges marked as seams, where a join in "
+        "the texture is expected. The master's own cuts (folds, overlaps, the shape cut) come on top")
+    density_mode: bpy.props.EnumProperty(
+        name="Master Density", default='PX_CM',
+        description="How many master pixels a new master gets",
+        items=[('PX_CM', "px/cm", "Pixels per centimetre of surface, the same on every object whatever its UVs"),
+               ('TEXTURE', "x Texture", "A multiple of the object's texture density (the median over its faces)")])
+    density_px_cm: bpy.props.FloatProperty(
+        name="px/cm", default=81.92, min=0.01, soft_min=1.0, soft_max=400.0, precision=2,
+        description="Master pixels per centimetre of surface (81.92: 8,192 per metre, a pixel 0.12 mm). Twice the "
+        "value: four times the pixels, the bake and Apply take about that much longer")
+    density_factor: bpy.props.FloatProperty(
+        name="x Texture", default=4.0, min=0.01, soft_min=0.5, soft_max=16.0, precision=2,
+        description="Master pixels per texture pixel (each way), from the object's median texel density. Twice the "
+        "value: four times the pixels")
     bake_ao: bpy.props.BoolProperty(
         name="AO Bake Selected", default=True,
         description="Run bakes the AO masters of the selected objects (Baker); with CM also ticked, each object's "
@@ -1167,6 +1198,7 @@ class FSS_AOBakeState(bpy.types.PropertyGroup):
     mesh: bpy.props.IntProperty()
     missing: bpy.props.IntProperty()
     excluded: bpy.props.IntProperty()
+    layout_changed: bpy.props.IntProperty()  # bake panel redesign hand-off 1: laid out with other settings
     index_masters: bpy.props.IntProperty()
     cm_up_to_date: bpy.props.IntProperty()  # decision 55: the curvature masters' state
     cm_width: bpy.props.IntProperty()
@@ -1224,6 +1256,7 @@ def sync_state(context):
     st.refreshed = store._state['refreshed'] is not None
     st.up_to_date, st.surroundings, st.shape, st.mesh, st.missing, st.excluded = (
         c['UP_TO_DATE'], c['SURROUNDINGS'], c['SHAPE'], c['MESH'], c['MISSING'], c['EXCLUDED'])
+    st.layout_changed = store.layout_count()  # hand-off 1
     cc = store.curv_counts()
     st.cm_up_to_date, st.cm_width, st.cm_missing, st.cm_needs_ao = (
         cc['UP_TO_DATE'], cc['WIDTH'], cc['MISSING'], cc['NEEDS_AO'])
@@ -3692,6 +3725,10 @@ def _draw_masters(layout, context, s, st):
             r = grid.row()
             r.label(text=label)
             r.label(text=str(value))
+        if st.layout_changed:  # hand-off 1 (decision 36): not stale, laid out anew by their next bake
+            r = grid.row()
+            r.label(text='Layout changed')
+            r.label(text=str(st.layout_changed))
         parts = [f'{st.cm_up_to_date} up to date'] + [
             f'{v} {t}' for v, t in ((st.cm_width, 'other width'), (st.cm_missing, 'missing'),
                                     (st.cm_needs_ao, 'need AO')) if v]
@@ -3734,6 +3771,14 @@ def _draw_bake(layout, context, s):
     row.active = s.falloff
     row.prop(s, 'falloff_curve')
     col.prop(s, 'master_layout')  # decision 107
+    if s.master_layout != 'OBJECT_UV':  # bake panel redesign hand-off 1, step 5
+        col.prop(s, 'fold_angle')
+        if s.master_layout == 'AUTO':
+            col.prop(s, 'shape_cut')
+            col.prop(s, 'split_seams')
+        row = col.row(align=True)
+        row.prop(s, 'density_mode', text='')
+        row.prop(s, 'density_px_cm' if s.density_mode == 'PX_CM' else 'density_factor', text='')
     col.separator()
     row = col.row(align=True)  # OptiX baker decisions 22, 24
     row.label(text='Baker')
