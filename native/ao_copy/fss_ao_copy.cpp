@@ -150,6 +150,19 @@ inline bool covers(const Tri &t, int64_t a, int64_t b, double rx, double ry, int
     return b0 >= -RASTER_EPS && b1 >= -RASTER_EPS && b2 >= -RASTER_EPS;
 }
 
+// Hand-off B: whether pixel (y, x) lies in one of the runs a..b (island, y, x0, x1; sorted by y, x0)
+inline bool in_runs(const int32_t *runs, int64_t a, int64_t b, int64_t y, int64_t x) {
+    int64_t lo = a, hi = b;  // the first run after (y, x): y greater, or y equal and x0 greater
+    while (lo < hi) {
+        const int64_t mid = (lo + hi) / 2;
+        const int32_t *r = runs + 4 * mid;
+        if ((int64_t)r[1] < y || ((int64_t)r[1] == y && (int64_t)r[2] <= x)) lo = mid + 1; else hi = mid;
+    }
+    if (lo == a) return false;
+    const int32_t *r = runs + 4 * (lo - 1);
+    return (int64_t)r[1] == y && x >= (int64_t)r[2] && x < (int64_t)r[3];
+}
+
 // The master's reads
 struct Master {
     const fss_ao_master *m;
@@ -221,7 +234,11 @@ struct Master {
         int64_t yi = clip64(to_i64(std::floor(my)), 0, m->H - 1);
         int64_t isl = m->island[t];
         bool ok = false;
-        if (isl >= 0 && isl < m->n_rects) {
+        if (m->runs) {  // hand-off B: inside its island's territory
+            if (isl >= 0 && isl < m->n_run_islands)
+                ok = in_runs(m->runs, m->run_start[isl], m->run_start[isl + 1], yi, xi) &&
+                     (m->code[at(yi, xi)] & 1) != 0;
+        } else if (isl >= 0 && isl < m->n_rects) {
             const int64_t *r = m->rects + 4 * isl;
             ok = xi >= r[0] && xi < r[0] + r[2] && yi >= r[1] && yi < r[1] + r[3] && (m->code[at(yi, xi)] & 1) != 0;
         }
@@ -243,6 +260,7 @@ struct Master {
 bool master_ok(const fss_ao_master *m) {
     if (!m || !m->image || !m->code || !m->muv || !m->island || !m->rects || !m->tri_normal) return false;
     if (m->W <= 0 || m->H <= 0 || m->n_tris < 0 || m->n_rects < 0) return false;
+    if (m->runs && (!m->run_start || m->n_run_islands < 0)) return false;
     if (m->tile > 0 && ((m->tile & (m->tile - 1)) != 0 || m->tiles_x * m->tile < m->W)) return false;
     return true;
 }

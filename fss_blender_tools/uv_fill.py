@@ -184,6 +184,15 @@ def cell_size(side, gap):
     return gap / math.ceil(gap / cell) if cell < gap else cell
 
 
+def whole_cell(cell, side):
+    """place(whole=True): the cell rounded to a whole number of pixels, at least 1 and coarse enough for MAX_CELLS
+    cells over the side."""
+    c = max(1, int(round(cell)))
+    if c * MAX_CELLS < side:
+        c = int(math.ceil(side / MAX_CELLS))
+    return float(c)
+
+
 def _islands(tri, tri_isl, n):
     """The triangles grouped per island (contiguous, for the library), where each island's start, and per island
     the low and high corner of its box and its area."""
@@ -220,7 +229,7 @@ def _place_once(grouped, start_t, lo, order, turn_set, base, gap, cell, side, fi
     return (turns, offset) if rc == 1 else None
 
 
-def place(tri, tri_isl, n, active, turn_set, gap, fixed=None, base=None, powers=ORDERS, rect=False):
+def place(tri, tri_isl, n, active, turn_set, gap, fixed=None, base=None, powers=ORDERS, rect=False, whole=False):
     """Place the active islands of triangles `tri` (m, 3, 2, in pixels), each turned by its base angle (radians, None:
     0) and then as its turn set allows (UPRIGHT, FLIP, QUARTER, EIGHTH per island). fixed: islands that stay where they
     are (pinned); the others go around them. The islands are placed once per order of powers (BOX_POWER) and the
@@ -228,7 +237,9 @@ def place(tri, tri_isl, n, active, turn_set, gap, fixed=None, base=None, powers=
     decision 81); True: the smallest width x height, whatever its aspect (bake masters, bake panel decisions 37 and 49),
     each island going where the layout's box grows least. Returns (turns per island in eighths, origin per island:
     the point subtracted before turning, offset per island: the point added after turning), or None when no raster
-    could hold them. apply takes these with the same base."""
+    could hold them. apply takes these with the same base. whole (bake panel journal, hand-off B): the raster's cells
+    are a whole number of pixels, so every island's turned box has its low corner on a whole pixel (offset plus the
+    turned island's low corner relative to its origin is a whole number)."""
     grouped, start_t, lo, hi, area = _islands(tri, tri_isl, n)
     turn_set = _per_island(turn_set, n, np.uint8, UPRIGHT)
     base = _per_island(base, n, np.float64, 0.0)
@@ -252,6 +263,8 @@ def place(tri, tri_isl, n, active, turn_set, gap, fixed=None, base=None, powers=
             side = max(side, float(hi[fixed_ids].max()) + 2.0 * gap + needed)
         for _attempt in range(3):
             cell = max(cell, side / MAX_CELLS)
+            if whole:
+                cell = whole_cell(cell, side)
             result = _place_once(grouped, start_t, lo, order, turn_set, base, gap, cell, side, fixed_ids, rect)
             if result is not None:
                 turns = np.zeros(n, np.int64)

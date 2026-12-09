@@ -218,6 +218,7 @@ struct Raster {
 // pend all -1 (left so). jobs of ROWS rows; tid takes jobs tid, tid + nt, ...
 struct Dilation {
     int64_t ew = 0, eh = 0, jobs = 0, iterations = 0;
+    bool same = false;  // hand-off B (runs): a pixel takes an owner only from a neighbour of its own territory
     const int32_t *rid = nullptr;
     int32_t *own = nullptr, *pend = nullptr;
     std::vector<std::vector<int32_t>> cur, nxt;  // per job: its pixels that grew in the step before / in this step
@@ -239,13 +240,15 @@ struct Dilation {
         grown.assign((size_t)(iterations + 1) * (size_t)nt, 0);
     }
 
-    // the first neighbour in dilate_ids' order with an owner, or -1
+    // the first neighbour in dilate_ids' order with an owner (with same: of the pixel's own territory), or -1
     inline int32_t taker(int64_t y, int64_t x) const {
         static const int64_t DY[8] = {0, 0, 1, -1, 1, 1, -1, -1};
         static const int64_t DX[8] = {1, -1, 0, 0, 1, -1, 1, -1};
+        const int32_t mine = rid[y * ew + x];
         for (int d = 0; d < 8; d++) {
             const int64_t yy = y + DY[d], xx = x + DX[d];
             if (yy < 0 || yy >= eh || xx < 0 || xx >= ew) continue;
+            if (same && rid[yy * ew + xx] != mine) continue;
             const int32_t v = own[yy * ew + xx];
             if (v >= 0) return v;
         }
@@ -326,7 +329,7 @@ FSS_AO_COPY_API int32_t fss_ao_compose_block(const fss_ao_compose_layout *L, con
                                              uint8_t *out_filled, int32_t *out_face, int32_t *out_code,
                                              int64_t out_stride, int64_t *counts) {
     if (!L || !counts || threads < 1 || threads > 1024 || ew < 0 || eh < 0 || w < 0 || h < 0 || L->fill < 0 ||
-        L->fill > MAX_FILL || L->n_rects < 0 || L->n_core < 0 || L->n_skirt < 0 || L->n_corner < 0)
+        L->fill > MAX_FILL || L->n_rects < 0 || L->n_core < 0 || L->n_skirt < 0 || L->n_corner < 0 || L->n_runs < 0)
         return FSS_AO_COPY_E_ARGS;
     for (int k = 0; k < 4; k++) counts[k] = 0;
     if (w == 0 || h == 0) return FSS_AO_COPY_OK;
@@ -335,7 +338,8 @@ FSS_AO_COPY_API int32_t fss_ao_compose_block(const fss_ao_compose_layout *L, con
     if (wx < 0 || wy < 0 || wx + w > ew || wy + h > eh || !values || !baked || !out_values || out_stride < w ||
         values_stride < ew || baked_stride < ew || ew * eh > (int64_t)INT32_MAX ||
         (L->n_rects && !L->rects) || (L->n_core && (!L->core_uv || !L->core_face)) ||
-        (L->n_skirt && (!L->skirt_uv || !L->skirt_face)) || (L->n_corner && !L->corner))
+        (L->n_skirt && (!L->skirt_uv || !L->skirt_face)) || (L->n_corner && !L->corner) ||
+        (L->n_runs && (!L->runs || (L->n_skirt && !L->skirt_island))))
         return FSS_AO_COPY_E_ARGS;
     try {
         const int64_t N = ew * eh;
@@ -384,15 +388,33 @@ FSS_AO_COPY_API int32_t fss_ao_compose_block(const fss_ao_compose_layout *L, con
             int64_t i, x0, y0, x1, y1;
         };
         std::vector<Rect> rects;
-        for (int64_t i = 0; i < L->n_rects; i++) {
-            const int64_t *r = L->rects + 4 * i;
-            const int64_t ax0 = std::max(r[0], ex0), ay0 = std::max(r[1], ey0);
-            const int64_t ax1 = std::min(r[0] + r[2], ex0 + ew), ay1 = std::min(r[1] + r[3], ey0 + eh);
-            if (ax1 > ax0 && ay1 > ay0) rects.push_back(Rect{i, ax0 - ex0, ay0 - ey0, ax1 - ex0, ay1 - ey0});
+        const bool by_runs = L->n_runs > 0;  // hand-off B: the islands' territories, each run a rectangle 1 px high
+        if (by_runs) {
+            const int32_t *R = L->runs;
+            int64_t lo = 0, hi = L->n_runs;  // the first run at row ey0 or above (sorted by y)
+            while (lo < hi) {
+                const int64_t mid = (lo + hi) / 2;
+                if ((int64_t)R[4 * mid + 1] < ey0) lo = mid + 1; else hi = mid;
+            }
+            for (int64_t k = lo; k < L->n_runs && (int64_t)R[4 * k + 1] < ey0 + eh; k++) {
+                const int32_t *r = R + 4 * k;
+                const int64_t ax0 = std::max<int64_t>(r[2], ex0), ax1 = std::min<int64_t>(r[3], ex0 + ew);
+                if (ax1 > ax0) rects.push_back(Rect{(int64_t)r[0], ax0 - ex0, r[1] - ey0, ax1 - ex0, r[1] - ey0 + 1});
+            }
+        } else {
+            for (int64_t i = 0; i < L->n_rects; i++) {
+                const int64_t *r = L->rects + 4 * i;
+                const int64_t ax0 = std::max(r[0], ex0), ay0 = std::max(r[1], ey0);
+                const int64_t ax1 = std::min(r[0] + r[2], ex0 + ew), ay1 = std::min(r[1] + r[3], ey0 + eh);
+                if (ax1 > ax0 && ay1 > ay0) rects.push_back(Rect{i, ax0 - ex0, ay0 - ey0, ax1 - ex0, ay1 - ey0});
+            }
         }
         Raster core, skirt;
         core.build(L->core_uv, L->core_face, L->n_core, ex0, ey0, ew, eh, jobs);
-        skirt.build(L->skirt_uv, L->skirt_face, L->n_skirt, ex0, ey0, ew, eh, jobs);
+        // with runs the skirt's raster holds the skirt triangle (its face and island looked up)
+        std::vector<int64_t> skirt_index(by_runs ? (size_t)L->n_skirt : 0);
+        for (size_t t = 0; t < skirt_index.size(); t++) skirt_index[t] = (int64_t)t;
+        skirt.build(L->skirt_uv, by_runs ? skirt_index.data() : L->skirt_face, L->n_skirt, ex0, ey0, ew, eh, jobs);
         // not initialized here: the team's first step sets rid, own and pend, the raster face and sk, row by row
         Buffer<int32_t> rid(N), own(N), pend(N), face(N), sk(L->n_skirt ? N : 1);
         Buffer<uint8_t> filled(w * h);
@@ -403,6 +425,7 @@ FSS_AO_COPY_API int32_t fss_ao_compose_block(const fss_ao_compose_layout *L, con
         Dilation d1, d2;
         d1.setup(ew, eh, jobs, L->fill, rid.data(), own.data(), pend.data(), want, &failed);
         d2.setup(ew, eh, jobs, L->fill, rid.data(), own.data(), pend.data(), want, &failed);
+        d1.same = d2.same = by_runs;
         run_team(want, barrier, [&](int64_t tid, int64_t nt) {
             // the rectangle id of each pixel; the baked pixels' indices
             for (int64_t j = tid; j < jobs; j += nt) {
@@ -450,8 +473,18 @@ FSS_AO_COPY_API int32_t fss_ao_compose_block(const fss_ao_compose_layout *L, con
                 core.draw(j, b0, b1, ex0, ey0, ew, face.data());
                 if (L->n_skirt) {
                     skirt.draw(j, b0, b1, ex0, ey0, ew, sk.data());
-                    for (int64_t i = b0 * ew; i < b1 * ew; i++)
-                        if (face[(size_t)i] < 0 && sk[(size_t)i] >= 0 && rid[(size_t)i] >= 0) face[(size_t)i] = sk[(size_t)i];
+                    if (by_runs) {  // a skirt triangle's face only in its own island's territory
+                        for (int64_t i = b0 * ew; i < b1 * ew; i++) {
+                            const int32_t s = sk[(size_t)i];
+                            if (face[(size_t)i] < 0 && s >= 0 && rid[(size_t)i] >= 0 &&
+                                L->skirt_island[s] == (int64_t)rid[(size_t)i])
+                                face[(size_t)i] = (int32_t)L->skirt_face[s];
+                        }
+                    } else {
+                        for (int64_t i = b0 * ew; i < b1 * ew; i++)
+                            if (face[(size_t)i] < 0 && sk[(size_t)i] >= 0 && rid[(size_t)i] >= 0)
+                                face[(size_t)i] = sk[(size_t)i];
+                    }
                 }
                 for (int64_t i = b0 * ew; i < b1 * ew; i++) own[(size_t)i] = face[(size_t)i] >= 0 ? (int32_t)i : -1;
             }
@@ -468,7 +501,9 @@ FSS_AO_COPY_API int32_t fss_ao_compose_block(const fss_ao_compose_layout *L, con
                     for (int64_t x = wx; x < wx + w; x++) {
                         const int64_t i = y * ew + x;
                         int32_t f = face[(size_t)i];
-                        if (f < 0 && own[(size_t)i] >= 0) f = face[(size_t)own[(size_t)i]];
+                        const int32_t g = own[(size_t)i];
+                        // with runs a face grown only from the pixel's own territory (as the nearest fill)
+                        if (f < 0 && g >= 0 && (!by_runs || rid[(size_t)g] == rid[(size_t)i])) f = face[(size_t)g];
                         const int64_t o = (y - wy) * out_stride + (x - wx);
                         if (out_face) out_face[o] = f;
                         if (out_filled) out_filled[o] = of[x - wx];

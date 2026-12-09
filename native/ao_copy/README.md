@@ -26,7 +26,11 @@ also does the Bake Preview's passes over every texel (the images' scale and RGBA
 owner bits; performance-pass journal). Since interface version 13 the copy fills every texel a face touches
 (auto-bake decision 118, the rule's `touch`): a texel whose centre no face covers is padding step 1 with the value of
 the touching face nearest its centre, the padding grows from it too, and `fss_ao_copy_run`'s padding steps are
-priority keys between masters. Each part was bit-identical to the Python code it replaced
+priority keys between masters. Since interface version 14 (bake panel journal, hand-off B) a master of interlocked
+islands gives each island's territory as row runs (`runs` of `fss_ao_master` and `fss_ao_compose_layout`): the
+composition's island map, the copy's read test and, with `skirt_island`, the skirt's faces use them in place of the
+rectangles, and the nearest fill and the face map grow only within a territory; a master without runs is composed and
+read as before, bit for bit. Each part was bit-identical to the Python code it replaced
 (byte-identical files); decision 6 removed that code: the DLL and libjxl are required (without them the AO Bake panel
 says why, its operators and Apply refuse, a job fails with the reason), and the tests compare the DLL with the values
 the Python code gave, recorded before it was removed (`tests/data/ao_native_reference.json`,
@@ -89,7 +93,7 @@ Output: `fss_blender_tools/lib/ao_copy/windows-x64/fss_ao_copy.dll` (committed);
 
 | Function | Does |
 | :--- | :--- |
-| `fss_ao_copy_version` | the interface version (13) |
+| `fss_ao_copy_version` | the interface version (14) |
 | `fss_ao_copy_window` | `copy_master`'s body for one window and the components of one layout: the raster, the inside pixels' levels and blocks, their reads, Soften's points, the dilation, the padding's sources (its own triangle, or the neighbour hinged across the nearest edge, decision 78's folds), its reads; the hinge by a caller's function (the Python fit) or in C++; bit-identical to the numpy code with the Python fit; with the rule's `touch` (decision 118) the texels a face overlaps whose centre no face covers are step 1, each the touching face nearest its centre (its distance out in `dist`), read flat on it, and the padding grows from them too |
 | `fss_ao_copy_run`, `fss_ao_copy_result_take`, `fss_ao_copy_result_free` | one master of `apply_set_steps`: its crop's bands, each copied with its halo by the window's code, LO's mean, AO Strength, the values quantized; out the inside texels (mask and values) and the padding texels (target index, step, values); a flag stops it at the next band or stage of a band (`-9`), its progress written per band, a band's threads from the workers copying now |
 | `fss_ao_soften_build`, `fss_ao_soften_take`, `fss_ao_soften_free` | `soften_context`: the folds in `edge_groups`' order (their edges, directions, heights, convexity) and each triangle's width, bit-identical to the numpy code; with `kd` 1 the candidate edges of each triangle (a kd-tree of the edges' points, a range search in float64; mathutils' tree is float32) |
@@ -102,7 +106,7 @@ Output: `fss_blender_tools/lib/ao_copy/windows-x64/fss_ao_copy.dll` (committed);
 | `fss_ao_scene_moves` | `moves_against` of many pairs: one of them moves and the placement of one relative to the other changes by more than `MOTION_TOL` at some pose; the inverses are numpy's (passed in); threads take pairs |
 | `fss_ao_mesh_hash` | `mesh_hash`: SHA-1 of the triangles as int32, the positions as float32, the corner normals rounded to 4 decimals as float32 (`rint(x * 10000) / 10000 + 0.0`); the SHA instructions where the CPU has them, else plain C++ (the same digest); threads round the corner normals of large meshes |
 | `fss_ao_scene_boxes`, `fss_ao_scene_gaps` | test entry points: the own boxes of bounds placed by matrices; the separating-axis gaps of one own box to others |
-| `fss_ao_compose_block` | `compose_block` of one window: the corner rule, the island rectangles, the nearest fill (`FILL` steps of the baked pixels inside their rectangle), the face map (the core triangles' raster, the skirt's inside the rectangles, grown `FILL` steps), the counts; out the values and, when asked, the filled flags, the faces and the `.ao.map` codes, written with a row stride (a strip's columns); a team of threads for the call splits rows, the dilation follows its frontier after the first step |
+| `fss_ao_compose_block` | `compose_block` of one window: the corner rule, the island rectangles (or, with `runs`, the islands' territories: a skirt triangle's face only in its own island's territory, the fill and the face map grown only within a territory), the nearest fill (`FILL` steps of the baked pixels inside their rectangle), the face map (the core triangles' raster, the skirt's inside the rectangles, grown `FILL` steps), the counts; out the values and, when asked, the filled flags, the faces and the `.ao.map` codes, written with a row stride (a strip's columns); a team of threads for the call splits rows, the dilation follows its frontier after the first step |
 | `fss_ao_map_open`, `fss_ao_map_write`, `fss_ao_map_close`, `fss_ao_map_abort` | the `.ao.map` writer: its header, then one zlib stream (zlib's deflate at the level given, as `zlib.compressobj`) of the rows from the top, `Z_NO_FLUSH` as they come, finished at close; on a thread beside the caller (2 threads or more; at most 3 writes queued) or in the caller (1); an error or abort removes the file; stats |
 | `fss_ao_copy_raster_ids` | `rasterize_ids` (or, selecting the triangles as `tris_in_window` does, `raster_window`): the owner (last covering triangle, or a label per triangle) and the count of every sample of a grid of W x H px at k x k samples per pixel; optionally written only where covered (`island_labels` merges several meshes); threads take rows |
 | `fss_ao_copy_dilate` | `dilate_ids`: owners grown into the pixels without one, step by step in its eight directions' order, with an optional mask; out the owners and the steps; threads take rows within a step |
@@ -117,4 +121,5 @@ Output: `fss_blender_tools/lib/ao_copy/windows-x64/fss_ao_copy.dll` (committed);
 
 The master (`fss_ao_master`) is the AO (uint16) and the map codes (int32, `(face + 1) * 2 + filled`) either as
 open_master's page files (tiles of 256 px, memory-mapped read-only by `PagedArray.address`) or as row-major arrays
-(`load_master`), plus the layout's corners, islands and rectangles and the mesh's triangle normals.
+(`load_master`), plus the layout's corners, islands and rectangles (or, since interface version 14, the islands'
+territories as runs by island, `run_start` where each island's start) and the mesh's triangle normals.

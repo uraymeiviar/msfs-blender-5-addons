@@ -191,8 +191,13 @@ session first, then the sessions named here. The artist's view is in [the artist
 UV changes; Apply copies it into the texture set's textures in whatever UV layout the set has then. The layout
 (bake panel redesign journal, hand-off 1): Fold Unwrap (islands across folds up to 30 degrees, a shape cut at 0.5,
 split at marked seams), Per Face, or Object UV (decision 107, the object's UVs); its density 81.92 px/cm of surface or
-x Texture (4 x the median texel density, as before); each island's rectangle (its box and the gutter) placed by the
-FSS UV packer (`uv_fill.place`, the rectangle objective, quarter turns; hand-off 1 step 7, before it on shelves). The
+x Texture (4 x the median texel density, as before); the islands themselves placed by the FSS UV packer
+(`uv_fill.place`, the rectangle objective, quarter turns, 2 x GUTTER px apart, on whole pixels: hand-off B, 0.189.0),
+interlocked, each owning the pixels of its territory (`island_runs`: its footprint grown GUTTER steps, stored as row
+runs, `runs` in the `.ao.npz`), which the composition, the skirt's baked pixels (`skirt_ok`, the skirt's band the
+gutter) and the copy's reads use in place of the island rectangles. Masters stored before it keep their rectangles
+(hand-off 1 step 7: each rectangle packed by the FSS packer; before it on shelves), read as before; how a layout is
+packed never makes a master Layout Changed. The
 settings are recorded in the master's index entry (`layout`;
 none: the layout before them); other settings now show the master as Layout Changed, laid out anew by its next bake. Masters live in `<blend_name>.bake/` beside the `.blend`, with `index.json`
 (one entry per master: hashes, grades' inputs, the baker, the channels).

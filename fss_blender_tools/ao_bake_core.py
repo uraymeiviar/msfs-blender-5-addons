@@ -667,12 +667,119 @@ def _pack_rects(sizes):
 
 
 PACK_GAP = 1.5  # _pack_rects: the gap between the shrunk rectangles (px)
-MASTER_PACKER = True  # step 7: build_master packs the island rectangles with the FSS packer (False: the shelf, as the
-# tests' locked reference cases were made)
+MASTER_PACKER = True  # step 7: build_master packs with the FSS packer (False: the shelf, as the tests' locked reference
+# cases were made)
+# hand-off B (decision 50): what the FSS packer places, ISLANDS (the islands themselves, interlocked, each owning the
+# pixels of its territory, island_runs) or RECTS (each island's rectangle, step 7 as built in Session 10)
+MASTER_PACKING = 'ISLANDS'
+PACKINGS = ('SHELF', 'RECTS', 'ISLANDS')
+
+
+def _pack_islands(frames, n, gutter):
+    """Hand-off B: the islands themselves (frames[i] = (r, mem, P), P in px turned to the minimum-area rectangle)
+    placed by the FSS packer (uv_fill.place, rect=True, quarter turns, the gap 2 x gutter, whole=True: each island's
+    turned box has its low corner on a whole pixel). No uv_fill.straighten: build_master's islands are turned to their
+    minimum-area rectangle already, where straighten gives 0 (measured on the cockpit). Returns (quarter turns (n,),
+    corner (n, 2): the whole pixel of each turned box's low corner, the lowest at 0, 0) or None."""
+    uv_fill = uv_packer()
+    T = np.concatenate([frames[i][2] for i in range(n)]).astype(np.float64)
+    tri_isl = np.concatenate([np.full(len(frames[i][1]), i, np.int64) for i in range(n)])
+    active = np.ones(n, bool)
+    res = uv_fill.place(T, tri_isl, n, active, uv_fill.QUARTER, 2.0 * gutter, rect=True, whole=True)
+    if res is None:
+        return None
+    turns, origin, offset = res
+    quarter = (np.asarray(turns, np.int64) // 2) % 4
+    corner = np.zeros((n, 2))
+    for i in range(n):
+        corner[i] = uv_fill.turned(frames[i][2] - origin[i], int(quarter[i])).reshape(-1, 2).min(axis=0) + offset[i]
+    whole = np.round(corner)
+    if np.abs(corner - whole).max() > 1e-6:
+        raise RuntimeError(f'the packer placed an island off whole pixels ({np.abs(corner - whole).max():.3g} px)')
+    whole = whole.astype(np.int64)
+    return quarter, whole - whole.min(axis=0)
+
+
+def island_runs(muv, island, n, W, H, gutter, band=512):
+    """Hand-off B: each island's territory, the pixels it owns, as runs of a row (int32 (k, 4): island, y, x0, x1 with
+    x1 exclusive), sorted by y and x0. An island's footprint is every pixel its triangles touch (uv_fill.solid_mask_of,
+    conservative); its territory that grown by `gutter` steps to the eight neighbours, a pixel going to the island
+    whose footprint is fewest steps away (the lower island at equal steps). Two islands of a packed layout are
+    2 x gutter px apart at least, so no pixel lies in two footprints, and every pixel within 1 px (each way) of an
+    island's points, the pixels its bilinear reads take, is its own."""
+    uv_fill = uv_packer()
+    keep = island >= 0
+    T = np.asarray(muv, np.float64)[keep]
+    ti = np.asarray(island, np.int64)[keep]
+    order = np.argsort(ti, kind='stable')
+    start = np.searchsorted(ti[order], np.arange(n + 1))
+    steps = []  # per island: (x0, y0, d) with d (h, w) uint8 the steps from its footprint (255 beyond gutter)
+    for i in range(n):
+        Ti = T[order[start[i]:start[i + 1]]]
+        if not len(Ti):
+            steps.append(None)
+            continue
+        c0 = np.floor(Ti.reshape(-1, 2).min(axis=0)).astype(np.int64)
+        fp = uv_fill.solid_mask_of(Ti - c0)
+        h, w = fp.shape
+        d = np.full((h + 2 * gutter, w + 2 * gutter), 255, np.uint8)
+        cur = np.zeros(d.shape, bool)
+        cur[gutter:gutter + h, gutter:gutter + w] = fp
+        d[cur] = 0
+        for s in range(1, gutter + 1):
+            g = cur.copy()
+            g[1:] |= cur[:-1]
+            g[:-1] |= cur[1:]
+            g2 = g.copy()
+            g2[:, 1:] |= g[:, :-1]
+            g2[:, :-1] |= g[:, 1:]
+            d[g2 & ~cur] = s
+            cur = g2
+        steps.append((int(c0[0]) - gutter, int(c0[1]) - gutter, d))
+    ys = np.array([s[1] if s else 0 for s in steps], np.int64)
+    ye = np.array([s[1] + s[2].shape[0] if s else 0 for s in steps], np.int64)
+    out = []
+    for b0 in range(0, H, band):
+        b1 = min(H, b0 + band)
+        best = np.full((b1 - b0, W), 255, np.uint8)
+        lab = np.full((b1 - b0, W), -1, np.int32)
+        for i in np.flatnonzero((ys < b1) & (ye > b0)).tolist():
+            x0, y0, d = steps[i]
+            r0, r1 = max(b0, y0), min(b1, y0 + d.shape[0])
+            c0, c1 = max(0, x0), min(W, x0 + d.shape[1])
+            if r1 <= r0 or c1 <= c0:
+                continue
+            sub = d[r0 - y0:r1 - y0, c0 - x0:c1 - x0]
+            bv = best[r0 - b0:r1 - b0, c0:c1]
+            up = sub < bv
+            bv[up] = sub[up]
+            lab[r0 - b0:r1 - b0, c0:c1][up] = i
+        on = lab >= 0
+        change = np.ones((lab.shape[0], W + 1), bool)
+        change[:, 1:W] = lab[:, 1:] != lab[:, :-1]
+        sy, sx = np.nonzero(on & change[:, :W])
+        ey, ex = np.nonzero(on & change[:, 1:])
+        if len(sy):
+            out.append(np.stack([lab[sy, sx], sy + b0, sx, ex + 1], axis=1).astype(np.int32))
+    return np.concatenate(out) if out else np.zeros((0, 4), np.int32)
+
+
+def runs_boxes(runs, n):
+    """The bounding box (x, y, w, h) of each island's runs (island_runs), zeros for an island without any."""
+    r = np.asarray(runs, np.int64).reshape(-1, 4)
+    lo = np.full((n, 2), np.iinfo(np.int64).max)
+    hi = np.full((n, 2), np.iinfo(np.int64).min)
+    np.minimum.at(lo, r[:, 0], r[:, [2, 1]])
+    np.maximum.at(hi, r[:, 0], np.stack([r[:, 3], r[:, 1] + 1], axis=1))
+    ok = (hi >= lo).all(axis=1)
+    box = np.zeros((n, 4), np.int64)
+    box[ok, :2] = lo[ok]
+    box[ok, 2:] = hi[ok] - lo[ok]
+    return box
 
 
 def build_master(pos, tris, cn, density, gutter=2, order='fold', mirror_open=False, fold_split=None, shape_cut=0.0,
-                 seam=None, poly=None, packer=None):
+                 seam=None, poly=None, packer=None, packing=None):
     """Returns a dict with the master layout: per triangle island id and master UV in px; core and skirt meshes.
 
     mirror_open (P15): a border edge without a 3D neighbour (open mesh border) gets the face itself mirrored across
@@ -684,7 +791,10 @@ def build_master(pos, tris, cn, density, gutter=2, order='fold', mirror_open=Fal
     Bake panel redesign journal, hand-off 1: shape_cut, seam ((T, 3) bool, a marked seam, also never an inner edge) and
     poly (Per Face) as Islands takes them; step 7: the island rectangles are placed by the FSS packer (_pack_rects,
     quarter turns), the shelf when packer is False (None: MASTER_PACKER) or the packer cannot place them (result
-    'packing')."""
+    'packing'). Hand-off B: packing (None: MASTER_PACKING; SHELF as packer False) ISLANDS places the islands themselves
+    (_pack_islands), each turned box's low corner on a pixel centre as before, and gives each its territory (m['runs'],
+    island_runs; m['rects'] are then the territories' boxes, which may overlap); the skirt's band is the gutter, so two
+    islands' skirts do not overlap."""
     if fold_split is not None:
         if order != 'growlen':
             raise ValueError('fold_split needs order growlen')
@@ -711,7 +821,17 @@ def build_master(pos, tris, cn, density, gutter=2, order='fold', mirror_open=Fal
         r, mem, P = frames[i]
         lo, hi = P.reshape(-1, 2).min(axis=0), P.reshape(-1, 2).max(axis=0)
         sizes.append((int(math.ceil(hi[0] - lo[0])) + 2 * gutter + 1, int(math.ceil(hi[1] - lo[1])) + 2 * gutter + 1))
-    packed = _pack_rects(sizes) if (MASTER_PACKER if packer is None else packer) and n_isl else None
+    use_packer = MASTER_PACKER if packer is None else packer
+    packing = 'SHELF' if not use_packer else (packing or MASTER_PACKING)
+    if packing not in PACKINGS:
+        raise ValueError(f'packing {packing}')
+    if packing == 'ISLANDS' and n_isl:
+        got = _pack_islands(frames, n_isl, gutter)
+        if got is not None:
+            return _islands_master(isl, island, frames, n_isl, got, T, pos, tris, cn, density, gutter, mirror_open,
+                                   fold_split)
+        packing = 'RECTS'
+    packed = _pack_rects(sizes) if packing == 'RECTS' and n_isl else None
     if packed is None:
         corner, W, H = _shelf(sizes)
         quarter = np.zeros(n_isl, dtype=np.int64)
@@ -735,6 +855,28 @@ def build_master(pos, tris, cn, density, gutter=2, order='fold', mirror_open=Fal
     return m
 
 
+def _islands_master(isl, island, frames, n_isl, got, T, pos, tris, cn, density, gutter, mirror_open, fold_split):
+    """build_master's ISLANDS packing: each island turned by its quarter turns, the low corner of its turned box on a
+    pixel centre (corner + gutter + 0.5, as build_master's rectangles place it), the image the islands' box with the
+    gutter on every side; the territories (island_runs)."""
+    quarter, corner = got
+    uv_fill = uv_packer()
+    muv = np.zeros((T, 3, 2))
+    hi = np.zeros(2)
+    for i in range(n_isl):
+        r, mem, P = frames[i]
+        P = uv_fill.turned(P, int(quarter[i])) if quarter[i] else P
+        lo = P.reshape(-1, 2).min(axis=0)
+        muv[mem] = P + (np.array([corner[i, 0] + gutter + 0.5, corner[i, 1] + gutter + 0.5]) - lo)
+        hi = np.maximum(hi, muv[mem].reshape(-1, 2).max(axis=0))
+    W, H = (int(math.ceil(v - gutter - 0.5)) + 2 * gutter + 1 for v in hi)
+    runs = island_runs(muv, island, n_isl, W, H, gutter)
+    m = _finish_master(isl, island, muv, runs_boxes(runs, n_isl), W, H, pos, tris, cn, density, gutter, mirror_open,
+                       fold_split, band=float(gutter), runs=runs)
+    m['packing'] = 'islands'
+    return m
+
+
 def master_from_layout(pos, tris, cn, lay, gutter=2, mirror_open=False, fold_split=None, seam=None):
     """Auto-bake decision 114: the master of a stored layout (core._layout of its .ao.npz: islands, rectangles, master
     UVs, size, density) with its skirt built again (the skirt is not stored), for a mesh whose hash is the master's.
@@ -744,18 +886,25 @@ def master_from_layout(pos, tris, cn, lay, gutter=2, mirror_open=False, fold_spl
     rect = np.asarray(lay['rects'], dtype=np.int64).reshape(-1, 4)
     if len(island) != len(tris) or muv.shape != (len(tris), 3, 2):
         raise ValueError(f'the stored layout has {len(island)} triangles, the mesh {len(tris)}')
-    return _finish_master(Islands(pos, tris, blocked=seam), island, muv, rect, int(lay['W']), int(lay['H']), pos,
-                          tris, cn,
-                          float(lay['density']), gutter, mirror_open, fold_split)
+    runs = lay.get('runs')  # hand-off B: a layout of interlocked islands (their territories, the skirt's band)
+    m = _finish_master(Islands(pos, tris, blocked=seam), island, muv, rect, int(lay['W']), int(lay['H']), pos,
+                       tris, cn, float(lay['density']), gutter, mirror_open, fold_split,
+                       band=None if runs is None else float(gutter), runs=runs)
+    if runs is not None:
+        m['packing'] = 'islands'
+    return m
 
 
-def _finish_master(isl, island, muv, rect, W, H, pos, tris, cn, density, gutter, mirror_open, fold_split):
-    """build_master's skirt and result for a placed layout (isl: its Islands, for the edges, corners and folds)."""
+def _finish_master(isl, island, muv, rect, W, H, pos, tris, cn, density, gutter, mirror_open, fold_split, band=None,
+                   runs=None):
+    """build_master's skirt and result for a placed layout (isl: its Islands, for the edges, corners and folds).
+    band: the skirt's width beyond a border edge (None: gutter + 1, as before hand-off B); runs: the islands'
+    territories (island_runs), None for a layout of rectangles."""
     T = len(tris)
     n_isl = len(rect)
     # border edges and the skirt
     skirt_pos, skirt_uv, skirt_n, skirt_isl, skirt_src = [], [], [], [], []
-    band = gutter + 1.0
+    band = gutter + 1.0 if band is None else float(band)
     n_border = n_no_neighbour = n_mirrored = n_mirrored_fold = n_fold_inner = n_seam_inner = 0
     for t in range(T):
         i = island[t]
@@ -843,6 +992,7 @@ def _finish_master(isl, island, muv, rect, W, H, pos, tris, cn, density, gutter,
     core = ~isl.degenerate
     return dict(W=int(W), H=int(H), density=float(density), gutter=gutter, island=island, muv=muv,
                 n_islands=n_isl, rects=rect, degenerate=isl.degenerate,
+                runs=None if runs is None else np.ascontiguousarray(np.asarray(runs, np.int32).reshape(-1, 4)),
                 core_tris=np.nonzero(core)[0],
                 skirt_pos=np.array(skirt_pos).reshape(-1, 3, 3), skirt_uv=np.array(skirt_uv).reshape(-1, 3, 2),
                 skirt_n=np.array(skirt_n).reshape(-1, 3, 3), skirt_island=np.array(skirt_isl, dtype=np.int64),
@@ -1085,9 +1235,7 @@ def check_master(pos, tris, m):
     owner, count = rasterize_ids(m['muv'][core], m['W'], m['H'], eps=-1e-7)
     covered = int((count > 0).sum())
     overlap_px = int((count > 1).sum())
-    in_rect = np.zeros((m['H'], m['W']), dtype=bool)
-    for x, y, w, h in m['rects']:
-        in_rect[y:y + h, x:x + w] = True
+    in_rect = island_window(m, 0, 0, m['W'], m['H']) >= 0
     return dict(edge_rel_err_max=float(rel.max()), edge_rel_err_p99=float(np.percentile(rel, 99)),
                 edge_rel_err_max_float32_uv=float(rel32.max()), faces_checked=int(len(core)),
                 faces_over_rel_1e_4=int((rel.max(axis=1) > 1e-4).sum()), overlap_pixels=overlap_px,
@@ -2017,7 +2165,10 @@ def denoise_master_oidn(folder, stem, pos, tris, cn, opts, device='GPU', on_band
                 valid = face >= 0
                 if valid[r].any() and strength > 0:
                     _none, NRM = _dn_geometry(face, ys, muv, None, CN)  # OIDN reads only the normal
-                    isl = np.where(valid, island[np.maximum(face, 0)], -1)
+                    if master.get('runs') is None:
+                        isl = np.where(valid, island[np.maximum(face, 0)], -1)
+                    else:  # hand-off B: a pixel's island is its territory's (a skirt's face is another island's)
+                        isl = np.where(valid, island_window(master, 0, wa, W, wb - wa), -1)
                     out, g = oidn_isolated(lib, dev, v0, NRM, isl, n_islands)
                     groups = max(groups, g)
                     vb, okb = v0[r], valid[r]
@@ -2292,10 +2443,11 @@ def build_layout(pos, tris, cn, density, s, seam=None, poly=None):
     """build_master with the layout settings s (Fold Unwrap or Per Face; Object UV is object_uv_layout): the fold
     angle, and Fold Unwrap's shape cut and marked seams (seam: (T, 3) bool, used when s['seams']), or Per Face's
     polygons (poly (T,)). The result carries s as m['layout']. Step 7: the FSS packer places the island rectangles,
-    the shelf when s['packing'] is SHELF (LAYOUT_LEGACY)."""
+    the shelf when s['packing'] is SHELF (LAYOUT_LEGACY); hand-off B: the islands themselves (MASTER_PACKING), the
+    rectangles when s['packing'] is RECTS."""
     s = dict(s or LAYOUT_LEGACY)
     kw = dict(gutter=GUTTER, order=ORDER, mirror_open=MIRROR_OPEN, fold_split=float(s.get('fold_angle', FOLD_SPLIT)),
-              packer=s.get('packing') != 'SHELF')
+              packer=s.get('packing') != 'SHELF', packing=s.get('packing'))
     if s.get('method') == 'PER_FACE':
         if poly is None:
             raise ValueError('Per Face needs the polygons')
@@ -2527,6 +2679,45 @@ def tris_in_window(uvpx, x0, y0, w, h, margin=1.0):
     return np.nonzero(ok)[0]
 
 
+def island_window(m, x0, y0, w, h):
+    """Hand-off B: the island (int32, -1 for none) owning each pixel of a window of master m: its territory (m['runs'])
+    for a layout of interlocked islands, else its rectangle (rect_window)."""
+    runs = m.get('runs')
+    if runs is None:
+        return rect_window(m['rects'], x0, y0, w, h)
+    return runs_window(runs, x0, y0, w, h)
+
+
+def runs_window(runs, x0, y0, w, h):
+    """The island of each pixel of a window from runs (island_runs: island, y, x0, x1, sorted by y), -1 for none."""
+    r = np.asarray(runs).reshape(-1, 4)
+    a, b = np.searchsorted(r[:, 1], [y0, y0 + h])
+    r = r[a:b].astype(np.int64)
+    r = r[(r[:, 3] > x0) & (r[:, 2] < x0 + w)]
+    acc = np.zeros((h, w + 1), np.int64)
+    if len(r):
+        ry = r[:, 1] - y0
+        np.add.at(acc, (ry, np.maximum(r[:, 2], x0) - x0), r[:, 0] + 1)
+        np.add.at(acc, (ry, np.minimum(r[:, 3], x0 + w) - x0), -(r[:, 0] + 1))
+    return (np.cumsum(acc[:, :w], axis=1) - 1).astype(np.int32)
+
+
+def skirt_ok(m, x0, y0, w, h, threads=None):
+    """The pixels of a window where the skirt's baked values count (core and skirt are baked apart; a pixel the core
+    covers keeps the core's): inside an island's rectangle; hand-off B, inside a territory and not covered by another
+    island's skirt (the raster's last skirt triangle, as the composition draws the skirt's faces)."""
+    isl = island_window(m, x0, y0, w, h)
+    if m.get('runs') is None:
+        return isl >= 0
+    ok = isl >= 0
+    ssel = tris_in_window(m['skirt_uv'], x0, y0, w, h) if len(m['skirt_uv']) else np.zeros(0, np.int64)
+    if len(ssel):
+        own, _c = raster_window(m['skirt_uv'][ssel], w, h, 1, x0, y0, threads=threads)
+        sk = np.where(own >= 0, np.asarray(m['skirt_island'])[ssel][np.maximum(own, 0)], -1)
+        ok &= (own < 0) | (sk == isl)
+    return ok
+
+
 def rect_window(rects, x0, y0, w, h):
     """The island rectangle id (int32, -1 for none) of each pixel of a window."""
     rid = np.full((h, w), -1, dtype=np.int32)
@@ -2640,7 +2831,8 @@ def compose_block(m, M16e, baked_e, ex0, ey0, win, threads=None, layout=None):
     first: the corner pixels (m['corner_pairs']) brighter than their inward pixel by over CORNER_EXCESS take its value.
     Inside each island's rectangle, the pixels within FILL steps of a baked pixel of the same rectangle get that
     pixel's value; the face map holds the face per pixel (core faces, then skirt faces inside rectangles, grown FILL
-    steps inside rectangles). With the halo the result equals the composition of the whole image at once (Session 20),
+    steps inside rectangles). Hand-off B: for interlocked islands their territories (m['runs']) take the rectangles'
+    place, a skirt triangle's face is drawn only in its own island's territory, and both growths stay in a territory. With the halo the result equals the composition of the whole image at once (Session 20),
     so a master is composed a strip at a time (Session 23). Returns (counts, values (h, w) uint16, filled (h, w) bool,
     face map (h, w) int32) of the window.
 
@@ -3029,20 +3221,35 @@ def srgb_decode(encoded):
 def write_layout(npz, m, tri_src, meta):
     """The layout file (.ao.npz) as MasterWriter.finish writes it."""
     with open(npz, 'wb') as f:
-        np.savez_compressed(f, muv=m['muv'], island=m['island'], density=m['density'], W=m['W'], H=m['H'],
-                            rects=m['rects'], gutter=m['gutter'], degenerate=m['degenerate'],
-                            tri_src=np.asarray(tri_src, dtype=np.int64), meta=json.dumps(meta))
+        np.savez_compressed(f, **layout_arrays(m, tri_src, meta))
+
+
+def layout_arrays(m, tri_src, meta):
+    """The arrays of a master's .ao.npz; hand-off B: `runs`, the islands' territories, for interlocked islands (a
+    layout without them is one of rectangles)."""
+    out = dict(muv=m['muv'], island=m['island'], density=m['density'], W=m['W'], H=m['H'], rects=m['rects'],
+               gutter=m['gutter'], degenerate=m['degenerate'], tri_src=np.asarray(tri_src, dtype=np.int64),
+               meta=json.dumps(meta))
+    if m.get('runs') is not None:
+        out['runs'] = np.asarray(m['runs'], np.int32)
+    return out
 
 
 def same_layout(m, lay, atol=1e-6):
     """Decision 81: '' when the layout m built now equals the stored one (core._layout of an .ao.npz: the size, the
-    islands and their rectangles equal, the master UVs within atol px), else what differs."""
+    islands and their rectangles equal, the territories (hand-off B) equal, the master UVs within atol px), else what
+    differs."""
     if (int(m['W']), int(m['H'])) != (int(lay['W']), int(lay['H'])):
         return f"{m['W']} x {m['H']} px, stored {lay['W']} x {lay['H']}"
     if not np.array_equal(np.asarray(m['island']), np.asarray(lay['island'])):
         return 'other islands'
+    if (m.get('runs') is None) != (lay.get('runs') is None):
+        return ('interlocked islands, stored rectangles' if lay.get('runs') is None
+                else 'island rectangles, stored interlocked islands')
     if not np.array_equal(np.asarray(m['rects']).reshape(-1, 4), np.asarray(lay['rects']).reshape(-1, 4)):
         return 'other island rectangles'
+    if m.get('runs') is not None and not np.array_equal(np.asarray(m['runs']), np.asarray(lay['runs'])):
+        return 'other island territories'
     d = float(np.abs(np.asarray(m['muv']) - np.asarray(lay['muv'])).max()) if len(m['muv']) else 0.0
     if not d <= atol:
         return f'master UVs differ by {d:.3g} px'
@@ -3282,9 +3489,7 @@ class MasterWriter:
         self.stats = dict(format=self.format, **getattr(self.img, 'stats', {}))
         self.map.close()
         with open(npz + '.tmp', 'wb') as f:
-            np.savez_compressed(f, muv=m['muv'], island=m['island'], density=m['density'], W=m['W'], H=m['H'],
-                                rects=m['rects'], gutter=m['gutter'], degenerate=m['degenerate'],
-                                tri_src=np.asarray(tri_src, dtype=np.int64), meta=json.dumps(meta))
+            np.savez_compressed(f, **layout_arrays(m, tri_src, meta))
         replace_file(image + '.tmp', image)
         replace_file(mp + '.tmp', mp)
         replace_file(npz + '.tmp', npz)
@@ -3306,7 +3511,8 @@ class MasterWriter:
 
 def _layout(z):
     return dict(muv=z['muv'], rects=z['rects'], island=z['island'], density=float(z['density']), tri_src=z['tri_src'],
-                W=int(z['W']), H=int(z['H']), meta=json.loads(str(z['meta'])))
+                W=int(z['W']), H=int(z['H']), meta=json.loads(str(z['meta'])),
+                runs=z['runs'] if 'runs' in z.files else None)
 
 
 def has_maps_in_npz(npz):
