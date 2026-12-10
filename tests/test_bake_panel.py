@@ -66,6 +66,7 @@ def build():
         bpy.data.objects.remove(obj)
     for me in list(bpy.data.meshes):  # the same mesh names (and master keys) in every scene
         bpy.data.meshes.remove(me)
+    store._state.update(items={}, by_object={}, excluded={}, sets={}, refreshed=None, folder=None)  # no Refresh yet
     scene = bpy.context.scene
     scene.frame_set(1)
     s = scene.fss_ao_bake
