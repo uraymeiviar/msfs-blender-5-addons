@@ -35,8 +35,8 @@ PARENT = 'FSS_PT_ao_bake'
 # (key, title, its group in the store, its tabs) in the order of decision 5's drawing (Normal is hand-off 6)
 LAYERS = (('ALBEDO', 'Albedo', 'albedo', ('TO', 'FROM')),
           ('AO', 'Ambient Occlusion', 'ao', ('BAKE', 'TO', 'FROM')),
-          ('LO', 'Lights Occlusion and GI', 'lo', ('BAKE',)),
-          ('CURV', 'Curvature', 'curv', ('BAKE', 'FROM')),
+          ('LO', 'Lights Occlusion and GI', 'lo', ('BAKE', 'TO', 'FROM')),  # hand-off 3b: To and From Master
+          ('CURV', 'Curvature', 'curv', ('BAKE', 'TO', 'FROM')),
           ('ROUGH', 'Roughness', 'rough', ('TO', 'FROM')),
           ('METAL', 'Metal', 'metal', ('TO', 'FROM')),
           ('EMIS', 'Emissive', 'emis', ('TO', 'FROM')))
@@ -45,6 +45,8 @@ TAB_NAMES = {'BAKE': 'Bake Master', 'TO': 'To Master', 'FROM': 'From Master'}
 TAB_TIPS = {'BAKE': 'The master made from the geometry',
             'TO': "Into the master from the object's source",
             'FROM': "From the master into the texture set or the object's vertex colour"}
+TO_GROUPS = {'AO': ('ao',), 'CURV': ('curv',), 'ALBEDO': ('albedo',), 'ROUGH': ('rough',), 'METAL': ('metal',),
+             'EMIS': ('emis',)}  # hand-off 3b: To Master's layers of a panel (LO and GI: as ticked)
 CHANNELS = ('ALBEDO', 'ROUGH', 'METAL', 'EMIS')
 FETCH_OF = {'AO': 'ORM', 'ROUGH': 'ORM', 'METAL': 'ORM', 'ALBEDO': 'ALBEDO', 'EMIS': 'EMIS'}  # decision 93's Fetch
 PREVIEW_OF = {'AO': 'AO', 'LO': 'LO', 'CURV': 'CURV', 'ALBEDO': 'ALBEDO', 'ROUGH': 'ROUGH', 'METAL': 'METAL',
@@ -327,7 +329,7 @@ class FSS_BakePanelState(bpy.types.PropertyGroup):
             ('TEXTURE', 'Texture Set', "Apply: the master into the texture set's texture (the object's texture "
              "set, every object of it)"),
             ('VERTEX', 'Vertex Color', "Fetch: the master into the object's colour attribute (Read), at every face "
-             "corner, to paint over and bake back")]) for k in ('AO', 'ALBEDO', 'ROUGH', 'METAL', 'EMIS')})
+             "corner, to paint over and bake back")]) for k in ('AO', 'ALBEDO', 'ROUGH', 'METAL', 'EMIS', 'LO')})
     __annotations__.update(
         masters_layer=bpy.props.EnumProperty(name='Layer', items=FILTERS, description="The layer the counts are for"),
         from_set=bpy.props.EnumProperty(name='Texture Set', items=from_set_items,
@@ -478,12 +480,34 @@ class FSS_UL_BakeOccluders(bpy.types.UIList):
 
 
 def _blend_methods(layer, tab):
-    """Decision 22: the Blend methods a job of this layer and tab can run today; 3b brings the rest."""
+    """Decision 22: the Blend methods a job of this layer and tab can run (hand-off 3b: every method in To Master,
+    decision 19)."""
     if tab == 'BAKE' and layer in ('AO', 'LO'):
         return [k for k, _n, _d in blend_mod.MODES]  # light-occlusion journal decision 70: the Blend Run
     if tab == 'TO':
-        return ['MULTIPLY']  # decision 89: the vertex colour and Custom sources' Multiply
+        return [k for k, _n, _d in blend_mod.MODES]
     return []
+
+
+GROUP_WORDS = dict(ao='AO', curv='Curvature', lo='LO', gi='GI', albedo='Albedo', rough='Roughness', metal='Metal',
+                   emis='Emissive')
+
+
+def store_words(g):
+    return GROUP_WORDS.get(g, g)
+
+
+def st_into(context, layer):
+    """The From Master tab's Write Into of a layer panel (TEXTURE or VERTEX)."""
+    return getattr(context.window_manager.fss_bake_panel, f'into_{layer}')
+
+
+def to_groups(context, layer):
+    """Hand-off 3b: the layers a To Master or From Master of this panel writes (LO and GI: as ticked)."""
+    if layer == 'LO':
+        s = context.scene.fss_ao_bake
+        return [g for g, on in (('lo', s.bake_lo), ('gi', s.bake_gi)) if on]
+    return list(TO_GROUPS[layer])
 
 
 def job_spec(context, layer, tab):
@@ -493,9 +517,26 @@ def job_spec(context, layer, tab):
     st = context.window_manager.fss_bake_panel
     off = dict(bake_ao=False, curvature=False, vc_ao=False, bake_lo=False, bake_gi=False,
                **{f'bake_{g}': False for g in store.core.CHANNEL_GROUPS},
-               apply_ao=False, apply_cm=False, **{f'apply_{g}': False for g in store.core.CHANNEL_GROUPS})
+               apply_ao=False, apply_cm=False, **{f'apply_{g}': False for g in store.core.CHANNEL_GROUPS},
+               apply_lo=False, apply_gi=False, to_master=False, to_blend=False)
     title = f"{LAYER[layer]['title'] if layer != 'AO' else 'AO'} {TAB_NAMES[tab]}"
     blend = s.run_kind == 'BLEND' and s.blend_mode in _blend_methods(layer, tab)
+    if tab == 'TO':  # hand-off 3b: each layer from its source, Replace or Blend with Master by any method
+        to = dict(to_master=True, to_blend=blend, run_kind='REPLACE')
+        mode = 'MULTIPLY' if blend and s.blend_mode == 'MULTIPLY' else 'OVERWRITE'  # decision 89's Multiply as before
+        if layer == 'AO':
+            return queue.BAKE, dict(off, bake_ao=True, vc_ao=True, vc_ao_mode=mode, **to), title, None
+        if layer == 'CURV':
+            return queue.BAKE, dict(off, curvature=True, **to), title, None
+        if layer == 'LO':
+            return queue.BAKE, dict(off, bake_lo=bool(s.bake_lo), bake_gi=bool(s.bake_gi), **to), title, None
+        g = LAYER[layer]['group']
+        return queue.BAKE, dict(off, **{f'bake_{g}': True, f'vc_{g}_mode': mode, f'cv_{g}_mode': mode}, **to), \
+            title, None
+    if tab == 'FROM' and layer == 'LO':  # hand-off 3b: into the texture set's file or the vertex colour
+        if st.into_LO == 'VERTEX':
+            return queue.FETCH, dict(off), f"{title} (Vertex Color)", 'LO' if s.bake_lo else 'GI'
+        return queue.APPLY, dict(off, apply_lo=bool(s.bake_lo), apply_gi=bool(s.bake_gi)), title, None
     if tab == 'FROM':
         g = LAYER[layer]['group']
         if layer != 'CURV' and getattr(st, f'into_{layer}') == 'VERTEX':
@@ -504,18 +545,12 @@ def job_spec(context, layer, tab):
         return queue.APPLY, dict(off, **{key: True}), title, None
     if layer == 'AO' and tab == 'BAKE':
         return queue.BAKE, dict(off, bake_ao=True, run_kind='BLEND' if blend else 'REPLACE'), title, None
-    if layer == 'AO' and tab == 'TO':  # decision 88: the AO from the vertex colour's red, not traced
-        return queue.BAKE, dict(off, bake_ao=True, vc_ao=True, run_kind='REPLACE',
-                                vc_ao_mode='MULTIPLY' if blend else 'OVERWRITE'), title, None
     if layer == 'CURV':
         return queue.BAKE, dict(off, curvature=True, run_kind='REPLACE'), title, None
     if layer == 'LO':
         return queue.BAKE, dict(off, bake_lo=bool(s.bake_lo), bake_gi=bool(s.bake_gi),
                                 run_kind='BLEND' if blend else 'REPLACE'), title, None
-    g = LAYER[layer]['group']  # decisions 19, 27: Replace is Overwrite, Blend Multiply is Multiply
-    mode = 'MULTIPLY' if blend else 'OVERWRITE'
-    return queue.BAKE, dict(off, **{f'bake_{g}': True, f'vc_{g}_mode': mode, f'cv_{g}_mode': mode},
-                            run_kind='REPLACE'), title, None
+    return queue.BAKE, dict(off), title, None
 
 
 def enqueue_problem(context, layer, tab):
@@ -528,7 +563,7 @@ def enqueue_problem(context, layer, tab):
     if not bpy.data.filepath:
         return 'Save the file once: the masters are kept beside it'
     if context.mode == 'EDIT_MESH':
-        if tab != 'TO':
+        if tab != 'TO' or layer in ('LO', 'CURV'):
             return 'Object Mode: in Edit Mode only To Master paints the selected faces'
         return '' if paint_mod.has_selection(context) else 'Select the faces to paint'
     if context.mode != 'OBJECT':
@@ -541,16 +576,23 @@ def enqueue_problem(context, layer, tab):
         return 'Refresh first'
     if layer == 'LO' and not (s.bake_lo or s.bake_gi):
         return 'Tick LO, GI or both'
+    if layer == 'LO' and tab == 'FROM' and st_into(context, 'LO') == 'VERTEX' and s.bake_lo and s.bake_gi:
+        return 'Tick LO or GI: they go into the same colour attribute'
+    if tab == 'TO':  # hand-off 3b: a source none of the selected objects has (each one without it is skipped)
+        for g in to_groups(context, layer):
+            whys = [store.source_problem(context.scene, o, g) for o in sel]
+            if whys and all(whys):
+                return f"{store_words(g)}: {whys[0]}" + (f' ({len(sel)} objects)' if len(sel) > 1 else '')
     if tab == 'FROM':
         kind, over, _t, what = job_spec(context, layer, tab)
         if kind == queue.FETCH:
             from . import ao_bake as ab
             return ab.fetch_problems(context).get(what, '')
-        g = 'curv' if layer == 'CURV' else LAYER[layer]['group']
+        gs = set(to_groups(context, layer)) if layer == 'LO' else {'curv' if layer == 'CURV' else LAYER[layer]['group']}
         for name in sorted(ao_bake.selected_sets(context) or ()):
             mat = bpy.data.materials.get(name)
             if mat is not None:
-                probs = ao_bake.target_problems(context, mat, {g})
+                probs = ao_bake.target_problems(context, mat, gs)
                 if probs:
                     return f'{name}: {probs[0]}'
     if layer == 'CURV' and tab == 'BAKE' and store._state['refreshed'] is not None:
@@ -562,7 +604,7 @@ def enqueue_problem(context, layer, tab):
 
 def enqueue_text(context, layer, tab):
     s = context.scene.fss_ao_bake
-    if context.mode == 'EDIT_MESH' and tab == 'TO':
+    if context.mode == 'EDIT_MESH' and tab == 'TO' and layer not in ('LO', 'CURV'):  # 3b: those two do not paint
         objs = paint_mod.edit_objects(context)
         n_f = sum(o.data.total_face_sel for o in objs)
         how = 'Multiply' if s.run_kind == 'BLEND' and s.blend_mode == 'MULTIPLY' else 'Replace'
@@ -570,8 +612,7 @@ def enqueue_text(context, layer, tab):
                f"Object{'s' if len(objs) != 1 else ''} ({how})"
     n = len(selected_meshes(context))
     _kind, over, title, _w = job_spec(context, layer, tab)
-    blend = over.get('run_kind') == 'BLEND' or over.get('vc_ao_mode') == 'MULTIPLY' or any(
-        k.endswith('_mode') and v == 'MULTIPLY' for k, v in over.items())
+    blend = over.get('run_kind') == 'BLEND' or bool(over.get('to_blend'))
     how = ''
     if tab != 'FROM':
         how = f" (Blend {blend_mod.MODE_NAMES.get(s.blend_mode, '')})" if blend else ' (Replace)'
@@ -819,12 +860,19 @@ def draw_layer(layout, context, layer):
         else:
             draw_from(layout, context, obj, layer)
     elif layer == 'LO':
-        draw_lo_bake(layout, context, obj, sel, item)
+        if tab == 'BAKE':
+            draw_lo_bake(layout, context, obj, sel, item)
+        elif tab == 'TO':
+            draw_lo_to(layout, context, obj, sel)
+        else:
+            draw_lo_from(layout, context, obj, sel)
     elif layer == 'CURV':
         if tab == 'BAKE':
             value_row(layout, 'curv_width', obj, sel)
             if store._state['refreshed'] is not None and (item or {}).get('cm_grade') == 'NEEDS_AO':
                 layout.label(text='Bakes into the AO master\'s layout: an AO master first', icon='INFO')
+        elif tab == 'TO' and context.mode != 'EDIT_MESH':  # Edit Mode paints; the curvature is not painted
+            draw_source(layout, context, obj, sel, 'curv')
         else:
             draw_from(layout, context, obj, layer)
     elif tab == 'TO':
@@ -931,15 +979,103 @@ def draw_ao_advanced(col, context, obj, sel, copies):
 
 
 def draw_ao_to(layout, context, obj, sel):
-    """AO's To Master over what the bake does today (decision 88): the vertex colour's red, or in Edit Mode the
-    object's AO value painted on the selected faces (light-occlusion journal decision 64)."""
+    """AO's To Master (hand-off 3b, decisions 10, 27): its source (the ORM's red, a texture file, a vertex colour's
+    component, the object's value), or in Edit Mode the object's AO value painted on the selected faces
+    (light-occlusion journal decision 64)."""
     if context.mode == 'EDIT_MESH':
         layout.prop(obj.fss_ao_bake, 'ao_value', slider=True)
         return
+    draw_source(layout, context, obj, sel, 'ao')
+
+
+def draw_source(layout, context, obj, sel, g):
+    """Hand-off 3b (decisions 10, 27): a layer's To Master source and its rows: Texture File (the file and the UV
+    map), Texture Slot (the slot's textures), Vertex Color (Read), the component a grey layer reads, Custom (the
+    object's value); a source the object does not have says why (its Enqueue is greyed when no selected object has
+    it)."""
+    o = obj.fss_ao_bake
+    value_row(layout, f'{g}_source', obj, sel, 'Source' if g not in ('lo', 'gi') else f'{store_words(g)} Source')
+    src = resolved(context, f'{g}_source', obj)
+    if src == 'TEXTURE_FILE':
+        layout.prop(o, f'tex_file_{g}', text='File')
+        mesh = obj.data
+        if getattr(mesh, 'uv_layers', None) is not None:
+            layout.prop_search(o, f'tex_uv_{g}', mesh, 'uv_layers', text='UV Map')
+    elif src == 'TEXTURE_SLOT' and g in store.SLOT_PROPS:
+        files = sorted({os.path.basename(p) for p in store.slot_files(obj, g).values() if p})
+        row = layout.row(align=True)
+        row.label(text=store.SLOT_WORDS[g] + ('' if g in ('albedo', 'emis') else
+                                               f" {dict(ao='Red', rough='Green', metal='Blue')[g]}"))
+        row.label(text=', '.join(files[:2]) + (' ...' if len(files) > 2 else '') if files else '-')
+    elif src == 'VERTEX_COLOR':
+        value_row(layout, 'vc_attribute', obj, sel, 'Read')
+    if src in ('VERTEX_COLOR', 'TEXTURE_FILE') and f'{g}_comp' in values.SPEC:
+        value_row(layout, f'{g}_comp', obj, sel, 'Component')
+    if src == 'CUSTOM' and g in ('ao', 'curv'):
+        layout.prop(o, f'{g}_value', slider=True)
+    why = store.source_problem(context.scene, obj, g, src)
+    if why:
+        row = layout.row()
+        row.alert = True
+        row.label(text=f'{obj.name}: {why}', icon='ERROR')
+
+
+def draw_lo_to(layout, context, obj, sel):
+    """Hand-off 3b (decision 24): LO and GI's To Master, per master (as ticked) from a texture file or a vertex
+    colour."""
+    s = context.scene.fss_ao_bake
     row = layout.row(align=True)
-    row.label(text='Source')
-    row.label(text='Vertex Color Red')
-    value_row(layout, 'vc_attribute', obj, sel, 'Read')
+    row.label(text='Write')
+    row.prop(s, 'bake_lo', text='LO', toggle=True)
+    row.prop(s, 'bake_gi', text='GI', toggle=True)
+    if context.mode == 'EDIT_MESH':  # Edit Mode paints; LO and GI are not painted (Enqueue says Object Mode)
+        return
+    for g in to_groups(context, 'LO'):
+        draw_source(layout.column(align=True), context, obj, sel, g)
+
+
+def draw_lo_from(layout, context, obj, sel):
+    """Hand-off 3b (decisions 14, 15, 24): LO and GI (as ticked) into the texture set's file (<material>.lo.png grey,
+    .gi.png RGB in the AO's Output Folder) or into the object's colour attribute (Read: LO into its component, GI
+    into the colour, one at a time). In the texture, the LO also goes through AO's Occlusion (AO with LO)."""
+    from . import ao_bake
+    s = context.scene.fss_ao_bake
+    st = context.window_manager.fss_bake_panel
+    row = layout.row(align=True)
+    row.label(text='Write')
+    row.prop(s, 'bake_lo', text='LO', toggle=True)
+    row.prop(s, 'bake_gi', text='GI', toggle=True)
+    layout.row(align=True).prop(st, 'into_LO', expand=True)
+    if st.into_LO == 'VERTEX':
+        attr = resolved(context, 'vc_attribute', obj)
+        row = layout.row(align=True)
+        row.label(text='Read')
+        row.label(text={'SECOND': 'Second Color Attribute', 'ACTIVE': 'Active Attribute'}.get(attr, attr))
+        if s.bake_lo:
+            value_row(layout, 'lo_comp', obj, sel, 'LO Component')
+        if s.bake_gi:
+            layout.label(text='GI into the colour (red, green, blue)', icon='INFO')
+        return
+    if store._state['refreshed'] is None:
+        layout.label(text='Refresh to see the texture sets', icon='INFO')
+        return
+    layout.prop(st, 'from_set')
+    material = bpy.data.materials.get(st.from_set)
+    if material is None:
+        return
+    a = material.fss_ao_apply
+    row = layout.row(align=True)
+    row.prop(a, 'use', text='')
+    row.label(text=material.name, icon='MATERIAL')
+    col = layout.column(align=True)
+    col.prop(s, 'output_folder')
+    for g in to_groups(context, 'LO'):
+        col.label(text=f'{apply_mod.channel_name(material, g)}', icon='FILE')
+    for problem in ao_bake.target_problems(context, material, set(to_groups(context, 'LO'))):
+        layout.label(text=problem, icon='ERROR')
+    adv = section(layout, 'fss_bake_lo_from_advanced', 'Advanced')
+    if adv is not None:
+        adv.prop(s, 'padding')
 
 
 def draw_lo_bake(layout, context, obj, sel, item):
@@ -1003,11 +1139,9 @@ def draw_channel_to(layout, context, obj, sel, item, layer):
         if g == 'albedo':
             layout.prop(o, 'albedo_alpha', slider=True)
         return
-    value_row(layout, f'{g}_source', obj, sel, 'Source')
+    draw_source(layout, context, obj, sel, g)  # hand-off 3b: Texture Slot and Texture File too
     src = resolved(context, f'{g}_source', obj)
-    if src == 'VERTEX_COLOR':
-        value_row(layout, 'vc_attribute', obj, sel, 'Read')
-    elif src == 'CUSTOM':
+    if src == 'CUSTOM':
         layout.prop(o, f'{g}_value', slider=True)
         if g == 'albedo':
             layout.prop(o, 'albedo_alpha', slider=True)
@@ -1189,14 +1323,14 @@ DEFAULT_KEYS = {
     'AO': ['poses', 'pose_combine', 'shared_combine', 'occluders', 'distance', 'auto_distance',
            'auto_distance_factor', 'falloff', 'falloff_steps', 'falloff_curve', 'sample_quality', 'samples',
            'optix_samples', 'denoise', 'dn_method', 'dn_strength', 'dn_radius', 'dn_levels', 'dn_detail',
-           'dn_normal', 'dn_curv_mode', 'dn_curv_threshold', 'dn_noise'],
+           'dn_normal', 'dn_curv_mode', 'dn_curv_threshold', 'dn_noise', 'ao_source', 'ao_comp'],
     'LO': ['lo_poses', 'lo_flatten', 'lo_bounce', 'lo_grey', 'lo_loss_scale', 'lo_passthrough',
-           'lo_passthrough_amount', 'lo_bounces', 'lo_samples', 'lo_density'],
-    'CURV': ['curv_width'],
-    'ALBEDO': ['vc_albedo', 'cv_albedo', 'vc_attribute', 'channel_samples'],
-    'ROUGH': ['vc_rough', 'cv_rough', 'vc_attribute', 'channel_samples'],
-    'METAL': ['vc_metal', 'cv_metal', 'vc_attribute', 'channel_samples'],
-    'EMIS': ['vc_emis', 'cv_emis', 'vc_attribute', 'channel_samples'],
+           'lo_passthrough_amount', 'lo_bounces', 'lo_samples', 'lo_density', 'lo_source', 'gi_source', 'lo_comp'],
+    'CURV': ['curv_width', 'curv_source', 'curv_comp'],
+    'ALBEDO': ['vc_albedo', 'cv_albedo', 'tex_albedo', 'vc_attribute', 'channel_samples'],
+    'ROUGH': ['vc_rough', 'cv_rough', 'tex_rough', 'rough_comp', 'vc_attribute', 'channel_samples'],
+    'METAL': ['vc_metal', 'cv_metal', 'tex_metal', 'metal_comp', 'vc_attribute', 'channel_samples'],
+    'EMIS': ['vc_emis', 'cv_emis', 'tex_emis', 'vc_attribute', 'channel_samples'],
 }
 
 
@@ -1284,6 +1418,7 @@ def draw_defaults(layout, context, layer):
             layout.prop(s, 'pose_combine')
         layout.prop(s, 'shared_combine', text='Shared Mesh Blending')
         layout.prop(s, 'occluders', text='Occluders')
+        draw_default_source(layout, s, 'ao')  # hand-off 3b
         adv = section(layout, 'fss_bake_defaults_ao_adv', 'Advanced')
         if adv is None:
             return
@@ -1327,6 +1462,8 @@ def draw_defaults(layout, context, layer):
     elif layer == 'LO':
         layout.prop(s, 'lo_poses')
         layout.prop(s, 'lo_flatten')
+        draw_default_source(layout, s, 'lo')  # hand-off 3b
+        draw_default_source(layout, s, 'gi')
         adv = section(layout, 'fss_bake_defaults_lo_adv', 'Advanced')
         if adv is None:
             return
@@ -1353,14 +1490,24 @@ def draw_defaults(layout, context, layer):
         row.prop(s, 'lo_density', expand=True)
     elif layer == 'CURV':
         layout.prop(s, 'curv_width')
+        draw_default_source(layout, s, 'curv')  # hand-off 3b
     else:
         g = LAYER[layer]['group']
-        layout.prop(s, f'{g}_source', text='Source')
-        if getattr(s, f'{g}_source') == 'VERTEX_COLOR':
-            layout.prop(s, 'vc_attribute')
+        draw_default_source(layout, s, g)
         adv = section(layout, f'fss_bake_defaults_{g}_adv', 'Advanced')
         if adv is not None:
             adv.prop(s, 'channel_samples', text='Samples')
+
+
+def draw_default_source(layout, s, g):
+    """Hand-off 3b: Default Settings' To Master source of a layer (a Texture File is each object's own file), its
+    Read and component."""
+    src = getattr(s, f'{g}_source')
+    layout.prop(s, f'{g}_source', text='Source' if g not in ('lo', 'gi') else f'{store_words(g)} Source')
+    if src == 'VERTEX_COLOR':
+        layout.prop(s, 'vc_attribute')
+    if src in ('VERTEX_COLOR', 'TEXTURE_FILE') and f'{g}_comp' in values.SPEC:
+        layout.prop(s, f'{g}_comp')
 
 
 def _make(base, idname, label, parent, layer, order):

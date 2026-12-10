@@ -859,11 +859,22 @@ def settings_dict(scene, s=None):
                 channel_samples=int(v.channel_samples), vertex_color=vertex_color_sources(v),
                 vc_attribute=v.vc_attribute,  # decision 91
                 custom_value=custom_value_sources(v),  # decision 99
-                lo=lo_settings(scene, v))  # light-occlusion journal decision 16
+                lo=lo_settings(scene, v),  # light-occlusion journal decision 16
+                **to_master_settings(s))  # bake-panel redesign hand-off 3b
+
+
+def to_master_settings(s):
+    """Bake-panel redesign hand-off 3b: a To Master job (to_master: each layer from its source) and its Blend with
+    Master (to_blend: dict(mode, weight), decision 19; None: Replace). Nothing for any other job, so its settings are
+    as before."""
+    if not getattr(s, 'to_master', False):
+        return {}
+    blend = dict(mode=s.blend_mode, weight=round(float(s.blend_weight), 6)) if s.to_blend else None
+    return dict(to_master=True, to_blend=blend)
 
 
 # bake-panel redesign hand-off 3a: the settings a job item carries, its own (per object, per mesh); the job's
-# baker, device, threads and the ticks (curvature) stay the job's
+# baker, device, threads and the ticks (curvature) stay the job's; hand-off 3b: the sources of To Master
 ITEM_SETTINGS = ('ao_distance', 'samples', 'sample_split', 'curv_width', 'denoise', 'optix_samples',
                  'channel_samples', 'vertex_color', 'vc_attribute', 'custom_value', 'lo')
 
@@ -871,14 +882,127 @@ ITEM_SETTINGS = ('ao_distance', 'samples', 'sample_split', 'curv_width', 'denois
 def item_settings(scene, obj=None, mesh=None, source=None):
     """Hand-off 3a, step 2: a job item's own settings, from its object's and mesh's resolved values (Default:
     Default Settings'); source: the object the material channels come from (a shared mesh's bake copy), whose
-    sources and colour attribute it carries."""
+    sources and colour attribute it carries. Hand-off 3b: a To Master job's items also carry their sources
+    (source_specs) and the vertex colour components (vc_comp)."""
     v = values.view(scene, obj, mesh)
     d = settings_dict(scene, v)
     if source is not None and source is not obj:
         vs = values.view(scene, source, mesh)
         d.update(vertex_color=vertex_color_sources(vs), vc_attribute=vs.vc_attribute,
                  custom_value=custom_value_sources(vs))
-    return {k: d[k] for k in ITEM_SETTINGS}
+    out = {k: d[k] for k in ITEM_SETTINGS}
+    if getattr(scene.fss_ao_bake, 'to_master', False):
+        out['sources'] = source_specs(scene, obj, source)
+        vs = values.view(scene, source if source is not None else obj, mesh)
+        out['vc_comp'] = {g: COMPONENTS.index(getattr(v if g == 'ao' else vs, f'{g}_comp'))
+                          for g in ('ao', 'rough', 'metal')}
+    return out
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Hand-off 3b: To Master's sources (decisions 10, 24, 27)
+# ---------------------------------------------------------------------------------------------------------------------
+
+COMPONENTS = ('R', 'G', 'B', 'A')
+SOURCE_LAYERS = ('ao', 'curv', 'lo', 'gi', 'albedo', 'rough', 'metal', 'emis')
+SLOT_PROPS = {'albedo': 'msfs_base_color_texture', 'emis': 'msfs_emissive_texture',
+              'ao': 'msfs_occlusion_metallic_roughness_texture', 'rough': 'msfs_occlusion_metallic_roughness_texture',
+              'metal': 'msfs_occlusion_metallic_roughness_texture'}  # ao_bake_apply's P_BASE, P_EMIS, P_ORM
+SLOT_WORDS = {'albedo': 'Base Color', 'emis': 'Emissive', 'ao': 'ORM', 'rough': 'ORM', 'metal': 'ORM'}
+
+
+def layer_source(scene, obj, g):
+    """An object's To Master source of a layer (its resolved value: Default, Default Settings'): TEXTURE_SLOT,
+    TEXTURE_FILE, VERTEX_COLOR, CUSTOM or MATERIAL."""
+    return str(values.resolve(scene, f'{g}_source', obj))
+
+
+def image_file(image):
+    """The absolute path of an image's file ('' without one)."""
+    if not isinstance(image, bpy.types.Image) or image.source not in ('FILE', 'TILED'):
+        return ''
+    path = image.filepath_raw or image.filepath
+    if not path:
+        return ''
+    return os.path.normpath(bpy.path.abspath(path, library=image.library))
+
+
+def slot_files(obj, g):
+    """{material slot index: the file of its texture of the layer's slot} (decision 27: Albedo Base Color, AO,
+    Roughness and Metal the ORM texture, Emissive Emissive); a slot without one: ''."""
+    prop = SLOT_PROPS[g]
+    return {i: image_file(getattr(sl.material, prop, None)) if sl.material is not None else ''
+            for i, sl in enumerate(getattr(obj, 'material_slots', ()))}
+
+
+def texture_file(obj, g):
+    """The object's Texture File of a layer (absolute) and its UV map ('': the texture set's)."""
+    o = getattr(obj, 'fss_ao_bake', None)
+    path = (getattr(o, f'tex_file_{g}', '') or '').strip()
+    return (os.path.normpath(bpy.path.abspath(path)) if path else ''), (getattr(o, f'tex_uv_{g}', '') or '').strip()
+
+
+def source_problem(scene, obj, g, kind=None):
+    """Why an object does not have its To Master source of a layer ('' when it has): no texture in a slot of its,
+    no file, a file that is not there, no colour attribute to read."""
+    kind = kind or layer_source(scene, obj, g)
+    if kind == 'TEXTURE_SLOT':
+        if g not in SLOT_PROPS:
+            return f'no texture slot for {g}'
+        files = slot_files(obj, g)
+        used = {i for i, sl in enumerate(obj.material_slots) if sl.material is not None}
+        miss = [obj.material_slots[i].material.name for i in sorted(used) if not files.get(i)]
+        if miss:
+            return f"no {SLOT_WORDS[g]} texture in {', '.join(miss[:3])}"
+        gone = [p for p in {files[i] for i in used} if not os.path.isfile(p)]
+        if gone:
+            return f'{os.path.basename(gone[0])} not found'
+        return ''
+    if kind == 'TEXTURE_FILE':
+        path, uv = texture_file(obj, g)
+        if not path:
+            return 'choose the texture file'
+        if not os.path.isfile(path):
+            return f'{os.path.basename(path)} not found'
+        if uv and uv not in getattr(obj.data, 'uv_layers', {}):
+            return f'no UV map {uv}'
+        return ''
+    if kind == 'VERTEX_COLOR':
+        ca = getattr(obj.data, 'color_attributes', None)
+        read = values.resolve(scene, 'vc_attribute', obj)
+        if ca is None or (read == 'SECOND' and len(ca) < 2):
+            return 'no second colour attribute'
+        if read == 'ACTIVE' and ca.active_color is None:
+            return 'no colour attribute'
+    return ''
+
+
+def source_specs(scene, obj, source=None):
+    """{layer: spec} of an item's To Master sources (hand-off 3b): kind, and per kind its file and UV map
+    (TEXTURE_FILE), the files of its material slots (TEXTURE_SLOT), its component (VERTEX_COLOR and TEXTURE_FILE of
+    a grey layer), its value (CUSTOM); the material channels' from source (a shared mesh's bake copy)."""
+    out = {}
+    if obj is None:
+        return out
+    for g in SOURCE_LAYERS:
+        o = source if (source is not None and g in core.CHANNEL_GROUPS) else obj
+        kind = layer_source(scene, o, g)
+        spec = dict(kind=kind)
+        comp_key = f'{g}_comp'
+        if comp_key in values.SPEC:
+            spec['comp'] = COMPONENTS.index(values.resolve(scene, comp_key, o))
+        if kind == 'TEXTURE_FILE':
+            spec['path'], spec['uv'] = texture_file(o, g)
+        elif kind == 'TEXTURE_SLOT' and g in SLOT_PROPS:
+            spec['files'] = {str(i): p for i, p in slot_files(o, g).items()}
+            spec['materials'] = {str(i): sl.material.name for i, sl in enumerate(o.material_slots)
+                                 if sl.material is not None}
+        elif kind == 'CUSTOM':
+            st = getattr(o, 'fss_ao_bake', None)
+            spec['value'] = round(float(getattr(st, f'{g}_value', 1.0 if g == 'ao' else core.CURV_FLAT / 65535.0)),
+                                  6) if g in ('ao', 'curv') else None
+        out[g] = spec
+    return out
 
 
 VC_GROUPS = ('ao', 'albedo', 'rough', 'metal', 'emis')  # decisions 88, 95: the channels with a vertex colour source

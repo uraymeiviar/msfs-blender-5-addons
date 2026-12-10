@@ -256,9 +256,12 @@ class Target:
 
 CH_SLOTS = {'albedo': (P_BASE, 'base colour'), 'emis': (P_EMIS, 'emissive'), 'rough': (P_ORM, 'ORM'),
             'metal': (P_ORM, 'ORM')}
-CH_COLUMNS = {'albedo': (0, 1, 2), 'emis': (0, 1, 2), 'rough': (1,), 'metal': (2,)}
-CH_NEW = {'albedo': 65535, 'emis': 0, 'rough': 0, 'metal': 0}  # a new separate file where nothing is written
-CH_FILES = {'albedo': '_ALBD_RGB16.png', 'emis': '.emissive.png', 'rough': '.roughness.png', 'metal': '.metal.png'}
+CH_COLUMNS = {'albedo': (0, 1, 2), 'emis': (0, 1, 2), 'rough': (1,), 'metal': (2,), 'lo': (0,), 'gi': (0, 1, 2)}
+# a new separate file where nothing is written (bake-panel redesign hand-off 3b: LO and GI white, as the Preview's)
+CH_NEW = {'albedo': 65535, 'emis': 0, 'rough': 0, 'metal': 0, 'lo': 65535, 'gi': 65535}
+CH_FILES = {'albedo': '_ALBD_RGB16.png', 'emis': '.emissive.png', 'rough': '.roughness.png', 'metal': '.metal.png',
+            'lo': '.lo.png', 'gi': '.gi.png'}  # hand-off 3b: LO grey, GI RGB, in the AO's Output Folder
+LO_FILE_KINDS = ('lo', 'gi')  # hand-off 3b (decisions 14, 15, 24): only a file of the texture set
 ALBEDO_RGBA_FILE = '_ALBD_RGBA16.png'  # decision 111: the albedo's file with Alpha on
 
 
@@ -292,6 +295,8 @@ def channel_name(material, kind, settings=None):
 def channel_in_place(settings, kind):
     """Decision 96: whether a channel is written in place: albedo and emissive by their own Target (SLOT), roughness
     and metal by the AO's (ORM). Settings without the channel's own Target (a script's) follow the AO's."""
+    if kind in LO_FILE_KINDS:  # hand-off 3b: LO and GI have no texture slot
+        return False
     own = getattr(settings, f'{kind}_target', None) if kind in CH_OWN else None
     return own == 'SLOT' if own is not None else settings.target == 'ORM'
 
@@ -333,7 +338,7 @@ class ChannelTarget:
         self.kind = ('SLOT' if kind in CH_OWN else 'ORM') if in_place else 'COMP' if into_ao else 'FILE'
         self.layout = kind
         threads = int(scene.fss_ao_bake.threads)
-        prop, slot = CH_SLOTS[kind]
+        prop, slot = CH_SLOTS.get(kind, (None, kind.upper()))
         if into_ao:  # decision 113: the AO's Separate File (Red (ORM)), its green or blue; new: white
             path = os.path.join(output_folder(scene), file_name(material, settings))
             if os.path.isfile(path):
@@ -369,7 +374,7 @@ class ChannelTarget:
                 os.makedirs(backup_dir, exist_ok=True)
                 shutil.copy2(path, self.backup)
         else:
-            grey = kind in CH_GREY  # decision 86: one channel, PNG colour type 0
+            grey = kind in CH_GREY or kind == 'lo'  # decision 86: one channel, PNG colour type 0 (hand-off 3b: LO)
             if grey:
                 self.cols = (0,)
             nch = 1 if grey else 4 if self.alpha else 3
@@ -805,9 +810,7 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
     folder = store.bake_folder()
     settings = settings or material.fss_ao_apply
     curv = kind == 'curv'
-    lo = kind in core.LO_KINDS  # light-occlusion journal decision 16: LO and GI, for the Preview only
-    if lo and not getattr(target, 'in_memory', False):
-        return dict(material=material.name, error='LO and GI are not applied to textures yet (Preview only)')
+    lo = kind in core.LO_KINDS  # light-occlusion journal decision 16: LO and GI (hand-off 3b: into a file too)
     # decision 39: Apply's Occlusion, into a texture only (the Preview's AO stays the AO)
     occ = scene_occlusion(scene) if kind == 'ao' and not getattr(target, 'in_memory', False) else 'AO'
     chan = kind in core.CHANNEL_KINDS or lo  # decision 82: a material channel (LO and GI copied as one)
@@ -1473,7 +1476,8 @@ def apply_kinds(scene):
     """The kinds Apply writes, from the panel's ticks (decisions 54, 55, 82)."""
     s = scene.fss_ao_bake
     kinds = (['ao'] if s.apply_ao else []) + (['curv'] if s.apply_cm else [])
-    return kinds + [g for g in core.CHANNEL_GROUPS if getattr(s, f'apply_{g}', False)]
+    kinds += [g for g in core.CHANNEL_GROUPS if getattr(s, f'apply_{g}', False)]
+    return kinds + [g for g in LO_FILE_KINDS if getattr(s, f'apply_{g}', False)]  # bake-panel redesign hand-off 3b
 
 
 LAYER_WORDS = dict(ao='AO', curv='Curvature', lo='LO', **core.CHANNEL_NAMES)
@@ -1530,7 +1534,7 @@ def apply_steps(context, materials, objects=None, outdated='APPLY', faces=None, 
     kinds = apply_kinds(context.scene)
     # decision 110: a set of Skip-AO-Bake objects only (decision 112) takes the material channels alone
     jobs = [(m, k) for m in materials for k in kinds
-            if not (k in ('ao', 'curv') and (store._state['sets'].get(m.name) or {}).get('channels_only'))]
+            if not (k in ('ao', 'curv', 'lo', 'gi') and (store._state['sets'].get(m.name) or {}).get('channels_only'))]
     n = len(jobs)
     ctx_cache = {}  # decision 82: a master's copy_context once for a texture set's channels
     for i, (material, kind) in enumerate(jobs):
@@ -1627,17 +1631,32 @@ def report_lines(rep):
 # Fetch (decisions 93, 94): a master read at every face corner into the mesh's colour attribute (the masters only read)
 # ---------------------------------------------------------------------------------------------------------------------
 
-FETCH = {'ALBEDO': ('albedo',), 'ORM': ('ao', 'rough', 'metal'), 'EMIS': ('emis',)}
-FETCH_NAMES = {'ALBEDO': 'Albedo', 'ORM': 'ORM', 'EMIS': 'Emis'}
-FETCH_COLS = {'ao': (0,), 'rough': (1,), 'metal': (2,), 'albedo': (0, 1, 2), 'emis': (0, 1, 2)}
+# bake-panel redesign hand-off 3b (decisions 14, 15, 24): LO into its component (lo_comp, red unless chosen), GI into
+# the colour, each on its own (they share the attribute)
+FETCH = {'ALBEDO': ('albedo',), 'ORM': ('ao', 'rough', 'metal'), 'EMIS': ('emis',), 'LO': ('lo',), 'GI': ('gi',)}
+FETCH_NAMES = {'ALBEDO': 'Albedo', 'ORM': 'ORM', 'EMIS': 'Emis', 'LO': 'LO', 'GI': 'GI'}
+FETCH_COLS = {'ao': (0,), 'rough': (1,), 'metal': (2,), 'albedo': (0, 1, 2), 'emis': (0, 1, 2), 'lo': (0,),
+              'gi': (0, 1, 2)}
+FETCH_WORDS = dict(store.core.CHANNEL_NAMES, ao='AO', lo='LO', gi='GI')
+
+
+def fetch_cols(scene, obj, group):
+    """The colour attribute's components a group goes into: LO its object's component (hand-off 3b), else
+    FETCH_COLS."""
+    if group == 'lo':
+        return ('RGBA'.index(str(store.values.resolve(scene, 'lo_comp', obj))),)
+    return FETCH_COLS[group]
 FETCH_ATTR = 'FSS_Bake'  # decision 94: the second attribute added beside a mesh's only one
 FETCH_RADIUS = 4  # px: a corner whose four nearest texels are none of its triangle's looks this far for one
 
 
 def fetch_grade(item, group):
-    """The grade of a master's group for Fetch: the AO's (item['grade']) or a channel's (ch_grades)."""
+    """The grade of a master's group for Fetch: the AO's (item['grade']) or a channel's (ch_grades); LO and GI their
+    baked layers' own (lo_base, hand-off 3b)."""
     if group == 'ao':
         return item.get('grade', 'MISSING')
+    if group in core.LO_GROUPS:
+        return (item.get('lo_base') or {}).get(group, 'MISSING')
     return (item.get('ch_grades') or {}).get(group, 'MISSING')
 
 
@@ -1653,7 +1672,7 @@ def corner_values(folder, stem, group):
     position over the four nearest texels that are the triangle's own baked ones (its face in the .ao.map, filled;
     never a neighbour's island), renormalized; with none of them, the nearest own texel within FETCH_RADIUS px.
     Returns (values, tri_src, fallbacks). The images are read whole."""
-    kinds = core.CHANNEL_KINDS.get(group, ('ao',))
+    kinds = core.CHANNEL_KINDS.get(group) or core.LO_KINDS.get(group) or ('ao',)  # hand-off 3b: LO and GI too
     m = core.load_master(folder, stem, kind=kinds[0])
     if m is None:
         return None, None, 0
@@ -1765,7 +1784,7 @@ def fetch_vertex_color(context, objects, what, read='SECOND'):
             continue
         stale = [g for g in groups if fetch_grade(item, g) == 'MESH']
         groups = [g for g in groups if g not in stale]
-        notes = [f"{', '.join(store.core.CHANNEL_NAMES.get(g, 'AO') for g in stale)} skipped (mesh changed since "
+        notes = [f"{', '.join(FETCH_WORDS[g] for g in stale)} skipped (mesh changed since "
                  f"its bake)"] if stale else []
         if not groups:
             lines.append(f'{obj.name}: ' + '; '.join(notes))
@@ -1800,13 +1819,13 @@ def fetch_vertex_color(context, objects, what, read='SECOND'):
         fb = 0
         entry = (store.read_index(folder).get('masters') or {}).get(stem)
         for g in groups:
-            aid, _rec = store.core.layer_source(folder, stem, entry, g)  # decision 57: an older layout's
+            aid = None if g in core.LO_GROUPS else store.core.layer_source(folder, stem, entry, g)[0]  # decision 57
             vals, tri_src, fallbacks = corner_values(folder, store.core.layout_stem(stem, aid), g)
             if vals is None:
-                notes.append(f"{store.core.CHANNEL_NAMES.get(g, 'AO')} skipped (its master files are missing)")
+                notes.append(f"{FETCH_WORDS[g]} skipped (its master files are missing)")
                 continue
             if len(tri_src) and int(tri_src.max()) >= len(ev['loops']):
-                notes.append(f"{store.core.CHANNEL_NAMES.get(g, 'AO')} skipped (fewer triangles than baked)")
+                notes.append(f"{FETCH_WORDS[g]} skipped (fewer triangles than baked)")
                 continue
             fb += fallbacks
             loops = ev['loops'][tri_src].ravel()
@@ -1814,7 +1833,7 @@ def fetch_vertex_color(context, objects, what, read='SECOND'):
             ok = ~np.isnan(v[:, 0])
             n = len(me.loops)
             cnt = np.bincount(loops[ok], minlength=n)
-            for c, col in enumerate(FETCH_COLS[g]):
+            for c, col in enumerate(fetch_cols(context.scene, obj, g)):
                 s = np.bincount(loops[ok], weights=v[ok, c], minlength=n)
                 has = cnt > 0
                 cols[has, col] = s[has] / cnt[has]  # a corner of several triangles of one polygon: the mean
@@ -1828,7 +1847,7 @@ def fetch_vertex_color(context, objects, what, read='SECOND'):
         corners = int(got_any.sum())
         written += corners
         done_meshes[me.name] = obj.name
-        names = ', '.join(store.core.CHANNEL_NAMES.get(g, 'AO') for g in groups)
+        names = ', '.join(FETCH_WORDS[g] for g in groups)
         lines.append(f'{obj.name}: {corners} corners of {target.name} ({names})'
                      + (f', {fb} read from the nearest texel' if fb else '')
                      + (f"; {'; '.join(notes)}" if notes else ''))

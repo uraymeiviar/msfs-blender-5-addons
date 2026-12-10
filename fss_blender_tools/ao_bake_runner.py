@@ -1904,6 +1904,7 @@ def _cv_json(v):
     """A Custom value for the index and the result: a float, or a colour's list of 3."""
     return [float(c) for c in v] if isinstance(v, (list, tuple)) else float(v)
 VC_COMP = {'ao': 0, 'rough': 1, 'metal': 2, 'albedo': None, 'emis': None}  # the colour's component (None: RGB)
+VC_COMP_ITEM = {}  # hand-off 3b: the item's own component of a grey layer (0 to 3: red, green, blue, alpha)
 VC_NAMES = {'ao': 'AO from Vertex Color Red', 'rough': 'Roughness from Vertex Color Green',
             'metal': 'Metal from Vertex Color Blue', 'albedo': 'Albedo from Vertex Color',
             'emis': 'Emissive from Vertex Color'}  # decision 95: the emissive too
@@ -1946,9 +1947,11 @@ def vc_material(attr, group, image):
     em.inputs['Strength'].default_value = 1.0
     ca = nt.nodes.new('ShaderNodeVertexColor')
     ca.layer_name = attr
-    comp = VC_COMP[group]
+    comp = VC_COMP[group] if VC_COMP[group] is None else VC_COMP_ITEM.get(group, VC_COMP[group])  # hand-off 3b
     if comp is None:
         nt.links.new(ca.outputs['Color'], em.inputs['Color'])
+    elif comp == 3:  # hand-off 3b: the alpha
+        nt.links.new(ca.outputs['Alpha'], em.inputs['Color'])
     else:
         sep = nt.nodes.new('ShaderNodeSeparateColor')
         nt.links.new(ca.outputs['Color'], sep.inputs[0])
@@ -2103,8 +2106,26 @@ def channel_item(item, coll, ao=False):
                 why = 'a new layout (the mesh changed)' if not kept and old else 'no master of it'
                 notes.append(f'{src_name}: Multiply with {why}, as Overwrite')
                 log(f"  {item['name']}: {src_name} Multiply with {why}: multiplied onto 1.0 (as Overwrite)")
+    # bake-panel redesign hand-off 3b (decision 19): a To Master job's Blend with Master, every method, every source
+    # (Multiply of the vertex colour and Custom sources as above); onto the layer's image of a kept layout
+    how = {g: 'MULTIPLY' for g in mult}
+    to_bl = source_module().to_blend() if SET.get('to_master') else None
+    if to_bl is not None:
+        for g in groups:
+            if eff.get(g) == 'MULTIPLY':
+                continue
+            paths = [core.image_paths(FOLDER, key, k)[0] for k in KINDS[g]]
+            if kept and all(os.path.isfile(p_) for p_ in paths) and (g == 'ao' or g in old_ch):
+                mult[g] = paths + [p_ if os.path.isfile(p_) else None
+                                   for p_ in (core.image_paths(FOLDER, key, k)[0] for k in kinds_of[g][len(paths):])]
+                eff[g] = how[g] = to_bl['mode']
+            else:
+                eff[g] = 'OVERWRITE'
+                why = 'a new layout (the mesh changed)' if not kept and old else 'no master of it'
+                notes.append(f'{NAMES[g]}: Blend with {why}, as Replace')
+                log(f"  {item['name']}: {NAMES[g]} Blend with {why}: as Replace")
     # the AO's product of its multiplies since the last trace or Overwrite (rule item 4)
-    ao_traced = 'ao' in mult and old_src.get('mode') != 'OVERWRITE'
+    ao_traced = 'ao' in mult and how.get('ao') == 'MULTIPLY' and old_src.get('mode') != 'OVERWRITE'
     vc_prev = core.image_paths(FOLDER, key, 'ao_vc')[0]
     vc_prev = vc_prev if ao_traced and old_src.get('mode') == 'MULTIPLY' and os.path.isfile(vc_prev) else None
     # the skirt's corners as weights of their source triangle's corners (build_master's skirt_src, its 3D points)
@@ -2341,6 +2362,9 @@ def channel_item(item, coll, ao=False):
             if g not in mult or mult[g][c] is None:
                 return w_.write_rows
             cur = lib.read_whole(mult[g][c])
+            if how.get(g, 'MULTIPLY') != 'MULTIPLY':  # hand-off 3b: Most Lit, Darkest, Average (decision 19)
+                return source_module().blend_rows(w_.write_rows, cur, how[g], to_bl['weight'],
+                                                  g in ('albedo', 'emis') and c < 3)
             at = [0]
 
             def rows(values, codes):
@@ -2379,6 +2403,19 @@ def channel_item(item, coll, ao=False):
                           + list(core.image_paths(FOLDER, key, 'ao_vc'))
                           + [p for g in core.CHANNEL_GROUPS for p in core.channel_paths(FOLDER, key, g, True)])
         raw = core.image_paths(FOLDER, key, 'ao.raw')[0]
+        # hand-off 3b: a To Master job's blend kept for Undo Blend (the images it replaces and the layers' records)
+        blended = [g for g in groups if g in mult] if SET.get('to_master') else []
+        undo = None
+        if blended:
+            vc_path = core.image_paths(FOLDER, key, 'ao_vc')[0]
+            rep = [p_ for g in blended for p_ in mult[g] if p_]
+            if 'ao' in blended:
+                rep += [raw, vc_path]
+            # an optional component (the albedo's alpha) the blend writes or removes: kept or removed by Undo too
+            extra = [core.image_paths(FOLDER, key, k)[0] for g in blended for k in core.CHANNEL_EXTRA.get(g, ())]
+            rep += [p_ for p_ in extra if p_ not in rep]
+            undo = source_module().save_undo(key, blended, old, rep,
+                                             ([raw, vc_path] if 'ao' in blended else []) + extra)
         if ao_traced and not os.path.isfile(raw):  # the traced AO before the multiply: what a denoise starts from
             shutil.copy2(core.image_paths(FOLDER, key)[0], raw)
         for j, w_ in enumerate(writers):
@@ -2430,13 +2467,21 @@ def channel_item(item, coll, ao=False):
             ch[g]['source'] = dict(vertex_color=vc_attr, attribute=VC_ATTRIBUTE, mode=eff[g])
         elif g in cv:  # decision 99
             ch[g]['source'] = dict(custom=_cv_json(cv_vals[g]), mode=eff[g])
+        elif how.get(g):  # hand-off 3b: the material blended into the master
+            ch[g]['source'] = dict(material=True, mode=eff[g])
         if len(kinds_of[g]) > len(KINDS[g]) or (eff.get(g) == 'MULTIPLY' and (old_ch.get(g) or {}).get('alpha')):
             ch[g]['alpha'] = True  # decision 111: the albedo's alpha
     if 'ao' in groups:  # rule item 4: the AO from the vertex colour
         attrs = (list(old_src.get('attributes') or ()) if 'ao' in mult else []) + [vc_attr]
+        # hand-off 3b: Most Lit, Darkest or Average onto a traced AO keeps its grades and denoise record (its raw bake
+        # and product removed: a later denoise would lose the blend)
+        other = eff.get('ao') not in ('OVERWRITE', 'MULTIPLY', None)
         entry['ao_source'] = dict(vertex_color=vc_attr, attribute=VC_ATTRIBUTE,
-                                  mode='MULTIPLY' if ao_traced else 'OVERWRITE', attributes=attrs)
-        if not ao_traced:
+                                  mode=eff['ao'] if other else 'MULTIPLY' if ao_traced else 'OVERWRITE',
+                                  attributes=attrs)
+        if other and eff['ao'] == 'AVERAGE':
+            entry['ao_source']['weight'] = float(to_bl['weight'])
+        if not ao_traced and not other:
             entry['denoise'] = None
         entry.update(mesh_hash=mh, topo_hash=th, baked_at=stamp)
         entry.pop('ao_blends', None)  # light-occlusion journal decision 70: a new AO, the blends gone
@@ -2449,6 +2494,8 @@ def channel_item(item, coll, ao=False):
     if older:
         entry['older'] = older
     update_index(entry)
+    if undo is not None:  # hand-off 3b: the record with the layers' new stamps
+        source_module().finish_undo(key, undo)
     for g, names in sorted(skipped.items()):
         notes.append(f"{NAMES[g]} skipped for {', '.join(names)} (no Principled BSDF on the Material "
                      f"Output)")
@@ -2492,8 +2539,9 @@ JOB_SET = dict(SET)  # the job's settings; an item's own (bake-panel redesign ha
 def use_item_settings(item):
     """Bake-panel redesign hand-off 3a, step 2: the item's own settings (its object's and mesh's values, Default:
     Default Settings') in place of the job's while it bakes; the baker, the device and the threads stay the job's."""
-    global SET, SPLIT, OPTIX_SAMPLES, CH_SAMPLES, VC, VC_ATTRIBUTE, CV
+    global SET, SPLIT, OPTIX_SAMPLES, CH_SAMPLES, VC, VC_ATTRIBUTE, CV, VC_COMP_ITEM
     SET = dict(JOB_SET, **(item.get('settings') or {}))
+    VC_COMP_ITEM = {g: int(c) for g, c in (SET.get('vc_comp') or {}).items()}  # hand-off 3b: the component read
     SPLIT = bool(SET.get('sample_split'))
     OPTIX_SAMPLES = int(SET.get('optix_samples') or 4096)
     CH_SAMPLES = (int(os.environ.get('FSS_AO_BAKE_CHANNEL_SAMPLES') or 0) or int(SET.get('channel_samples') or 0)
@@ -2503,11 +2551,28 @@ def use_item_settings(item):
     CV = dict(SET.get('custom_value') or {})
 
 
+_SRC = {}
+
+
+def source_module():
+    """To Master from a source (bake-panel redesign hand-off 3b), loaded by file path like the core."""
+    if 'mod' not in _SRC:
+        spec = importlib.util.spec_from_file_location('_fss_ao_bake_source', os.path.join(HERE, 'ao_bake_source.py'))
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules['_fss_ao_bake_source'] = mod
+        spec.loader.exec_module(mod)
+        mod.init(globals(), core)
+        _SRC['mod'] = mod
+    return _SRC['mod']
+
+
 def run_item(item, coll):
     """One job item (a generator, as bake_item): its AO (with curvature and denoise), or its curvature and denoise
     alone, then its material channels (decision 79); an LO item (layer 'LO'), its LO and GI. Its own settings first
-    (hand-off 3a)."""
+    (hand-off 3a). A To Master job (hand-off 3b): each layer from its source (ao_bake_source)."""
     use_item_settings(item)
+    if SET.get('to_master'):
+        return (yield from source_module().to_master_item(item, coll))
     if item.get('layer') == 'LO':  # light-occlusion journal decision 16
         return (yield from lo_module().lo_item(item))
     res = None

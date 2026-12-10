@@ -220,21 +220,33 @@ VC_MODES = [  # decision 89
 ]
 
 
-def _source_items(g, comp=None):
+SLOT_NAMES = {'albedo': 'the Base Color texture', 'rough': "the ORM texture's green",
+              'metal': "the ORM texture's blue", 'emis': 'the Emissive texture', 'ao': "the ORM texture's red"}
+
+
+def _source_items(g, comp=None, key=None):
     """Decisions 99 and 100: the source of the roughness, metal, albedo or emissive bake (one choice); comp: the
-    vertex colour's component (None: its colour)."""
+    vertex colour's component (None: its colour). Bake-panel redesign hand-off 3b (decisions 10, 27): Texture Slot
+    (the texture set's own texture) and Texture File (a file of the object's, through a UV map of its)."""
     vc_name = f'Vertex Color {comp}' if comp else 'Vertex Color'
-    vc_desc = (f"The {comp.lower()} of a colour attribute of the mesh (Read)" if comp else
+    vc_desc = (f"A component of a colour attribute of the mesh (Read; {comp.lower()} unless chosen)" if comp else
                "The colour of a colour attribute of the mesh (Read)")
     what = 'value' if comp else 'colour'
     return [('MATERIAL', 'Material', f"The {g} of the object's material", 0),
             ('VERTEX_COLOR', vc_name, vc_desc, 1),
             ('CUSTOM', 'Custom', f"The object's own {g} {what} (set on the active object below), the same on every "
-             "face", 2)]
+             "face", 2),
+            ('TEXTURE_SLOT', 'Texture Slot', f"The texture in {SLOT_NAMES[key]} of the object's texture set, read "
+             "through its UV map as it is (not what the material makes of it)", 3),
+            ('TEXTURE_FILE', 'Texture File', "A texture file of the object's, read as it is through the UV map "
+             "chosen", 4)]
 
 
 def _source_get(g):
     def get(self):
+        tex = int(getattr(self, f'tex_{g}', 0) or 0)  # hand-off 3b: 1 Texture Slot, 2 Texture File
+        if tex in (1, 2):
+            return 2 + tex
         return 2 if getattr(self, f'cv_{g}') else (1 if getattr(self, f'vc_{g}') else 0)
     return get
 
@@ -243,7 +255,32 @@ def _source_set(g):
     def set_(self, value):
         setattr(self, f'vc_{g}', value == 1)
         setattr(self, f'cv_{g}', value == 2)
+        setattr(self, f'tex_{g}', value - 2 if value in (3, 4) else 0)
     return set_
+
+
+# hand-off 3b (decisions 10, 24, 27): To Master's sources of the AO, the curvature, LO and GI, and the component of a
+# vertex colour or a texture file a grey layer reads
+AO_SOURCES = [
+    ('VERTEX_COLOR', 'Vertex Color', "A component of a colour attribute of the mesh (Read; red unless chosen)", 0),
+    ('TEXTURE_SLOT', 'Texture Slot', "The red of the ORM texture of the object's texture set, through its UV map", 1),
+    ('TEXTURE_FILE', 'Texture File', "A texture file of the object's, read as it is through the UV map chosen", 2),
+    ('CUSTOM', 'Custom', "The object's own AO value, the same on every face", 3)]
+CURV_SOURCES = [
+    ('TEXTURE_FILE', 'Texture File', "A curvature map of the object's (0.5 flat), read through the UV map chosen", 0),
+    ('VERTEX_COLOR', 'Vertex Color', "A component of a colour attribute of the mesh (Read; red unless chosen)", 1),
+    ('CUSTOM', 'Custom', "The object's own curvature value (0.5 flat), the same on every face", 2)]
+LO_SOURCES = [
+    ('TEXTURE_FILE', 'Texture File', "A texture file of the object's, read as it is through the UV map chosen", 0),
+    ('VERTEX_COLOR', 'Vertex Color', "A colour attribute of the mesh (Read)", 1)]
+COMPONENT_ITEMS = [('R', 'Red', 'The red component'), ('G', 'Green', 'The green component'),
+                   ('B', 'Blue', 'The blue component'), ('A', 'Alpha', 'The alpha (a file without one: 1)')]
+
+
+def _comp_prop(default, what):
+    return bpy.props.EnumProperty(name="Component", items=COMPONENT_ITEMS, default=default,
+                                  description=f"The component of the vertex colour or the texture file {what} reads "
+                                  "(a grey file's grey whatever is chosen)")
 
 
 POSE_COMBINES = [  # bake-panel redesign decision 12: Frame Blending
@@ -443,10 +480,10 @@ class FSS_AOBakeSettings(bpy.types.PropertyGroup):
     # the choice kept in vc_<g> and cv_<g>, so a file's ticked vertex colour source carries over
     cv_rough: bpy.props.BoolProperty(name="Roughness from Custom Value", default=False)
     cv_metal: bpy.props.BoolProperty(name="Metal from Custom Value", default=False)
-    rough_source: bpy.props.EnumProperty(name="Roughness", items=_source_items('roughness', 'Green'),
+    rough_source: bpy.props.EnumProperty(name="Roughness", items=_source_items('roughness', 'Green', 'rough'),
                                          get=_source_get('rough'), set=_source_set('rough'),
                                          description="Where the roughness bake takes its value from")
-    metal_source: bpy.props.EnumProperty(name="Metal", items=_source_items('metal', 'Blue'),
+    metal_source: bpy.props.EnumProperty(name="Metal", items=_source_items('metal', 'Blue', 'metal'),
                                          get=_source_get('metal'), set=_source_set('metal'),
                                          description="Where the metal bake takes its value from")
     cv_rough_mode: bpy.props.EnumProperty(name="Mode", default='OVERWRITE', items=VC_MODES)
@@ -454,10 +491,10 @@ class FSS_AOBakeSettings(bpy.types.PropertyGroup):
     # decision 100: the albedo and the emissive from the object's own colour too
     cv_albedo: bpy.props.BoolProperty(name="Albedo from Custom Color", default=False)
     cv_emis: bpy.props.BoolProperty(name="Emissive from Custom Color", default=False)
-    albedo_source: bpy.props.EnumProperty(name="Albedo", items=_source_items('albedo'),
+    albedo_source: bpy.props.EnumProperty(name="Albedo", items=_source_items('albedo', None, 'albedo'),
                                           get=_source_get('albedo'), set=_source_set('albedo'),
                                           description="Where the albedo bake takes its colour from")
-    emis_source: bpy.props.EnumProperty(name="Emissive", items=_source_items('emissive colour'),
+    emis_source: bpy.props.EnumProperty(name="Emissive", items=_source_items('emissive colour', None, 'emis'),
                                         get=_source_get('emis'), set=_source_set('emis'),
                                         description="Where the emissive bake takes its colour from")
     cv_albedo_mode: bpy.props.EnumProperty(name="Mode", default='OVERWRITE', items=VC_MODES)
@@ -465,6 +502,35 @@ class FSS_AOBakeSettings(bpy.types.PropertyGroup):
     # light-occlusion journal decision 64: the AO's Custom value, painted on selected faces in Edit Mode only
     cv_ao_mode: bpy.props.EnumProperty(name="Mode", default='OVERWRITE', items=VC_MODES)
     cv_alpha_mode: bpy.props.EnumProperty(name="Mode", default='OVERWRITE', items=VC_MODES)
+    tex_albedo: bpy.props.IntProperty(default=0, min=0, max=2, options={'HIDDEN'})  # hand-off 3b: <g>_source's
+    tex_rough: bpy.props.IntProperty(default=0, min=0, max=2, options={'HIDDEN'})  # Texture Slot (1) or File (2)
+    tex_metal: bpy.props.IntProperty(default=0, min=0, max=2, options={'HIDDEN'})
+    tex_emis: bpy.props.IntProperty(default=0, min=0, max=2, options={'HIDDEN'})
+    # bake-panel redesign hand-off 3b (decisions 10, 24, 27): To Master's sources of the AO, the curvature, LO and GI
+    # (the channels' in <g>_source, a texture's choice kept in tex_<g>), the component a grey layer reads
+    ao_source: bpy.props.EnumProperty(name="AO", items=AO_SOURCES, default='VERTEX_COLOR',
+                                      description="Where To Master takes the AO from")
+    curv_source: bpy.props.EnumProperty(name="Curvature", items=CURV_SOURCES, default='TEXTURE_FILE',
+                                        description="Where To Master takes the curvature from")
+    lo_source: bpy.props.EnumProperty(name="LO", items=LO_SOURCES, default='TEXTURE_FILE',
+                                      description="Where To Master takes the LO from")
+    gi_source: bpy.props.EnumProperty(name="GI", items=LO_SOURCES, default='TEXTURE_FILE',
+                                      description="Where To Master takes the GI tint from")
+    ao_comp: _comp_prop('R', 'AO')
+    rough_comp: _comp_prop('G', 'Roughness')
+    metal_comp: _comp_prop('B', 'Metal')
+    curv_comp: _comp_prop('R', 'Curvature')
+    lo_comp: _comp_prop('R', 'LO')
+    # a job of the queue (never drawn): To Master (each layer from its source) and its Blend with Master
+    to_master: bpy.props.BoolProperty(default=False, options={'HIDDEN'})
+    to_blend: bpy.props.BoolProperty(default=False, options={'HIDDEN'})
+    # hand-off 3b (decisions 14, 15, 24): From Master of LO and GI into the texture set's file
+    apply_lo: bpy.props.BoolProperty(name="LO", default=False,
+                                     description="From Master writes the LO masters into <material>.lo.png in the "
+                                     "Output Folder")
+    apply_gi: bpy.props.BoolProperty(name="GI", default=False,
+                                     description="From Master writes the GI masters into <material>.gi.png in the "
+                                     "Output Folder")
     # decision 64, Session 56 (the maintainer): the paint's own ticks in Edit Mode, never the bake's; all off, and
     # cleared at every entry into Edit Mode (clear_paint_ticks), so each paint starts with nothing ticked
     paint_ao: bpy.props.BoolProperty(name="AO", default=False,
@@ -1072,7 +1138,20 @@ class FSS_AOObjectSettings(bpy.types.PropertyGroup):
                                               "Color would give it (kept with the object, whatever its material)")
     ao_value: bpy.props.FloatProperty(name="AO", default=1.0, min=0.0, max=1.0, subtype='FACTOR',
                                       description="The AO Run paints on this object's selected faces in Edit Mode "
-                                      "(1.0 white, no occlusion)")
+                                      "(1.0 white, no occlusion); To Master's Custom AO")
+    # bake-panel redesign hand-off 3b (decisions 10, 27): To Master's Custom curvature and Texture Files
+    curv_value: bpy.props.FloatProperty(name="Curvature", default=0.5, min=0.0, max=1.0, subtype='FACTOR',
+                                        description="To Master's Custom curvature of this object (0.5 flat)")
+
+
+for _g, _what in (('ao', 'AO'), ('curv', 'curvature'), ('lo', 'LO'), ('gi', 'GI tint'), ('albedo', 'albedo'),
+                  ('rough', 'roughness'), ('metal', 'metal'), ('emis', 'emissive colour')):
+    FSS_AOObjectSettings.__annotations__[f'tex_file_{_g}'] = bpy.props.StringProperty(
+        name="File", subtype='FILE_PATH',
+        description=f"To Master's Texture File of the {_what}: read as it is, through the UV map below")
+    FSS_AOObjectSettings.__annotations__[f'tex_uv_{_g}'] = bpy.props.StringProperty(
+        name="UV Map", description="The UV map the texture file is read through (empty: the texture set's, the one "
+        "the master is laid out from)")
 
 
 # bake-panel redesign hand-off 3a (decisions 6, 48, 52): the per-mesh and per-object values with Default
@@ -1605,7 +1684,7 @@ def apply_problems(context):
     ticked to apply)."""
     s = context.scene.fss_ao_bake
     lines = []
-    if ((s.apply_ao or s.apply_cm or apply_groups(s)) and context.selected_objects
+    if ((s.apply_ao or s.apply_cm or apply_groups(s) or s.apply_lo or s.apply_gi) and context.selected_objects
             and store._state['refreshed'] is not None):
         ticked, blocked = apply_check(context)
         if not ticked:
@@ -1932,6 +2011,8 @@ class FSS_OT_AOBakeStart(bpy.types.Operator):
         sync_state(context)
         items = store._state['items']
         s = context.scene.fss_ao_bake
+        if getattr(s, 'to_master', False):  # bake-panel redesign hand-off 3b
+            return FSS_OT_AOBakeStart._plan_to_master(self, context, s)  # the queue passes its _Shim as self
         groups = bake_groups(s)  # decision 79: the material channels
         lo_groups = store.lo_layers_wanted(s)  # light-occlusion journal decision 16
         if not (s.bake_ao or s.curvature or groups or lo_groups):
@@ -1959,6 +2040,34 @@ class FSS_OT_AOBakeStart(bpy.types.Operator):
         if not stems and not lo:
             if not needs_ao:
                 self.report({'INFO'}, 'AO Bake: nothing to bake')
+            return {'CANCELLED'}
+        return dict(what=what, channels=channels, lo=lo)
+
+    def _plan_to_master(self, context, s):
+        """Bake-panel redesign hand-off 3b: a To Master job writes the chosen layers of each selected master from
+        their sources, whatever their grades (the source replaces the master's layer or blends into it); the AO,
+        the curvature, LO and GI not for a master of the material channels alone (decision 110)."""
+        items = store._state['items']
+        groups = bake_groups(s)
+        lo_groups = store.lo_layers_wanted(s)
+        what, channels, lo, only = {}, {}, {}, []
+        for stem in store.items_for_objects(context.selected_objects):
+            it = items[stem]
+            co = bool(it.get('channels_only'))
+            ao, cm = bool(s.bake_ao) and not co, bool(s.curvature) and not co
+            if co and (s.bake_ao or s.curvature or lo_groups):
+                only.append(it['name'])
+            if groups:
+                channels[stem] = list(groups)
+            if lo_groups and not co:
+                lo[stem] = list(lo_groups)
+            if ao or cm or channels.get(stem):
+                what[stem] = (ao, cm, False)
+        if only:
+            self.report({'WARNING'}, f"To Master: {len(only)} object(s) bake the material channels only (Skip AO "
+                        f"Bake): {', '.join(only[:5])}")
+        if not what and not lo:
+            self.report({'INFO'}, 'To Master: nothing to write')
             return {'CANCELLED'}
         return dict(what=what, channels=channels, lo=lo)
 
@@ -3033,7 +3142,7 @@ def target_problems(context, material, groups=None):
     if groups is not None:
         from types import SimpleNamespace
         s = SimpleNamespace(apply_ao='ao' in groups, apply_cm='curv' in groups,
-                            **{f'apply_{g}': g in groups for g in store.core.CHANNEL_GROUPS})
+                            **{f'apply_{g}': g in groups for g in store.core.CHANNEL_GROUPS + store.core.LO_GROUPS})
     out = []
     no_ao = set_channels_only(material)  # decision 110: no AO or curvature applied to it
     orm_users = (s.apply_ao and not no_ao) or s.apply_rough or s.apply_metal
@@ -3054,7 +3163,8 @@ def target_problems(context, material, groups=None):
                 out.append(f'{label} file not found: {path or image.name}')
     for kind, on in (('ao', orm_users and a.target == 'FILE'), ('curv', s.apply_cm and not no_ao),
                      ('albedo', s.apply_albedo and a.albedo_target == 'FILE'),
-                     ('emis', s.apply_emis and a.emis_target == 'FILE')):
+                     ('emis', s.apply_emis and a.emis_target == 'FILE'),
+                     ('ao', getattr(s, 'apply_lo', False) or getattr(s, 'apply_gi', False))):  # hand-off 3b
         if on:
             folder = apply_mod.output_folder(context.scene, kind)
             line = f'Output folder cannot be made: {folder}'
