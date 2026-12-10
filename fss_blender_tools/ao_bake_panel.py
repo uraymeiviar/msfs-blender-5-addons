@@ -604,7 +604,7 @@ def enqueue_problem(context, layer, tab):
 
 def enqueue_text(context, layer, tab):
     s = context.scene.fss_ao_bake
-    if context.mode == 'EDIT_MESH' and tab == 'TO':
+    if context.mode == 'EDIT_MESH' and tab == 'TO' and layer not in ('LO', 'CURV'):  # 3b: those two do not paint
         objs = paint_mod.edit_objects(context)
         n_f = sum(o.data.total_face_sel for o in objs)
         how = 'Multiply' if s.run_kind == 'BLEND' and s.blend_mode == 'MULTIPLY' else 'Replace'
@@ -871,7 +871,7 @@ def draw_layer(layout, context, layer):
             value_row(layout, 'curv_width', obj, sel)
             if store._state['refreshed'] is not None and (item or {}).get('cm_grade') == 'NEEDS_AO':
                 layout.label(text='Bakes into the AO master\'s layout: an AO master first', icon='INFO')
-        elif tab == 'TO':
+        elif tab == 'TO' and context.mode != 'EDIT_MESH':  # Edit Mode paints; the curvature is not painted
             draw_source(layout, context, obj, sel, 'curv')
         else:
             draw_from(layout, context, obj, layer)
@@ -1028,6 +1028,8 @@ def draw_lo_to(layout, context, obj, sel):
     row.label(text='Write')
     row.prop(s, 'bake_lo', text='LO', toggle=True)
     row.prop(s, 'bake_gi', text='GI', toggle=True)
+    if context.mode == 'EDIT_MESH':  # Edit Mode paints; LO and GI are not painted (Enqueue says Object Mode)
+        return
     for g in to_groups(context, 'LO'):
         draw_source(layout.column(align=True), context, obj, sel, g)
 
