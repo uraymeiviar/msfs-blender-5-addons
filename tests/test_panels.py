@@ -214,7 +214,8 @@ def test_draw_all():
     materials_calls = []
     bpy.types.FSS_PT_materials.draw(SimpleNamespace(layout=_Layout(materials_calls)), bpy.context)
     ops = [args[0] for name, args, _kwargs in materials_calls if name == 'operator']
-    assert ops == ['fss.materials_refresh'], ops  # before the first Refresh: the button and a hint only
+    # before the first Refresh: the button, a hint and the Emissive Preview section (its Reset and Bloom)
+    assert ops == ['fss.materials_refresh', 'fss.emissive_preview_reset', 'fss.bloom'], ops
     steps = bpy.context.scene.fss_visibility.bl_rna.properties['states']
     assert steps.name == 'Animation Steps', steps.name
     print(f"PASS: test_draw_all ({len(drawn)} panels drawn; Skip Auto Seam in UV Auto Seam only; Packing without Apply and "

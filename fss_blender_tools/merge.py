@@ -629,6 +629,9 @@ class glTF2ExportUserExtension:
         # light-occlusion journal decision 15: the Bake Preview's nodes and images never reach an export
         from . import ao_bake_preview
         ao_bake_preview.before_export()
+        # Emissive Preview: the real emissive values on every material for the export, the preview back after it
+        from . import emissive_preview
+        emissive_preview.before_export()
         self._marked_nodes, self._marked_keep = {}, []
         context = bpy.context
         settings = getattr(context.scene, "fss_merge", None)

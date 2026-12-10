@@ -105,3 +105,14 @@ Above the materials, the texture XML list shows what an MSFS 2024 export writes 
 - the state of its XML in the folder: **missing**, **matches**, **differs** (what the file says is shown), or **no PNG** when the PNG is not in the folder.
 
 **Write XMLs** writes the XMLs of the listed textures without exporting, the same files an export writes. **Refresh** (also when the file opens) reads an XML already in the folder into Blender once, so flags set in it are kept; after that, Blender's flags win.
+
+## Emissive Preview
+
+**Emissive Preview**, a section at the bottom of the Materials panel (closed by default), changes how bright the emissive materials look in the viewport, so you can judge displays, lit placards and buttons against each other. It never changes what is exported or saved. A material counts as emissive when an MSFS **Emissive** texture is assigned or its emissive colour is not black.
+
+- The checkbox in the section's header turns the preview on and off. Off, every material shows its real emissive values. It is always off when a file opens. While it is on, the header says how many materials it has changed.
+- **Brightness** multiplies the viewport brightness of every emissive material; the button beside it sets Brightness and every material's own slider back to 1. Brightness is not saved: it is 1 when a file opens.
+- The list shows the emissive materials, each with its own slider, multiplied by Brightness. A material's slider is saved with the file, so the balance between displays is kept for the next session. It is never exported (icon: a sun when it is not 1).
+- **Bloom** adds a glow around bright surfaces with the compositor's Glare node, seen in Material Preview and Rendered views and in F12 renders, with its **Threshold**, **Strength** and **Size**. It is saved with the file; the compositor never reaches a glTF. Click **Bloom** again to remove it and put back the compositor the scene had before.
+
+The preview only changes the value of each material's **Emissive Scale** node (real value × Brightness × the material's slider). Before every export and every save (the bake's snapshot included) the real values go back, and after the export or save the preview returns, so a `.blend` and a glTF always hold the real values.

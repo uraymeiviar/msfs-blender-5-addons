@@ -38,7 +38,7 @@ from pathlib import Path
 import bpy
 import numpy as np
 
-from . import merge, tags, texture_sets, uv_marks, uv_pack, visibility_core
+from . import emissive_preview, merge, tags, texture_sets, uv_marks, uv_pack, visibility_core
 
 NO_ZONE = '(no zone)'
 NO_ZONE_SHORT = '–'  # an en dash: a list row's zone column for objects outside every zone
@@ -536,6 +536,7 @@ class FSS_PT_Materials(bpy.types.Panel):
         layout.operator(FSS_OT_MaterialsRefresh.bl_idname, icon='FILE_REFRESH')
         if not settings.scanned:
             layout.label(text='Press Refresh to list the materials', icon='INFO')
+            emissive_preview.draw(layout.box(), context)
             return
         layout.label(text='Shows the scene at the last Refresh', icon='INFO')
         layout.row().prop(settings, 'show', expand=True)
@@ -553,6 +554,7 @@ class FSS_PT_Materials(bpy.types.Panel):
             uv_marks._draw_progress(layout)
         else:
             layout.operator(uv_marks.FSS_OT_UvPackCheckAll.bl_idname, text='Check All', icon='VIEWZOOM')
+        emissive_preview.draw(layout.box(), context)
 
 
 def texture_verdict(row, material):
