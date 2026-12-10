@@ -1580,7 +1580,7 @@ def refresh(context, relink=True, instances=None, blend_copies=None):
                 sur = _hash(dict(sur=sur, **lay_key))
             else:
                 sur = _hash(dict(key, **lay_key))
-        lay_s = layout_settings(scene, layout, rv)  # hand-off 1: the layout settings, recorded with the master
+        lay_s = layout_settings(scene, layout, s=rv)  # hand-off 1: the layout settings, recorded with the master
         if lay_s.get('method') == 'AUTO' and lay_s.get('seams'):  # its marked seams (a change: Layout Changed)
             lay_s['seam_hash'] = core.seam_hash(core.tri_seams(ev, np.nonzero(np.isin(ev['mat'], set_mats))[0]))
         item = dict(key=stem, kind=kind, name=name, object=first.name, mesh=me.name, users=[o.name for o in objs],

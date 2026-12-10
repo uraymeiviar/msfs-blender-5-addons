@@ -1006,13 +1006,15 @@ class FSS_PT_AOQueue(bpy.types.Panel):
                     if st.n_tiles > 1:
                         col.label(text=f'Tile {st.tile} of {st.n_tiles}')
                     if st.n_poses > 1:
-                        col.label(text=f'Pose {max(st.pose, 1)} of {st.n_poses}')
+                        col.label(text=f'Frame {max(st.pose, 1)} of {st.n_poses}')  # decision 12: Frames
                 elif job['kind'] == APPLY and st.applying:
                     col.label(text=f'{st.apply_material}: {st.apply_what}')
             if job['state'] == PAUSED and job.get('where'):
                 box.label(text=f"Paused: {job['where']}", icon='PAUSE')
             for line in job['lines'][-4:] if job['state'] in (FAILED, CANCELLED, DONE) else ():
                 box.label(text=line, icon='INFO' if job['state'] == DONE else 'ERROR')
+            if job['state'] == DONE and job['kind'] == BAKE and job['blend']:  # decision 29: Undo on a Blend job
+                box.operator('fss.ao_blend_undo', icon='LOOP_BACK')
             if job['open']:
                 col = box.column(align=True)
                 for r in job['objects']:

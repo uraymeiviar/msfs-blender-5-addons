@@ -2521,7 +2521,7 @@ def test_denoise():
     assert store._state['items'][stem]['dn_grade'] == 'STALE'
     assert core.denoise_levels(1.0, 5) == 1 and core.denoise_levels(18.0, 5) == 5 and core.denoise_levels(200, 7) == 7
     calls = []
-    bpy.types.FSS_PT_ao_bake.draw(SimpleNamespace(layout=_Layout(calls)), bpy.context)
+    bake_panels(calls)  # bake-panel hand-off 3a: Default Settings' AO panel draws the denoise
     drawn = {args[1] for name, args, _kw in calls if name == 'prop' and len(args) > 1}
     assert {'dn_radius', 'dn_levels', 'dn_detail', 'dn_normal', 'dn_curv_mode', 'dn_curv_threshold', 'dn_noise',
             'dn_strength'} <= drawn, drawn
@@ -2631,7 +2631,7 @@ def test_denoise_oidn():
     refresh()
     assert store._state['items'][stem]['dn_grade'] == 'UP_TO_DATE'
     calls = []
-    bpy.types.FSS_PT_ao_bake.draw(SimpleNamespace(layout=_Layout(calls)), bpy.context)
+    bake_panels(calls)  # bake-panel hand-off 3a: Default Settings' AO panel draws the denoise
     drawn = {args[1] for name, args, _kw in calls if name == 'prop' and len(args) > 1}
     assert {'dn_method', 'dn_strength'} <= drawn and not {'dn_radius', 'dn_levels', 'dn_detail', 'dn_normal',
                                                          'dn_curv_mode', 'dn_noise'} & drawn, drawn
@@ -3855,7 +3855,7 @@ def test_index_crash():
             problem = store.index_problems.get(str(FOLDER))
             assert problem and 'nothing is written over it' in problem, problem
             calls = []
-            bpy.types.FSS_PT_ao_bake.draw(SimpleNamespace(layout=_Layout(calls)), bpy.context)
+            bake_panels(calls)  # bake-panel hand-off 3a: the Masters panel says it
             labels = [(kw.get('text'), kw.get('icon')) for name, _a, kw in calls if name == 'label']
             assert (problem, 'ERROR') in labels, labels[:6]
             select(['A'])
@@ -6717,7 +6717,7 @@ def test_paint_faces():
         dirty = bpy.data.is_dirty
         props_e, texts_e, ops_e = pt_draw()
         assert {a: len(getattr(bpy.data, a)) for a in counts} == counts and bpy.data.is_dirty == dirty
-        assert not [p for p in props_e if p.endswith('_source') or p.startswith('v_')], props_e
+        assert not [p for p in props_e if p.endswith('_source')], props_e  # To Master: the value, no source
         want = ['albedo_value', 'albedo_alpha', 'ao_value', 'rough_value', 'metal_value', 'emis_value']
         assert [p for p in props_e if p in want] == want, props_e
         paints = [t for op, t in ops_e if op == 'fss.bake_enqueue' and (t or '').startswith('Paint ')]

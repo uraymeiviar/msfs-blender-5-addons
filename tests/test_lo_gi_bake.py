@@ -1554,8 +1554,10 @@ def test_flatten():
     found = {}
     try:
         scene = bpy.context.scene
-        # decision 73: Off by default (Auto removed), the moving plate as baked; White chosen on the plate
-        assert plate.fss_ao_bake.lo_flatten == 'OFF' and floor.fss_ao_bake.lo_flatten == 'OFF'
+        # decision 73: Off by default (Auto removed), the moving plate as baked; White chosen on the plate. Bake-panel
+        # hand-off 3a: an object's Flatten LO is Default, Default Settings' Off
+        assert plate.fss_ao_bake.lo_flatten == 'DEFAULT' and floor.fss_ao_bake.lo_flatten == 'DEFAULT'
+        assert scene.fss_ao_bake.lo_flatten == 'OFF'
         assert store.lo_flatten(plate, scene) is None and store.lo_flatten(floor, scene) is None
         assert 'AUTO' not in {i.identifier for i in plate.fss_ao_bake.bl_rna.properties['lo_flatten'].enum_items}
         plate.fss_ao_bake.lo_flatten = 'WHITE'

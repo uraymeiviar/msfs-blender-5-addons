@@ -1125,7 +1125,7 @@ def _set_file_name(self, value):
 
 class FSS_AOApplySettings(bpy.types.PropertyGroup):
     use: bpy.props.BoolProperty(name="Apply", default=True,
-                                description="Apply Selected writes this texture set (unticked: it is left as it is)")
+                                description="From Master writes this texture set (unticked: it is left as it is)")
     target: bpy.props.EnumProperty(name="Target", default='FILE', items=[
         ('FILE', 'Separate File', 'A file of its own in the output folder (Roughness and Metal: '
          '<material>.roughness.png and <material>.metal.png beside it)'),

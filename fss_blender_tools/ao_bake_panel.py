@@ -1054,8 +1054,10 @@ def draw_from(layout, context, obj, layer):
         return
     row = store._state['sets'].get(material.name) or {}
     n = len({u for k in row.get('items', ()) for u in store._state['items'][k]['users']})
-    layout.label(text=f'{material.name}: {n} object{"s" if n != 1 else ""} write it', icon='MATERIAL')
     a = material.fss_ao_apply
+    row = layout.row(align=True)
+    row.prop(a, 'use', text='')  # today's texture-set list's tick: From Master writes the set only while ticked
+    row.label(text=f'{material.name}: {n} object{"s" if n != 1 else ""} write it', icon='MATERIAL')
     col = layout.column(align=True)
     if g in ('ao', 'rough', 'metal'):
         r = col.row(align=True)
