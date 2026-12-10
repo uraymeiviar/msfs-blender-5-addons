@@ -409,14 +409,21 @@ default), FSS OptiX or Cycles. FSS OptiX is Glider's `aobaker.exe` (built in `F:
   occluders as arrays, the views of its poses and copies, built as for Cycles), and each tile is one request whose
   answer is the core's and the skirt's AO with the views already combined; the composition, bands, Cancel
   (also inside a tile) and writer are unchanged. The scene names the master's size, from which the baker makes its
-  window's preview of the finished tiles itself (OptiX baker decision 29; the window and app are titled FSS OptiX). The curvature (byte-identical to `ao_bake_core.write_curvature`) and
-  the OIDN denoise (islands isolated, each area's mean kept, no pixel moved further than its noise) run in the baker.
+  window's preview of the finished tiles itself (OptiX baker decision 29; the window and app are titled FSS OptiX). The
+  OIDN denoise (islands isolated, each area's mean kept, no pixel moved further than its noise) runs in the baker.
   It bakes at **FSS OptiX Samples** (default 4096; Cycles keeps its own Samples). When the exe is missing or its GPU
   does not work, Cycles bakes the job; when the baker fails on a master, that master and the rest of the job bake with
   Cycles. The log and the bake report say which baker baked and why Cycles did.
-- **The index:** each entry's `baker` (name, version, device; for FSS OptiX its trace and scene times) and its
-  curvature's and denoise's `baker`; the panel shows it under the active object's master. A master baked by the
-  other baker is not stale.
+- **The curvature** (bake panel redesign decisions 54 and 55) goes through the baker whenever its exe is there, whatever
+  the Baker setting: the job's FSS OptiX baker, or one started for the curvature alone (`--headless`) with Cycles or
+  when FSS OptiX cannot bake. Its rows run on the GPU (double precision, within one 8-bit step of the CPU; equal byte
+  for byte on the suite and the cockpit checks) or, without a GPU, after a GPU failure or with
+  `FSS_AO_BAKER_CURVATURE_CPU` (tests), on the CPU (`AoCurvature`, byte-identical to `ao_bake_core.write_curvature`).
+  The add-on's Python writes it without the exe or after a failure of the baker, for the rest of the job.
+- **The index:** each entry's `baker` (name, version, device; for FSS OptiX its trace and scene times), its
+  curvature's `baker`, `device` (GPU or CPU) and `why` (the reason for the add-on's), and its denoise's `baker`; the
+  log names the curvature's baker and device per master, the bake report counts them; the panel shows the baker under
+  the active object's master. A master baked by the other baker is not stale.
 
 ## AO Bake Masters as JPEG XL
 
