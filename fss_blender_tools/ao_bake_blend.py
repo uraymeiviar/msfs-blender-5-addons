@@ -409,12 +409,63 @@ def undo_record(folder, stem):
         return None
 
 
+TO_MASTER_WORDS = dict(ao='AO', curv='Curvature', lo='LO', gi='GI', **core.CHANNEL_NAMES)
+
+
+def _to_master_stamp(entry, g):
+    """Bake-panel redesign hand-off 3b: when a layer was last written (ao_bake_source.group_stamp)."""
+    entry = entry or {}
+    if g == 'ao':
+        return entry.get('baked_at')
+    if g == 'curv':
+        return (entry.get('curvature') or {}).get('baked_at')
+    if g in core.LO_GROUPS:
+        return (((entry.get('lo') or {}).get('layers') or {}).get(g) or {}).get('baked_at')
+    return ((entry.get('channels') or {}).get(g) or {}).get('baked_at')
+
+
+def _to_master_restore(entry, g, rec):
+    """A layer's record as it was before a To Master blend (ao_bake_source.restore_record)."""
+    if g == 'ao':  # the AO's keys as they were: a key the entry did not have removed
+        for k in ('ao_source', 'denoise', 'baked_at', 'mesh_hash', 'topo_hash', 'ao_blends'):
+            if k in (rec or {}):
+                entry[k] = rec[k]
+            else:
+                entry.pop(k, None)
+    elif g == 'curv':
+        if rec is None:
+            entry.pop('curvature', None)
+        else:
+            entry['curvature'] = rec
+    elif g in core.LO_GROUPS:
+        lo = dict(entry.get('lo') or {})
+        layers = dict(lo.get('layers') or {})
+        if rec is None:
+            layers.pop(g, None)
+        else:
+            layers[g] = rec
+        lo['layers'] = layers
+        entry['lo'] = lo
+    else:
+        ch = dict(entry.get('channels') or {})
+        if rec is None:
+            ch.pop(g, None)
+        else:
+            ch[g] = rec
+        entry['channels'] = ch
+
+
 def undo_problem(folder, stem, entry, rec):
     """Why the last blend of the master cannot be undone (None: it can)."""
     if rec is None:
         return 'no blend to undo'
     if entry is None:
         return 'no master'
+    if rec.get('to_master'):  # hand-off 3b: a To Master job's blend (ao_bake_source.save_undo)
+        for g, at in (rec.get('after') or {}).items():
+            if _to_master_stamp(entry, g) != at:
+                return f'its {TO_MASTER_WORDS.get(g, g)} was written again since the blend'
+        return None
     if any(k in ('ao', 'ao.raw') for k in rec.get('kinds') or ()) and entry.get('baked_at') != rec.get('ao_baked_at'):
         return 'its AO was baked again since the blend'
     layers = (entry.get('lo') or {}).get('layers') or {}
@@ -446,6 +497,23 @@ def undo(folder, stems):
             continue
         for n in rec['images']:
             core.replace_file(os.path.join(u, n), os.path.join(folder, n), flush=False)
+        if rec.get('to_master'):  # hand-off 3b: the files the blend added removed, the layers' records put back
+            for n in rec.get('created') or ():
+                try:
+                    os.remove(os.path.join(folder, n))
+                except OSError:
+                    pass
+            for g, old in (rec.get('old') or {}).items():
+                _to_master_restore(entry, g, old)
+            changed = True
+            try:
+                os.remove(os.path.join(u, stem + '.json'))
+            except OSError:
+                pass
+            groups = list(rec.get('groups') or ())
+            out['kinds'][stem] = set(groups)
+            out['lines'].append(f"{name}: last blend undone ({', '.join(TO_MASTER_WORDS.get(g, g) for g in groups)})")
+            continue
         kinds = set(rec.get('kinds') or ())
         if kinds & {'ao', 'ao.raw'}:
             if rec.get('ao_blends'):

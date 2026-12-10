@@ -266,8 +266,9 @@ def enqueue(context, kind, opts=None, overrides=None, title=None, what=None):
         override_values(values, context, overrides)
     run_kind = (overrides or {}).get('run_kind', s.run_kind)
     blend = kind == BAKE and run_kind == 'BLEND'
+    to_blend = kind == BAKE and bool((overrides or {}).get('to_blend'))  # hand-off 3b: To Master's Blend with Master
     layers = _layers(s, kind) if overrides is None else []
-    job = dict(id=Q['next_id'], kind=kind, blend=blend, layers=layers, title=title, what=what,
+    job = dict(id=Q['next_id'], kind=kind, blend=blend, to_blend=to_blend, layers=layers, title=title, what=what,
                objects=[dict(name=o.name, hash=mesh_hash(o, dg), result='', reason='') for o in objs],
                active=active.name if active is not None else '', frame=(context.scene.frame_current,
                                                                         context.scene.frame_subframe),
@@ -284,7 +285,7 @@ def label(job):
     n = len(job['objects'])
     objects = f"[{n} Object{'s' if n != 1 else ''}]"
     if job.get('title'):  # hand-off 3a: the layer and the tab it was enqueued from
-        return f"{job['title']}{' (Blend)' if job['blend'] else ''} {objects}"
+        return f"{job['title']}{' (Blend)' if job['blend'] or job.get('to_blend') else ''} {objects}"
     what = ('Blend Bake' if job['blend'] else 'Bake Master') if job['kind'] == BAKE else 'From Master'
     layers = ', '.join(job['layers'])
     return f"{what} {layers} {objects}".replace('  ', ' ')
@@ -1013,7 +1014,7 @@ class FSS_PT_AOQueue(bpy.types.Panel):
                 box.label(text=f"Paused: {job['where']}", icon='PAUSE')
             for line in job['lines'][-4:] if job['state'] in (FAILED, CANCELLED, DONE) else ():
                 box.label(text=line, icon='INFO' if job['state'] == DONE else 'ERROR')
-            if job['state'] == DONE and job['kind'] == BAKE and job['blend']:  # decision 29: Undo on a Blend job
+            if job['state'] == DONE and job['kind'] == BAKE and (job['blend'] or job.get('to_blend')):  # decision 29
                 box.operator('fss.ao_blend_undo', icon='LOOP_BACK')
             if job['open']:
                 col = box.column(align=True)

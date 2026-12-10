@@ -70,6 +70,17 @@ SPECS = (
     ('metal_source', 'OBJECT', 'METAL', 'ENUM'),
     ('emis_source', 'OBJECT', 'EMIS', 'ENUM'),
     ('vc_attribute', 'OBJECT', 'CH', 'ENUM'),
+    # hand-off 3b (decisions 10, 24, 27): To Master's sources of AO, Curvature, LO and GI, the object's; the component
+    # of a vertex colour or a texture file a grey layer reads
+    ('ao_source', 'OBJECT', 'AO', 'ENUM'),
+    ('curv_source', 'OBJECT', 'CURV', 'ENUM'),
+    ('lo_source', 'OBJECT', 'LO', 'ENUM'),
+    ('gi_source', 'OBJECT', 'LO', 'ENUM'),
+    ('ao_comp', 'OBJECT', 'AO', 'ENUM'),
+    ('rough_comp', 'OBJECT', 'ROUGH', 'ENUM'),
+    ('metal_comp', 'OBJECT', 'METAL', 'ENUM'),
+    ('curv_comp', 'OBJECT', 'CURV', 'ENUM'),
+    ('lo_comp', 'OBJECT', 'LO', 'ENUM'),
 )
 SPEC = {k: dict(where=w, layer=layer, kind=kind) for k, w, layer, kind in SPECS}
 MESH_KEYS = tuple(k for k, w, _l, _k in SPECS if w == 'MESH')
