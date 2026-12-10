@@ -56,6 +56,8 @@ RELEASE_SCENE_FMT = '<II'
 CURV_LOAD_FMT = '<IIQ64s'
 CURV_READY_FMT = '<IIIIQQ'
 CURV_ROWS_FMT = '<IIIIQQ64s'
+CURV_ROWS_CPU = 1  # CurvatureRowsMessage.flags: the CPU's rows even with a GPU (a test's comparison)
+CURV_DEVICES = {0: 'CPU', 1: 'GPU'}  # CurvatureDoneMessage.device (bake panel decision 55); a baker before it sends 0
 CURV_DONE_FMT = '<IIIIQQ'
 CURV_RELEASE_FMT = '<II'
 DN_LOAD_FMT = '<IIQ64s'
@@ -621,12 +623,15 @@ class Channel:
         f = struct.unpack(CURV_READY_FMT, self.expect(CURV_READY, timeout)[:struct.calcsize(CURV_READY_FMT)])
         return dict(curvature=f[0], triangles=f[1], edges=f[2], candidates=f[4], seconds=f[5] / 1e6)
 
-    def curvature_rows(self, curv, top, rows, block, codes_offset, out_offset, timeout=600.0):
+    def curvature_rows(self, curv, top, rows, block, codes_offset, out_offset, timeout=600.0, cpu=False):
         """Rows top..top + rows - 1 of the .ao.map (from the top): int32 codes at codes_offset in the block, uint16
-        curvature written at out_offset."""
-        self.send(CURV_ROWS, struct.pack(CURV_ROWS_FMT, curv, top, rows, 0, codes_offset, out_offset, block.encode()))
+        curvature written at out_offset. On the baker's GPU when it has one (bake panel decision 55), on its CPU when
+        cpu is set; device says where they ran."""
+        flags = CURV_ROWS_CPU if cpu else 0
+        self.send(CURV_ROWS, struct.pack(CURV_ROWS_FMT, curv, top, rows, flags, codes_offset, out_offset, block.encode()))
         f = struct.unpack(CURV_DONE_FMT, self.expect(CURV_DONE, timeout)[:struct.calcsize(CURV_DONE_FMT)])
-        return dict(curvature=f[0], top=f[1], rows=f[2], pixels=f[4], seconds=f[5] / 1e6)
+        return dict(curvature=f[0], top=f[1], rows=f[2], device=CURV_DEVICES.get(f[3], str(f[3])), pixels=f[4],
+                    seconds=f[5] / 1e6)
 
     def release_curvature(self, curv):
         self.send(CURV_RELEASE, struct.pack(CURV_RELEASE_FMT, curv, 0))
@@ -963,11 +968,14 @@ class Baker:
         if self.lo_target and self.ch is not None:
             self.ch.release_lo(self.lo, self.lo_target)
 
-    def write_curvature(self, folder, stem, m, pos, tris, cn, width, threads=None, rows=CURV_BAND, max_samples=512):
-        """ao_bake_core.write_curvature in the baker (the same rows, byte for byte: OptiX baker journal Session 6):
-        the curvature master <stem>.curv.jxl (an older .curv.png removed) in the AO master's layout, from the master's
-        triangles (tris (T, 3) into pos, cn (T, 3, 3), in tri_src order). Returns dict(path, edges, seconds). libjxl is
-        required (apply-native-copy decision 6): a JxlError without it."""
+    def write_curvature(self, folder, stem, m, pos, tris, cn, width, threads=None, rows=CURV_BAND, max_samples=512,
+                        cpu=False):
+        """ao_bake_core.write_curvature in the baker: the curvature master <stem>.curv.jxl (an older .curv.png removed)
+        in the AO master's layout, from the master's triangles (tris (T, 3) into pos, cn (T, 3, 3), in tri_src order).
+        On the baker's GPU when it has one, within one 8-bit step of its CPU (bake panel decision 55); on its CPU (byte
+        for byte the add-on's, OptiX baker journal Session 6) without a GPU, after a GPU failure, or with cpu set.
+        Returns dict(path, edges, seconds, device: 'GPU', 'CPU' or 'GPU, then CPU'). libjxl is required
+        (apply-native-copy decision 6): a JxlError without it."""
         np = _np()
         core = _core()
         t0 = time.time()
@@ -989,10 +997,13 @@ class Baker:
             codes_view = np.frombuffer(io_block, np.int32, rows * W, 0)
             out_view = np.frombuffer(io_block, np.uint16, rows * W, rows * W * 4)
             top = 0
+            devices = []
             for band in gen:  # rows from the top: file row r is master pixel row H - 1 - r
                 n = band.shape[0]
                 codes_view[:n * W] = np.ascontiguousarray(band, dtype=np.int32).ravel()
-                self.ch.curvature_rows(1, top, n, name, 0, rows * W * 4, timeout=TILE_TIMEOUT_S)
+                done = self.ch.curvature_rows(1, top, n, name, 0, rows * W * 4, timeout=TILE_TIMEOUT_S, cpu=cpu)
+                if done['device'] not in devices:
+                    devices.append(done['device'])
                 w.write(out_view[:n * W].reshape(n, W).copy())
                 top += n
             del codes_view, out_view
@@ -1007,7 +1018,8 @@ class Baker:
             os.remove(other)
         except OSError:
             pass
-        return dict(path=path, edges=int(ready['edges']), seconds=round(time.time() - t0, 2))
+        return dict(path=path, edges=int(ready['edges']), seconds=round(time.time() - t0, 2),
+                    device=', then '.join(devices) or 'CPU')
 
     def denoise_master(self, folder, stem, cn, opts, device='GPU', on_band=None, cache_bytes=None):
         """ao_bake_core.denoise_master_oidn in the baker (OptiX baker journal Session 8: OIDN 2.5.1 shipped with the

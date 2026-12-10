@@ -1497,6 +1497,9 @@ def finish_bake():
             n_by[r.get('baker') or 'Cycles'] = n_by.get(r.get('baker') or 'Cycles', 0) + 1
         lines.append('baked by ' + (', '.join(f'{k} {v}' for k, v in n_by.items()) or status['baker'])
                      + (f"; Cycles because {status['baker_why']}" if status.get('baker_why') else ''))
+    if status.get('curvature_by'):  # bake panel decision 54: the curvature's baker and device, and why the add-on's
+        lines.append('curvature by ' + ', '.join(f'{k} {v}' for k, v in status['curvature_by'].items())
+                     + (f"; the add-on's because {status['curvature_why']}" if status.get('curvature_why') else ''))
     for kind in ('skipped', 'failed', 'cancelled'):
         for r in by.get(kind, []):
             lines.append(f"{kind}: {r['name']} ({r.get('reason', '')})")

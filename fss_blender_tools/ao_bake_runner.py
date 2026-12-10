@@ -134,6 +134,8 @@ BUDGET_SOURCE = f'override {_override} GB' if _override else (
 BAKER = SET.get('baker', 'CYCLES')  # OptiX baker decision 22: AUTO, OPTIX or CYCLES (a job of an older add-on: Cycles)
 OPTIX_SAMPLES = int(SET.get('optix_samples') or 4096)  # decision 24: FSS OptiX's own samples
 NATIVE = dict(baker=None, why='', failed=False)  # the running FSS OptiX baker, or why Cycles bakes
+# bake panel decision 54: the baker started for the curvature alone (FSS OptiX not running), or why the add-on's
+CURV = dict(baker=None, why='')
 STATUS_EVERY_S = 0.5  # status.json during a tile of FSS OptiX at most this often
 
 
@@ -1151,7 +1153,7 @@ def bake_item(item, coll):
             curv = write_curvature(item, m, pos, tris, cnm, float(SET['curv_width']))
             curv['width'] = float(SET['curv_width'])
             log(f"  {item['name']}: curvature ({curv['width'] * 1000:g} mm, {curv['edges']} sharp edges) in "
-                f"{curv['seconds']:.1f} s")
+                f"{curv['seconds']:.1f} s {curvature_words(curv)}")
         elif keep_curv:
             curv = dict(keep_curv)
         else:  # decision 55: a curvature of another layout is removed (the CM grade is then missing)
@@ -1203,8 +1205,7 @@ def bake_item(item, coll):
                  combine=item.get('combine'), copies=len(item['copies']) if item.get('copies') else None,
                  falloff=nf if nf > 1 else None,
                  falloff_curve=curve if nf > 1 and curve != 'LINEAR' else None,
-                 curvature=None if curv is None else dict(width=curv['width'], edges=curv['edges'],
-                                                          seconds=curv['seconds'], baker=curv.get('baker', 'add-on')),
+                 curvature=None if curv is None else curvature_record(curv, curv['width']),
                  denoise=dn,
                  corner_rule=core.CORNER_RULE,
                  sample_split=SPLIT,
@@ -1423,19 +1424,75 @@ def layout_words(s):
     return ', '.join(words)
 
 
+def curvature_baker():
+    """Bake panel decision 54: the baker the curvature goes through, whatever the Baker setting: the job's FSS OptiX
+    when it runs, else one started for the curvature alone (Baker Cycles, or FSS OptiX unable to run: the baker's CPU
+    curvature needs no GPU). None without the exe or after a failure of the baker, CURV['why'] saying why."""
+    if NATIVE['baker'] is not None:
+        return NATIVE['baker']
+    if CURV['baker'] is None and not CURV['why']:
+        have, why = native.available()
+        if NATIVE['failed']:  # decision 22: after a failure of the baker the rest of the job without it
+            have, why = False, NATIVE['why']
+        if have:
+            try:
+                bk = native.Baker(foreground=False, client='ao_bake_runner', tag=f'{os.getpid()}c')
+            except Exception as exc:  # noqa: BLE001
+                traceback.print_exc()
+                why = f'{native.NAME} did not start ({type(exc).__name__}: {exc})'
+            else:
+                CURV['baker'] = bk
+                log(f"curvature by {native.NAME} ({bk.ready['device'] if bk.ok else 'its CPU: ' + bk.why}; "
+                    f"{bk.version})")
+        if CURV['baker'] is None:
+            CURV['why'] = why
+            state.update(curvature_why=why)
+            log(f"curvature by the add-on: {why}")
+    return CURV['baker']
+
+
+def curvature_by(name):
+    counts = state.setdefault('curvature_by', {})
+    counts[name] = counts.get(name, 0) + 1
+
+
 def write_curvature(item, m, pos, tris, cn, width):
-    """Decision 54: the curvature master, by FSS OptiX when it runs (byte for byte the same file), else here. A failure
-    of the baker writes it here and leaves Cycles for the rest of the job (decision 22)."""
-    bk = NATIVE['baker']
+    """Decision 54 (bake panel decision 54): the curvature master by the Glider baker whenever its exe is there, on its
+    GPU when it has one (bake panel decision 55), else here. A failure of the job's FSS OptiX writes it here and leaves
+    Cycles for the rest of the job (decision 22); a failure of the curvature's own baker leaves the add-on's curvature
+    for the rest of the job. The result names the baker, its device and, for the add-on's, why."""
+    bk = curvature_baker()
     if bk is not None:
         try:
             curv = bk.write_curvature(FOLDER, item['key'], m, pos, tris, cn, width, threads=int(SET['threads']))
             curv['baker'] = native.NAME
+            curvature_by(f"{native.NAME} {curv['device']}")
             return curv
         except Exception as exc:  # noqa: BLE001
             traceback.print_exc()
-            native_failed(f"the curvature of {item['name']}", exc)
-    return core.write_curvature(FOLDER, item['key'], m, pos, tris, cn, width, threads=int(SET['threads']))
+            if bk is NATIVE['baker']:
+                native_failed(f"the curvature of {item['name']}", exc)
+                CURV['why'] = NATIVE['why']
+            else:
+                close_curvature_baker()
+                CURV['why'] = f"the curvature of {item['name']}: {type(exc).__name__}: {exc}"
+                log(f"  {native.NAME} failed ({CURV['why']}): the add-on's curvature from here on")
+            state.update(curvature_why=CURV['why'])
+    curv = core.write_curvature(FOLDER, item['key'], m, pos, tris, cn, width, threads=int(SET['threads']))
+    curv.update(baker='add-on', device='CPU', why=CURV['why'] or NATIVE['why'] or None)
+    curvature_by('the add-on')
+    return curv
+
+
+def curvature_record(curv, width):
+    """The index entry's curvature: its width, sharp edges and time, the baker, its device and why the add-on's."""
+    return dict(width=width, edges=curv['edges'], seconds=curv['seconds'], baker=curv.get('baker', 'add-on'),
+                device=curv.get('device', 'CPU'), why=curv.get('why'))
+
+
+def curvature_words(curv):
+    return f"by {curv.get('baker', 'add-on')} {curv.get('device', 'CPU')}" + (
+        f" ({curv['why']})" if curv.get('why') else '')
 
 
 def denoise(item, pos, tris, cn):
@@ -1558,10 +1615,9 @@ def curvature_item(item, coll=None):
         width = float(SET['curv_width'])
         curv = write_curvature(item, dict(muv=muv), pos, tris, cnm, width)
         log(f"  {item['name']}: curvature only ({width * 1000:g} mm, {curv['edges']} sharp edges) in "
-            f"{curv['seconds']:.1f} s")
+            f"{curv['seconds']:.1f} s {curvature_words(curv)}")
         entry = _index_entry(key) or entry
-        entry['curvature'] = dict(width=width, edges=curv['edges'], seconds=curv['seconds'],
-                                  baker=curv.get('baker', 'add-on'))
+        entry['curvature'] = curvature_record(curv, width)
         update_index(entry)
         done.append('curvature')
     if item.get('dn'):
@@ -2639,6 +2695,16 @@ def start_baker():
     log(f'baker Cycles: {native.NAME} cannot run here ({why})')
 
 
+def close_curvature_baker():
+    bk = CURV['baker']
+    CURV['baker'] = None
+    if bk is not None:
+        try:
+            bk.close()
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+
+
 def close_baker():
     bk = NATIVE['baker']
     NATIVE['baker'] = None
@@ -2647,6 +2713,7 @@ def close_baker():
             bk.close()
         except Exception:  # noqa: BLE001
             traceback.print_exc()
+    close_curvature_baker()
 
 
 def finish():
