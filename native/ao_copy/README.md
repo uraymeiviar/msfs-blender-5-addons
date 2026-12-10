@@ -30,18 +30,23 @@ priority keys between masters. Since interface version 14 (bake panel journal, h
 islands gives each island's territory as row runs (`runs` of `fss_ao_master` and `fss_ao_compose_layout`): the
 composition's island map, the copy's read test and, with `skirt_island`, the skirt's faces use them in place of the
 rectangles, and the nearest fill and the face map grow only within a territory; a master without runs is composed and
-read as before, bit for bit. Each part was bit-identical to the Python code it replaced
+read as before, bit for bit. Since interface version 15 (bake panel journal, hand-off 3c) it also does To Master's
+texel work from a source (`fss_ao_source.cpp`): a window's texels from their sources (the barycentric weights, the
+skirt's through its source triangle, the corners interpolated, a texture read bilinearly with Repeat, the component
+picked, a vertex colour's sRGB encode, quantized) and Blend with Master's four methods. Each part was bit-identical to
+the Python code it replaced
 (byte-identical files); decision 6 removed that code: the DLL and libjxl are required (without them the AO Bake panel
 says why, its operators and Apply refuse, a job fails with the reason), and the tests compare the DLL with the values
 the Python code gave, recorded before it was removed (`tests/data/ao_native_reference.json`,
-`tests/data/ao_scene_rule_reference.json`). Design and measurements: the journals
+`tests/data/ao_scene_rule_reference.json`; for interface version 15 the masters of `tests/test_bake_paths.py`,
+`tests/data/bake_paths_reference.json`). Design and measurements: the journals
 [20261114.apply-native-copy.md](../../docs/journal/20261114.apply-native-copy.md) and
 [20261116.bake-post-native.md](../../docs/journal/20261116.bake-post-native.md).
 
 ## Build
 
-MSVC x64 (Visual Studio 18), seven source files (`fss_ao_copy.cpp`, `fss_ao_open.cpp`, `fss_ao_png.cpp`,
-`fss_ao_pixels.cpp`, `fss_ao_compose.cpp`, `fss_ao_scene.cpp`, `fss_ao_master.cpp`) and zlib's inflate and deflate (`native/third_party/zlib`, zlib 1.3.2 with its LICENSE, compiled
+MSVC x64 (Visual Studio 18), eight source files (`fss_ao_copy.cpp`, `fss_ao_open.cpp`, `fss_ao_png.cpp`,
+`fss_ao_pixels.cpp`, `fss_ao_compose.cpp`, `fss_ao_scene.cpp`, `fss_ao_master.cpp`, `fss_ao_source.cpp`) and zlib's inflate and deflate (`native/third_party/zlib`, zlib 1.3.2 with its LICENSE, compiled
 first at `/W3`, linked in statically), the static C runtime (`/MT`), no dependency but `KERNEL32.dll` (libjxl is loaded
 at run time from the folder Python passes; Soften loads `pow` from the system's `ucrtbase.dll`, see Rules):
 
@@ -93,7 +98,7 @@ Output: `fss_blender_tools/lib/ao_copy/windows-x64/fss_ao_copy.dll` (committed);
 
 | Function | Does |
 | :--- | :--- |
-| `fss_ao_copy_version` | the interface version (14) |
+| `fss_ao_copy_version` | the interface version (15) |
 | `fss_ao_copy_window` | `copy_master`'s body for one window and the components of one layout: the raster, the inside pixels' levels and blocks, their reads, Soften's points, the dilation, the padding's sources (its own triangle, or the neighbour hinged across the nearest edge, decision 78's folds), its reads; the hinge by a caller's function (the Python fit) or in C++; bit-identical to the numpy code with the Python fit; with the rule's `touch` (decision 118) the texels a face overlaps whose centre no face covers are step 1, each the touching face nearest its centre (its distance out in `dist`), read flat on it, and the padding grows from them too |
 | `fss_ao_copy_run`, `fss_ao_copy_result_take`, `fss_ao_copy_result_free` | one master of `apply_set_steps`: its crop's bands, each copied with its halo by the window's code, LO's mean, AO Strength, the values quantized; out the inside texels (mask and values) and the padding texels (target index, step, values); a flag stops it at the next band or stage of a band (`-9`), its progress written per band, a band's threads from the workers copying now |
 | `fss_ao_soften_build`, `fss_ao_soften_take`, `fss_ao_soften_free` | `soften_context`: the folds in `edge_groups`' order (their edges, directions, heights, convexity) and each triangle's width, bit-identical to the numpy code; with `kd` 1 the candidate edges of each triangle (a kd-tree of the edges' points, a range search in float64; mathutils' tree is float32) |
@@ -117,7 +122,9 @@ Output: `fss_blender_tools/lib/ao_copy/windows-x64/fss_ao_copy.dll` (committed);
 | `fss_ao_copy_open_master` | opening a master: the `.jxl` (libjxl's `jxl.dll` and `jxl_threads.dll` loaded from the folder given, its runner at the threads given less one, the multithreaded image-out callback) and the `.ao.map` (zlib, on the last thread beside the decode) into the page files (uint16 and int32 tiles of 256 px, `FILE_ATTRIBUTE_TEMPORARY`, filled through a mapped view of one row of tiles at a time); on an error a code, a message naming the file, and both files removed; stats (seconds, threads, rows of tiles mapped at most) |
 | `fss_ao_png_open`, `fss_ao_png_write`, `fss_ao_png_close`, `fss_ao_png_abort` | the PNG writer: W x H px, 8 or 16 bits, 1 to 4 channels, filter 0 on every row, level 6; rows from the top in any blocks, copied into blocks of 512 KiB of the filtered stream at fixed offsets, each compressed on a worker thread (any count of 1 or more; at most 64 blocks in flight) with the 32 KiB before it as its dictionary and a sync flush (the method of pigz), written in order as IDAT chunks, one zlib stream; an error or abort removes the file; stats (seconds, waits, threads, blocks, bytes) |
 | `fss_ao_png_read` | the PNG reader: grey, grey + alpha, RGB, RGBA at 8 or 16 bits, every filter, into the caller's (H, W, C) uint16 array, row 0 at the bottom; the inflate serial, the unfiltering beside it on a second thread; a palette, interlace or another depth gives `-7` (not read here), a truncated or corrupt file `-5` with the file's name |
-| `fss_ao_copy_read`, `fss_ao_copy_raster`, `fss_ao_copy_sum`, `fss_ao_png_test_limit` | test entry points: `read()`, `rasterize_ids`' owners, `np.add.reduce`; a writer that fails as on a full disk after a number of bytes |
+| `fss_ao_source_window` | To Master from a source (`ao_bake_source.direct_item`'s tiles): every texel of a window a core triangle covers, or where none does and the skirt counts a skirt triangle, takes each source's values at its centre: the core triangle's barycentric weights, the skirt's through its corners' weights in its source triangle (NaN 0, as `np.nan_to_num`); a Custom value, a vertex colour's corners interpolated (a grey layer's component, alpha 1 without one, or the RGB, sRGB-encoded for Albedo and Emissive, else clipped), or the corner UVs interpolated and a texture read bilinearly (texel centres at (i + 0.5) / size, repeated outside 0..1; the C++ PNG reader's uint16 values or Blender's float32 pixels with a channel map; a texture per triangle for a Texture Slot); quantized into the images' band views; threads take rows |
+| `fss_ao_source_blend` | Blend with Master (decision 19) per texel the map fills: Most Lit, Darkest, Multiply, Average (its weight), Multiply and Average of Albedo and Emissive in linear (`ucrtbase.dll`'s `pow`, numpy's), quantized; elsewhere the master's value; threads take texels |
+| `fss_ao_copy_read`, `fss_ao_copy_raster`, `fss_ao_copy_sum`, `fss_ao_png_test_limit`, `fss_ao_source_srgb` | test entry points: `read()`, `rasterize_ids`' owners, `np.add.reduce`; a writer that fails as on a full disk after a number of bytes; the sRGB curve of the source functions |
 
 The master (`fss_ao_master`) is the AO (uint16) and the map codes (int32, `(face + 1) * 2 + filled`) either as
 open_master's page files (tiles of 256 px, memory-mapped read-only by `PagedArray.address`) or as row-major arrays

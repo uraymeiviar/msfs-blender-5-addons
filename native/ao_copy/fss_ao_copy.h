@@ -28,7 +28,7 @@
 extern "C" {
 #endif
 
-#define FSS_AO_COPY_VERSION 14
+#define FSS_AO_COPY_VERSION 15
 
 #define FSS_AO_COPY_OK 0
 #define FSS_AO_COPY_E_ARGS (-1)     /* a null pointer, a size or a level out of range */
@@ -553,6 +553,71 @@ FSS_AO_COPY_API int32_t fss_ao_preview_grey3(const uint16_t *in, int64_t n, int6
 FSS_AO_COPY_API int32_t fss_ao_preview_owner(const uint16_t *own, int64_t n, uint16_t low_mask, uint16_t missing_bit,
                                              uint16_t white_bit, int64_t threads, uint16_t *owner, uint8_t *missing,
                                              uint8_t *white);
+
+/* To Master from a source (interface version 15, bake panel journal hand-off 3c; source in fss_ao_source.cpp): the
+ * texel work of fss_blender_tools/ao_bake_source.py, numpy's float64 operations in numpy's order, so the masters are
+ * byte for byte those of 0.192.0's Python (tests/data/bake_paths_reference.json). */
+
+/* A texture file's stored values, row 0 the bottom (v = 0), read bilinearly with Repeat. Every field 8 bytes. */
+typedef struct fss_ao_texture {
+    const void *pixels;   /* (H, W, stride) row-major: uint16 (type 0, the C++ PNG reader's values) or float32 (type 1,
+                             Blender's pixels of another format, read as Non-Color) */
+    int64_t type;         /* 0: uint16, a value is pixels / divisor; 1: float32, a value as it is (in float64) */
+    int64_t W, H;
+    int64_t stride;       /* values per texel in pixels */
+    int64_t C;            /* the texture's components, 1 to 4 (grey, grey + alpha, RGB, RGBA) */
+    int64_t map[4];       /* component c is value map[c] of the texel */
+    double divisor;       /* type 0: 65535 (16 bits) or 255 (8 bits) */
+} fss_ao_texture;
+
+/* A layer's source (ao_bake_source.Plan). Every field 8 bytes. */
+typedef struct fss_ao_source {
+    int64_t kind;           /* 0: a constant (Custom); 1: corner colours (a vertex colour, linear); 2: corner UVs read
+                               in textures (Texture File, Texture Slot) */
+    int64_t n_out;          /* the layer's images: 1 (a grey layer) or 3 (the RGB of Albedo, Emissive, GI) */
+    int64_t comp;           /* a grey layer's component, 0 to 3 (red, green, blue, alpha); -1: a colour layer */
+    int64_t srgb;           /* kind 1: the colour sRGB-encoded (Albedo, Emissive); else clipped to 0..1 */
+    const double *value;    /* kind 0: n_out values (0..1, as stored) */
+    const double *corners;  /* kinds 1 and 2: (n_tris, 3, D) per triangle of the master its corners' values */
+    int64_t D;              /* kind 1: the colour's components (4); kind 2: 2 */
+    int64_t n_tris;
+    const fss_ao_texture *tex; /* kind 2: n_tex textures */
+    int64_t n_tex;
+    const int64_t *tex_of;  /* kind 2: (n_tris) each triangle's texture */
+} fss_ao_source;
+
+/* One window of a To Master (ao_bake_source.direct_item's bake_tile): every texel of the w x h window at x0, y0 of the
+ * master that a core triangle covers (core_own >= 0: core_sel[core_own] indexes core_uv and core_tri) and, where no
+ * core triangle does and skirt_ok is not 0, every texel a skirt triangle covers (skirt_own >= 0: skirt_sel[skirt_own]
+ * indexes skirt_uv, skirt_src and skirt_w) takes each source's values at its centre: the core triangle's barycentric
+ * weights at (x + 0.5, y + 0.5) (ao_bake_core.barycentric_many), the skirt's through its corners' weights in its
+ * source triangle (skirt_w (S, 3, 3), np.einsum('nk,nkj->nj')), NaN as 0 and infinities as the largest doubles
+ * (np.nan_to_num); kind 1: the corners interpolated, the component or the RGB picked, sRGB-encoded or clipped; kind 2:
+ * the UV interpolated, read bilinearly (texel centres at (i + 0.5) / size, repeated outside 0..1), the component or
+ * the RGB picked, clipped; quantized (rint of the value clipped to 0..1 x 65535, round half to even). values[j],
+ * baked[j]: the outputs of every source in order (n_out each), w x h with a row stride of `stride` values (a band's
+ * columns); baked set to 1 where written. core_own, skirt_own (h, w) row-major, either may be null; counts (may be
+ * null): [0] core texels, [1] skirt texels written. threads: 1 to 1024 (rows split). */
+FSS_AO_COPY_API int32_t fss_ao_source_window(const fss_ao_source *sources, int64_t n_sources, int64_t x0, int64_t y0,
+                                             int64_t w, int64_t h, const int64_t *core_own, const int64_t *core_sel,
+                                             const double *core_uv, const int64_t *core_tri, int64_t n_core,
+                                             const int64_t *skirt_own, const int64_t *skirt_sel,
+                                             const double *skirt_uv, const int64_t *skirt_src, const double *skirt_w,
+                                             int64_t n_skirt, const uint8_t *skirt_ok, uint16_t *const *values,
+                                             uint8_t *const *baked, int64_t stride, int64_t threads, int64_t *counts);
+
+/* Blend with Master (ao_bake_source.blend_rows, decision 19) of n texels: a = old / 65535, b = src / 65535; mode 0
+ * Most Lit max(a, b), 1 Darkest min(a, b), 2 Multiply a x b, 3 Average a x (1 - weight) + b x weight; srgb: Multiply
+ * and Average on the linear values (the IEC 61966-2-1 curve, ucrtbase's pow, numpy's), encoded again; quantized as
+ * fss_ao_source_window; where (code & 1) is 0 out = old. out may be src. FSS_AO_COPY_E_LIBRARY when ucrtbase's pow
+ * cannot be loaded. threads: 1 to 1024. */
+FSS_AO_COPY_API int32_t fss_ao_source_blend(const uint16_t *old, const uint16_t *src, const int32_t *code, int64_t n,
+                                            int64_t mode, double weight, int64_t srgb, int64_t threads,
+                                            uint16_t *out);
+
+/* Test entry point: the sRGB curve of n values (direction 0: linear to encoded, ao_bake_core.srgb_encode; 1: encoded
+ * to linear, srgb_decode), as the two functions above compute it. */
+FSS_AO_COPY_API int32_t fss_ao_source_srgb(const double *in, int64_t n, int64_t direction, double *out);
 
 #ifdef __cplusplus
 }

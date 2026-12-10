@@ -28,7 +28,15 @@ Blend with Master (decision 19, blend_rows): Most Lit, Darkest, Multiply, Averag
 and the source, per texel and component, on the pixels the master's map fills (the colours of Albedo and Emissive
 multiplied and averaged in linear; Most Lit and Darkest the same in either encoding). Without a master of the layer
 (or after a mesh change) the source replaces it, said in the log. The images a blend replaces are kept in the undo
-folder with the records they had (save_undo), so Undo Blend (ao_bake_blend.undo) puts them back."""
+folder with the records they had (save_undo), so Undo Blend (ao_bake_blend.undo) puts them back.
+
+Hand-off 3c (decision 57; apply-native-copy decision 6): the texel work is the C++ DLL's (ao_bake_copy, interface
+version 15): a window's texels from their sources (source_window: the barycentric weights, the skirt's through its
+source triangle, the corners interpolated, the bilinear read with Repeat, the component picked, the sRGB encode of a
+vertex colour, quantized) and the four Blend methods (source_blend), byte for byte the numpy code of 0.192.0 they
+replaced (tests/data/bake_paths_reference.json). This module plans (the sources, the layout, the records) and keeps
+the undo; a texture file is read by the C++ PNG reader, or by Blender for another format, and handed to the DLL as its
+stored values."""
 
 import os
 import shutil
@@ -75,35 +83,19 @@ class SourceMissing(ValueError):
 MODES = ('LIGHTEST', 'DARKEST', 'MULTIPLY', 'AVERAGE')
 
 
-def blend(mode, weight, a, b, srgb=False):
-    """The method's formula per texel and component on the master's values a and the source's b (0..1, as stored):
-    Most Lit max(a, b), Darkest min(a, b), Multiply a x b, Average a x (1 - weight) + b x weight; srgb (Albedo and
-    Emissive): Multiply and Average on the linear values, encoded again (Most Lit and Darkest are the same either
-    way). float64."""
-    a = np.asarray(a, np.float64)
-    b = np.asarray(b, np.float64)
-    if mode == 'LIGHTEST':
-        return np.maximum(a, b)
-    if mode == 'DARKEST':
-        return np.minimum(a, b)
-    if srgb:
-        a, b = core.srgb_decode(a), core.srgb_decode(b)
-    out = a * b if mode == 'MULTIPLY' else a * (1.0 - float(weight)) + b * float(weight)
-    return core.srgb_encode(out) if srgb else out
-
-
 def blend_rows(write_rows, cur, mode, weight, srgb):
     """A ChannelWriter's write_rows blending each row into the current image cur ((H, W) uint16, rows from the top):
-    on the pixels the map fills, the method's value; elsewhere the current value."""
+    on the pixels the map fills, the method's value (Most Lit max, Darkest min, Multiply the product, Average old x
+    (1 - weight) + source x weight; srgb (Albedo and Emissive): Multiply and Average on the linear values); elsewhere
+    the current value. The DLL's source_blend (hand-off 3c)."""
     at = [0]
+    lib = core.native_copy()
+    threads = int((R.SET or {}).get('threads') or 0) or None
 
     def rows(values, codes):
         y0, n = at[0], values.shape[0]
         at[0] += n
-        old = cur[y0:y0 + n]
-        filled = core.code_filled(codes)
-        out = blend(mode, weight, old.astype(np.float64) / 65535.0, values.astype(np.float64) / 65535.0, srgb)
-        write_rows(np.where(filled, core.quantize16(out), old).astype(np.uint16), codes)
+        write_rows(lib.source_blend(cur[y0:y0 + n], values, codes, mode, weight, srgb, threads=threads), codes)
     return rows
 
 
@@ -212,14 +204,13 @@ def clear_undo(key):
 # ---------------------------------------------------------------------------------------------------------------------
 
 def read_texture(path):
-    """A texture file's stored values (H, W, C) float64 0..1, row 0 = bottom (as UV v = 0): PNG by the C++ reader
-    (8 or 16 bits), any other file Blender reads as Non-Color (its stored values, no colour transform)."""
+    """A texture file's stored values for the DLL (ao_bake_copy.Texture), row 0 = bottom (as UV v = 0): PNG by the
+    C++ reader (8 or 16 bits, its uint16 values), any other file Blender reads as Non-Color (its float32 pixels, no
+    colour transform; the components of its channels)."""
+    lib = core.native_copy()
     try:
         vals, bits, _ct = core.read_png(path)
-        vals = np.asarray(vals)
-        if vals.ndim == 2:
-            vals = vals[:, :, None]
-        return vals.astype(np.float64) / (65535.0 if bits == 16 else 255.0)
+        return lib.Texture(vals, bits=bits)
     except FileNotFoundError:
         raise SourceMissing(f'{path}: no such file')
     except core.PngNotDecoded:
@@ -237,44 +228,8 @@ def read_texture(path):
         image.pixels.foreach_get(px)
     finally:
         bpy.data.images.remove(image)
-    px = px.reshape(h, w, 4).astype(np.float64)
     idx = {1: [0], 2: [0, 3], 3: [0, 1, 2], 4: [0, 1, 2, 3]}.get(ch, [0, 1, 2, 3])
-    return px[:, :, idx]
-
-
-def sample(tex, uv):
-    """The texture (H, W, C) bilinearly at the UVs (n, 2): texel centres at (i + 0.5) / size, repeated outside 0..1.
-    Returns (n, C) float64."""
-    Ht, Wt = tex.shape[:2]
-    x = uv[:, 0] * Wt - 0.5
-    y = uv[:, 1] * Ht - 0.5
-    x0 = np.floor(x)
-    y0 = np.floor(y)
-    fx = (x - x0)[:, None]
-    fy = (y - y0)[:, None]
-    x0 = x0.astype(np.int64)
-    y0 = y0.astype(np.int64)
-    xa, xb = np.mod(x0, Wt), np.mod(x0 + 1, Wt)
-    ya, yb = np.mod(y0, Ht), np.mod(y0 + 1, Ht)
-    return ((1 - fx) * (1 - fy) * tex[ya, xa] + fx * (1 - fy) * tex[ya, xb]
-            + (1 - fx) * fy * tex[yb, xa] + fx * fy * tex[yb, xb])
-
-
-def pick(vals, g, comp):
-    """The components a layer takes of a texture's or colour's values (n, C): RGB for a colour layer (a grey texture's
-    grey three times), one for a grey layer (comp 0..3: red, green, blue, alpha; a grey file's grey whatever comp is;
-    alpha of a file without one: 1)."""
-    C = vals.shape[1]
-    if g not in GREY:
-        return vals[:, :3] if C >= 3 else np.repeat(vals[:, :1], 3, axis=1)
-    comp = int(comp)
-    if comp == 3:
-        if C in (2, 4):
-            return vals[:, C - 1:C]
-        return np.ones((len(vals), 1))
-    if C <= 2:
-        return vals[:, :1]
-    return vals[:, comp:comp + 1]
+    return lib.Texture(px.reshape(h, w, 4), channels=idx)
 
 
 def _attr(src, name, kind):
@@ -286,34 +241,32 @@ def _attr(src, name, kind):
 
 class Plan:
     """How a layer's values come from its source: corner data (T, 3, D) of the master's triangles and what turns
-    their interpolation into the layer's values (n, C) as stored."""
+    their interpolation into the layer's values as stored, for the DLL (source(): ao_bake_copy.Source). Per texel
+    (fss_ao_source_window): the corners interpolated with the texel's weights; a vertex colour's component (a grey
+    layer: comp, red to alpha, alpha 1 without one) or RGB, sRGB-encoded for Albedo and Emissive, else clipped; a
+    texture's bilinear read at the interpolated UV (texel centres at (i + 0.5) / size, repeated outside 0..1), the
+    component (a grey file's grey whatever comp is; a Texture Slot's the ORM's own) or RGB (a grey file's grey three
+    times), clipped; a Custom value as it is."""
 
     def __init__(self, g, spec, words):
         self.g, self.spec, self.words = g, spec, words
         self.corners = None  # (T, 3, D)
-        self.textures = []  # textures (H, W, C) float64
+        self.textures = []  # ao_bake_copy.Texture
         self.tex_of = None  # (T,) the texture of each triangle (index into textures)
         self.const = None  # a Custom value (C,)
 
-    def values(self, tri, wts):
-        """tri (n,) master triangle indices, wts (n, 3) the weights of their corners: (n, C) float64."""
-        if self.const is not None:
-            return np.repeat(self.const[None, :], len(tri), axis=0)
-        v = np.einsum('nk,nkd->nd', wts, self.corners[tri])
-        if not self.textures:  # a vertex colour: linear values
-            out = pick(v, self.g, self.spec.get('comp', 0))
-            return core.srgb_encode(out) if self.g in SRGB else np.clip(out, 0.0, 1.0)
+    def source(self):
+        """The DLL's description of this source (ao_bake_copy.Source)."""
+        lib = core.native_copy()
         C = len(KINDS[self.g])
-        out = np.zeros((len(tri), C))
-        which = self.tex_of[tri]
-        for t, tex in enumerate(self.textures):
-            sel = which == t
-            if sel.any():
-                comp = self.spec.get('comp', 0)
-                if self.spec.get('kind') == 'TEXTURE_SLOT' and self.g in SLOT_COMP:
-                    comp = SLOT_COMP[self.g]
-                out[sel] = pick(sample(tex, v[sel]), self.g, comp)
-        return np.clip(out, 0.0, 1.0)
+        if self.const is not None:
+            return lib.Source('CONSTANT', C, value=self.const)
+        comp = int(self.spec.get('comp', 0))
+        if not self.textures:  # a vertex colour: linear values
+            return lib.Source('COLOR', C, comp=comp, srgb=self.g in SRGB, corners=self.corners)
+        if self.spec.get('kind') == 'TEXTURE_SLOT' and self.g in SLOT_COMP:
+            comp = SLOT_COMP[self.g]
+        return lib.Source('TEXTURE', C, comp=comp, corners=self.corners, textures=self.textures, tex_of=self.tex_of)
 
 
 def plan_of(g, spec, src, src_obj, dg, item, mats):
@@ -515,48 +468,36 @@ def direct_item(item, groups, layout):
           + (f"; Blend {bl['mode'].title()}" + (f" {bl['weight']:g}" if bl['mode'] == 'AVERAGE' else '') if bl else ''))
     R.state.update(tile=0, n_tiles=n, size=[W, H], tile_px=int(tile))
     R.write_status()
-    core_tris = m['core_tris']
-    cuv = m['muv'][core_tris]
+    core_tris = np.ascontiguousarray(m['core_tris'], np.int64)
+    cuv = np.ascontiguousarray(m['muv'][core_tris], np.float64)
+    skirt_uv = np.ascontiguousarray(m['skirt_uv'], np.float64).reshape(-1, 3, 2)
+    skirt_src = np.ascontiguousarray(m['skirt_src'], np.int64)
+    Bs = np.ascontiguousarray(Bs, np.float64)
+    nat = core.native_copy()  # (lib below is the JPEG XL module)
+    sources = [plans[g].source() for g in groups]  # in the order of kinds
     done = [0]
     times = dict(values=0.0)
 
     def bake_tile(i, rect, vals, baked):
+        """The window's texels from the sources (the DLL's source_window): a core triangle's at its barycentric
+        weights, where none covers it the skirt's through its corners' weights in its source triangle."""
         x0, y0, w, h = rect
         done[0] += 1
         R.state['tile'] = done[0]
         R.write_status()
         csel = core.tris_in_window(cuv, x0, y0, w, h)
-        ssel = core.tris_in_window(m['skirt_uv'], x0, y0, w, h) if S else np.zeros(0, dtype=np.int64)
+        ssel = core.tris_in_window(skirt_uv, x0, y0, w, h) if S else np.zeros(0, dtype=np.int64)
         if len(csel) or len(ssel):
             tv = time.time()
-            cm = np.zeros((h, w), bool)
-            parts = []  # (iy, ix, master triangle, corner weights)
+            core_win = skirt_win = None
             if len(csel):
                 own, _c = core.raster_window(cuv[csel], w, h, 1, x0, y0, threads=threads)
-                cm = own >= 0
-                iy, ix = np.nonzero(cm)
-                t = csel[own[iy, ix]]
-                p = np.stack([ix + x0 + 0.5, iy + y0 + 0.5], axis=-1).astype(np.float64)
-                parts.append((iy, ix, core_tris[t], core.barycentric_many(p, cuv[t])))
+                core_win = (own, csel, cuv, core_tris)
             if len(ssel):
                 rect_ok = core.skirt_ok(m, x0, y0, w, h)
-                own, _c = core.raster_window(m['skirt_uv'][ssel], w, h, 1, x0, y0, threads=threads)
-                sm = (own >= 0) & ~cm & rect_ok
-                iy, ix = np.nonzero(sm)
-                s = ssel[own[iy, ix]]
-                p = np.stack([ix + x0 + 0.5, iy + y0 + 0.5], axis=-1).astype(np.float64)
-                b = core.barycentric_many(p, m['skirt_uv'][s])
-                parts.append((iy, ix, m['skirt_src'][s], np.einsum('nk,nkj->nj', b, Bs[s])))
-            for iy, ix, tri, wts in parts:
-                if not len(iy):
-                    continue
-                j = 0
-                for g in groups:
-                    got = plans[g].values(tri, np.nan_to_num(wts))
-                    for c in range(len(KINDS[g])):
-                        vals[j][iy, ix] = core.quantize16(got[:, c])
-                        baked[j][iy, ix] = True
-                        j += 1
+                own, _c = core.raster_window(skirt_uv[ssel], w, h, 1, x0, y0, threads=threads)
+                skirt_win = (own, ssel, skirt_uv, skirt_src, Bs, rect_ok)
+            nat.source_window(sources, x0, y0, w, h, vals, baked, core=core_win, skirt=skirt_win, threads=threads)
             times['values'] += time.time() - tv
         yield done[0]
 
