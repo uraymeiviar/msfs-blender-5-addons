@@ -48,11 +48,16 @@ bits:
 - decision 6: with the DLL not loadable (its folder moved) or libjxl not loadable (FSS_AO_BAKE_NO_JXL), unavailable()
   says why on one line and every part refuses with that reason (an OSError); back in place, all runs again;
 - auto-bake decision 118 (interface version 13): every texel a face touches filled (test_touch_fill), the run's
-  priority keys (test_run under both rules); the cases above run with TOUCH_FILL False.
+  priority keys (test_run under both rules); the cases above run with TOUCH_FILL False;
+- To Master from a source (bake panel journal hand-off 3c, interface version 15): fss_ao_source_window against
+  0.192.0's numpy bake_tile (kept here as the oracle) on random windows for every kind of source, fss_ao_source_blend
+  against its blend for every method, the sRGB curve against ao_bake_core's, bit for bit, at 1, 12 and
+  os.cpu_count() threads (test_source_window); the masters themselves against 0.192.0's recorded values in
+  tests/test_bake_paths.py.
 
 To run (the DLL's threads under the CPU cap; the argument only=pixels stops after the Session 11 tests, only=compose
 runs the bake-post-native composition tests alone, only=scene_rule the scene rule's, only=occlusion Apply's
-Occlusion's, only=touch decision 118's):
+Occlusion's, only=touch decision 118's, only=source hand-off 3c's):
 C:\\Users\\uray\\.claude\\tools\\cpucap\\cpucap.exe 50 G:\\e-jets-e2\\tools\\blender\\5.2\\python\\bin\\python.exe
     tests/test_ao_copy_native.py
 """
@@ -2565,6 +2570,224 @@ def test_cpp_soften(rng, folder):
 FOUND = {}
 
 
+# ---------------------------------------------------------------------------------------------------------------------
+# To Master from a source (bake panel journal hand-off 3c, interface version 15): 0.192.0's numpy code of
+# ao_bake_source.py, kept here as the oracle of fss_ao_source_window and fss_ao_source_blend
+# ---------------------------------------------------------------------------------------------------------------------
+
+def sample_numpy(tex, uv):
+    """0.192.0's ao_bake_source.sample: tex (H, W, C) float64 bilinearly at uv (n, 2), Repeat."""
+    Ht, Wt = tex.shape[:2]
+    x = uv[:, 0] * Wt - 0.5
+    y = uv[:, 1] * Ht - 0.5
+    x0 = np.floor(x)
+    y0 = np.floor(y)
+    fx = (x - x0)[:, None]
+    fy = (y - y0)[:, None]
+    x0 = x0.astype(np.int64)
+    y0 = y0.astype(np.int64)
+    xa, xb = np.mod(x0, Wt), np.mod(x0 + 1, Wt)
+    ya, yb = np.mod(y0, Ht), np.mod(y0 + 1, Ht)
+    return ((1 - fx) * (1 - fy) * tex[ya, xa] + fx * (1 - fy) * tex[ya, xb]
+            + (1 - fx) * fy * tex[yb, xa] + fx * fy * tex[yb, xb])
+
+
+def pick_numpy(vals, grey, comp):
+    """0.192.0's ao_bake_source.pick."""
+    C = vals.shape[1]
+    if not grey:
+        return vals[:, :3] if C >= 3 else np.repeat(vals[:, :1], 3, axis=1)
+    if comp == 3:
+        if C in (2, 4):
+            return vals[:, C - 1:C]
+        return np.ones((len(vals), 1))
+    if C <= 2:
+        return vals[:, :1]
+    return vals[:, comp:comp + 1]
+
+
+def values_numpy(src, tri, wts):
+    """0.192.0's ao_bake_source.Plan.values of a source described as in test_source_window."""
+    n_out = src['n_out']
+    if src['kind'] == 'CONSTANT':
+        return np.repeat(np.asarray(src['value'], np.float64)[None, :], len(tri), axis=0)
+    v = np.einsum('nk,nkd->nd', wts, src['corners'][tri])
+    if src['kind'] == 'COLOR':
+        out = pick_numpy(v, n_out == 1, src['comp'])
+        return core.srgb_encode(out) if src['srgb'] else np.clip(out, 0.0, 1.0)
+    out = np.zeros((len(tri), n_out))
+    which = src['tex_of'][tri]
+    for t, tex in enumerate(src['tex_f64']):
+        sel = which == t
+        if sel.any():
+            out[sel] = pick_numpy(sample_numpy(tex, v[sel]), n_out == 1, src['comp'])
+    return np.clip(out, 0.0, 1.0)
+
+
+def window_numpy(srcs, x0, y0, w, h, core_win, skirt_win):
+    """0.192.0's bake_tile of ao_bake_source.direct_item: the window's images and baked masks."""
+    n_out = sum(s['n_out'] for s in srcs)
+    vals = [np.zeros((h, w), np.uint16) for _ in range(n_out)]
+    baked = [np.zeros((h, w), bool) for _ in range(n_out)]
+    cm = np.zeros((h, w), bool)
+    parts = []
+    if core_win is not None:
+        own, csel, cuv, core_tris = core_win
+        cm = own >= 0
+        iy, ix = np.nonzero(cm)
+        t = csel[own[iy, ix]]
+        p = np.stack([ix + x0 + 0.5, iy + y0 + 0.5], axis=-1).astype(np.float64)
+        parts.append((iy, ix, core_tris[t], core.barycentric_many(p, cuv[t])))
+    if skirt_win is not None:
+        own, ssel, suv, ssrc, Bs, rect_ok = skirt_win
+        sm = (own >= 0) & ~cm & rect_ok
+        iy, ix = np.nonzero(sm)
+        s = ssel[own[iy, ix]]
+        p = np.stack([ix + x0 + 0.5, iy + y0 + 0.5], axis=-1).astype(np.float64)
+        b = core.barycentric_many(p, suv[s])
+        parts.append((iy, ix, ssrc[s], np.einsum('nk,nkj->nj', b, Bs[s])))
+    for iy, ix, tri, wts in parts:
+        if not len(iy):
+            continue
+        j = 0
+        for src in srcs:
+            got = values_numpy(src, tri, np.nan_to_num(wts))
+            for c in range(src['n_out']):
+                vals[j][iy, ix] = core.quantize16(got[:, c])
+                baked[j][iy, ix] = True
+                j += 1
+    return vals, baked
+
+
+def blend_numpy(old, src, codes, mode, weight, srgb):
+    """0.192.0's ao_bake_source.blend and blend_rows on rows of 16-bit values."""
+    a = old.astype(np.float64) / 65535.0
+    b = src.astype(np.float64) / 65535.0
+    if mode == 'LIGHTEST':
+        out = np.maximum(a, b)
+    elif mode == 'DARKEST':
+        out = np.minimum(a, b)
+    else:
+        if srgb:
+            a, b = core.srgb_decode(a), core.srgb_decode(b)
+        out = a * b if mode == 'MULTIPLY' else a * (1.0 - float(weight)) + b * float(weight)
+        if srgb:
+            out = core.srgb_encode(out)
+    return np.where(core.code_filled(codes), core.quantize16(out), old).astype(np.uint16)
+
+
+def source_cases(rng, T):
+    """Sources of every kind for T triangles: Custom, a vertex colour (grey components, sRGB RGB, linear RGB), and
+    textures (16 and 8 bits, grey, grey + alpha, RGB, RGBA, Blender's float32 with a channel map, two textures of a
+    slot), corner UVs reaching outside 0..1 (Repeat)."""
+    cases = []
+    cases.append(dict(kind='CONSTANT', n_out=1, comp=0, value=[0.3]))
+    cases.append(dict(kind='CONSTANT', n_out=3, comp=-1, value=[0.2, 0.55, 1.0]))
+    cols = rng.uniform(-0.1, 1.1, (T, 3, 4))
+    for comp in range(4):
+        cases.append(dict(kind='COLOR', n_out=1, comp=comp, srgb=False, corners=cols))
+    cases.append(dict(kind='COLOR', n_out=3, comp=-1, srgb=True, corners=cols))
+    cases.append(dict(kind='COLOR', n_out=3, comp=-1, srgb=False, corners=cols))
+    uvs = rng.uniform(-1.5, 2.5, (T, 3, 2))
+    textures = []
+    for C, bits, (Ht, Wt) in ((4, 16, (17, 23)), (1, 16, (8, 8)), (2, 8, (5, 31)), (3, 8, (64, 64)), (4, 8, (1, 9))):
+        top = 65535 if bits == 16 else 255
+        px = rng.integers(0, top + 1, (Ht, Wt, C), dtype=np.uint16)
+        if C == 1:
+            px = px[:, :, 0]  # the reader's 2-D grey
+        f64 = (px[:, :, None] if px.ndim == 2 else px).astype(np.float64) / (65535.0 if bits == 16 else 255.0)
+        textures.append((nat.Texture(px, bits=bits), f64))
+    rgba = rng.uniform(-0.2, 1.3, (13, 11, 4)).astype(np.float32)  # Blender's float pixels of another format
+    for idx in ([0], [0, 3], [0, 1, 2], [0, 1, 2, 3]):
+        textures.append((nat.Texture(rgba, channels=idx), rgba.astype(np.float64)[:, :, idx]))
+    for tex, f64 in textures:
+        for n_out, comp in ((1, 0), (1, 1), (1, 2), (1, 3), (3, -1)):
+            cases.append(dict(kind='TEXTURE', n_out=n_out, comp=comp, corners=uvs, textures=[tex], tex_f64=[f64],
+                              tex_of=np.zeros(T, np.int64)))
+    two = [textures[0], textures[3]]  # a Texture Slot: a texture per material
+    tex_of = rng.integers(0, 2, T)
+    for n_out, comp in ((1, 1), (3, -1)):
+        cases.append(dict(kind='TEXTURE', n_out=n_out, comp=comp, corners=uvs, textures=[t for t, _f in two],
+                          tex_f64=[f for _t, f in two], tex_of=tex_of))
+    for c in cases:
+        c['src'] = nat.Source(c['kind'], c['n_out'], comp=max(c['comp'], 0), srgb=c.get('srgb', False),
+                              value=c.get('value'), corners=c.get('corners'), textures=c.get('textures', ()),
+                              tex_of=c.get('tex_of'))
+    return cases
+
+
+def test_source_window(rng):
+    """Hand-off 3c: fss_ao_source_window equals 0.192.0's numpy bake_tile byte for byte (values and baked masks) on
+    random windows of random core and skirt triangles (degenerate ones too) for every kind of source, at 1, 12 and
+    os.cpu_count() threads, written into band views with a row stride; fss_ao_source_blend equals its blend for every
+    method in sRGB and linear; fss_ao_source_srgb equals ao_bake_core.srgb_encode and srgb_decode bit for bit."""
+    n_cases = texels = 0
+    for case in range(24):
+        T, S = int(rng.integers(1, 40)), int(rng.integers(0, 20))
+        Wm, Hm = int(rng.integers(8, 90)), int(rng.integers(8, 70))
+        muv = rng.uniform(-4, max(Wm, Hm) + 4, (T, 3, 2))
+        if T > 3:
+            muv[1, 2] = muv[1, 0]  # degenerate: two corners on one point
+            muv[2, :, 1] = muv[2, 0, 1]  # degenerate: a line
+        core_tris = rng.permutation(T + 5)[:T]  # master triangle per core triangle
+        Tm = T + 5
+        suv = rng.uniform(-4, max(Wm, Hm) + 4, (S, 3, 2))
+        ssrc = rng.integers(0, Tm, S)
+        Bs = rng.uniform(-0.5, 1.5, (S, 3, 3))
+        srcs = source_cases(rng, Tm)
+        sel = [srcs[int(i)] for i in rng.choice(len(srcs), size=int(rng.integers(1, 6)), replace=False)]
+        x0, y0 = int(rng.integers(0, Wm // 2)), int(rng.integers(0, Hm // 2))
+        w, h = int(rng.integers(1, Wm - x0 + 1)), int(rng.integers(1, Hm - y0 + 1))
+        csel = core.tris_in_window(muv, x0, y0, w, h)
+        ssel = core.tris_in_window(suv, x0, y0, w, h) if S else np.zeros(0, np.int64)
+        core_win = skirt_win = None
+        if len(csel):
+            own, _c = nat.raster_ids(muv[csel], w, h, 1, x0, y0, 1e-9, select=True)
+            core_win = (own, csel, muv, core_tris)
+        if len(ssel):
+            own, _c = nat.raster_ids(suv[ssel], w, h, 1, x0, y0, 1e-9, select=True)
+            skirt_win = (own, ssel, suv, ssrc, Bs, rng.random((h, w)) < 0.8)
+        want_v, want_b = window_numpy(sel, x0, y0, w, h, core_win, skirt_win)
+        n_out = sum(s['n_out'] for s in sel)
+        for threads in (1, 12, os.cpu_count() or 2):
+            band_v = [np.full((h, w + 7), 7, np.uint16) for _ in range(n_out)]
+            band_b = [np.zeros((h, w + 7), bool) for _ in range(n_out)]
+            # the texels not written keep the band's values: the oracle's zeros where it writes nothing
+            got = nat.source_window([s['src'] for s in sel], x0, y0, w, h, [v[:, 3:3 + w] for v in band_v],
+                                    [b[:, 3:3 + w] for b in band_b], core=core_win, skirt=skirt_win, threads=threads)
+            for j in range(n_out):
+                gv, gb = band_v[j][:, 3:3 + w], band_b[j][:, 3:3 + w]
+                assert np.array_equal(gb, want_b[j]), (case, threads, j, 'baked')
+                assert np.array_equal(gv[gb], want_v[j][want_b[j]]), (case, threads, j, int(
+                    np.count_nonzero(gv[gb] != want_v[j][want_b[j]])))
+                assert (gv[~gb] == 7).all() and (band_v[j][:, :3] == 7).all() and (band_v[j][:, 3 + w:] == 7).all()
+            assert got[0] + got[1] == int(want_b[0].sum()), (case, got)
+        n_cases += 1
+        texels += int(want_b[0].sum()) * n_out
+    # Blend with Master
+    blends = 0
+    for H, W in ((1, 1), (3, 700), (257, 129)):
+        old = rng.integers(0, 65536, (H, W), dtype=np.uint16)
+        src = rng.integers(0, 65536, (H, W), dtype=np.uint16)
+        codes = rng.integers(-1, 400, (H, W)).astype(np.int32)
+        for mode in nat.BLEND_MODES:
+            for srgb in (False, True):
+                for weight in (0.3, 0.0, 1.0, float(rng.uniform(0, 1))):
+                    want = blend_numpy(old, src, codes, mode, weight, srgb)
+                    for threads in (1, 12, os.cpu_count() or 2):
+                        got = nat.source_blend(old, src, codes, mode, weight, srgb, threads=threads)
+                        assert np.array_equal(got, want), (mode, srgb, weight, threads,
+                                                           int(np.count_nonzero(got != want)))
+                    blends += 1
+    # the sRGB curve: random values, the curve's knees and the bounds
+    v = np.concatenate([rng.uniform(-0.2, 1.2, 200000), np.linspace(0, 1, 65536), [0.0031308, 0.04045, 0.0, 1.0,
+                                                                                   -0.0, 1e-300]])
+    assert same_bits(nat.source_srgb(v), core.srgb_encode(v)), 'srgb encode'
+    assert same_bits(nat.source_srgb(v, decode=True), core.srgb_decode(v)), 'srgb decode'
+    print(f'PASS: test_source_window ({n_cases} windows, {texels} texel images equal to 0.192.0\'s numpy at 1, 12 and '
+          f'{os.cpu_count()} threads; {blends} blends equal; the sRGB curve bit for bit on {len(v)} values)')
+
+
 def test_master_cpp(folder):
     """Light-occlusion journal decision 46: the neighbours, Soften's folds, the cover and a master's bands in C++
     (bit for bit), then the C++ fit and Soften candidates against the Python ones (the differences reported)."""
@@ -2607,6 +2830,10 @@ if __name__ == '__main__':
             test_run(rng_of('run'), folder)
             print(f'TOUCH TESTS PASSED ({time.time() - t0:.1f} s)')
             sys.exit(0)
+        if only == ['source']:  # bake panel journal hand-off 3c alone: -- only=source
+            test_source_window(rng_of('source_window'))
+            print(f'SOURCE TESTS PASSED ({time.time() - t0:.1f} s)')
+            sys.exit(0)
         if only == ['scene_rule']:  # the bake-post-native Session 5 tests alone: -- only=scene_rule
             test_scene_rule()
             print(f'SCENE RULE TESTS PASSED ({time.time() - t0:.1f} s)')
@@ -2627,6 +2854,7 @@ if __name__ == '__main__':
         test_occlusion(rng_of('occlusion'))  # light-occlusion journal Session 34: Apply's Occlusion
         test_preview_images(rng_of('preview'))  # performance-pass journal: the Preview's passes in C++
         test_master_cpp(folder)  # light-occlusion journal decision 46: the copy of a master in C++
+        test_source_window(rng_of('source_window'))  # bake panel journal hand-off 3c: To Master from a source
         if only == ['pixels']:  # a quicker run of the tests above: -- only=pixels
             print(f'PIXELS TESTS PASSED ({time.time() - t0:.1f} s)')
             sys.exit(0)
