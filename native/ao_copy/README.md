@@ -123,3 +123,24 @@ The master (`fss_ao_master`) is the AO (uint16) and the map codes (int32, `(face
 open_master's page files (tiles of 256 px, memory-mapped read-only by `PagedArray.address`) or as row-major arrays
 (`load_master`), plus the layout's corners, islands and rectangles (or, since interface version 14, the islands'
 territories as runs by island, `run_start` where each island's start) and the mesh's triangle normals.
+
+## Texture Tools (Not in the DLL)
+
+For the occlusion dither of Apply ([occlusion-dither journal](../../docs/journal/20261210.occlusion-dither.md),
+hand-off 1): a KTX2 reader (`fss_ao_ktx2.cpp`) and a BC7 decoder (`fss_ao_bc7.cpp`), not compiled into the DLL yet
+(its interface is unchanged), and two measuring tools in `tools/` that compile them in with the DLL's PNG reader:
+
+- `fss_bc7_d3d_check.exe <ktx2> ...`: the BC7 decoder against Direct3D 11's own decode (mips 0 and 1 of each file,
+  and random blocks of every mode), byte for byte.
+- `fss_tex_measure.exe <out folder> <curve csv> <name> <ORM|ALBEDO> <png> <ktx2> ...`: MSFS 2024's conversion of a
+  16-bit PNG measured from the KTX2 its package build made of it: the curve per channel, what BC7 adds, the mip
+  filter, the occlusion's bands. Writes `report.txt`, per-pair `<name>_levels.csv` and the curve table.
+
+```bat
+C:\Users\uray\.claude\tools\cpucap\cpucap.exe 50 cmd /c native\ao_copy\tools\build.cmd
+C:\Users\uray\.claude\tools\cpucap\cpucap.exe 50 cmd /c native\ao_copy\tools\measure_e2.cmd
+```
+
+`build.cmd` writes the two exes into `native/ao_copy/build/tools/` (git-ignored). `measure_e2.cmd` reads E2's four
+pairs read only from its package, writes the report into `tests/_work/texture_measure/` and the curve table into
+`tests/data/msfs2024_texture_curve.csv` (a re-run that reproduces it leaves `git diff` empty).
