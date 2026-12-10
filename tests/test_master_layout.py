@@ -426,7 +426,8 @@ def test_packing():
     stored, px_old, kept = {}, {}, {}
     for packing in ('SHELF', 'RECTS'):
         fresh()
-        store.layout_settings = lambda scene, method='AUTO', p=packing: dict(real(scene, method), packing=p)
+        store.layout_settings = lambda scene, method='AUTO', s=None, p=packing: dict(real(scene, method, s=s),
+                                                                                     packing=p)
         try:
             refresh()
             bake(list(names))

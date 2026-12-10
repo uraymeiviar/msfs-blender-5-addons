@@ -53,6 +53,7 @@ import bpy
 import numpy as np
 
 from . import ao_bake_core as core
+from . import ao_bake_values as values
 from . import lod_model, tags
 
 RUNNER = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'ao_bake_runner.py')
@@ -140,15 +141,16 @@ def master_files(folder, stem):
     return image, npz
 
 
-def layout_settings(scene, method='AUTO'):
+def layout_settings(scene, method='AUTO', s=None):
     """Bake panel redesign hand-off 1 (decisions 30, 33 to 38): the master layout settings of the panel (Default
     Settings, Advanced) for a master laid out by `method` (AUTO Fold Unwrap, PER_FACE, OBJECT_UV); with
-    core.LAYOUT_RULE off (the tests' recorded values), core.LAYOUT_LEGACY's."""
+    core.LAYOUT_RULE off (the tests' recorded values), core.LAYOUT_LEGACY's. s: the master's resolved values
+    (hand-off 3a, values.View: its mesh's own, else Default Settings'), else Default Settings'."""
     if not core.LAYOUT_RULE:
         return dict(core.LAYOUT_LEGACY, method=method)
     if method == 'OBJECT_UV':
         return dict(method=method)
-    s = scene.fss_ao_bake
+    s = scene.fss_ao_bake if s is None else s
     px_cm = s.density_mode == 'PX_CM'
     # the panel's values are float32: rounded to 4 decimals (30.000001 degrees is 30)
     return dict(method=method, fold_angle=round(math.degrees(float(s.fold_angle)), 4),
@@ -438,7 +440,9 @@ def lo_flatten(obj, scene, item=None):
     the Occlusion; no LO or GI bake), 'MEAN' (its master's mean on every texel) or None (as baked). Its Flatten LO
     override. Decision 73: Off by default, Auto (White for a mover) removed; a moving object's LO Poses keep the most
     lit pose."""
-    mode = getattr(getattr(obj, 'fss_ao_bake', None), 'lo_flatten', 'OFF') or 'OFF'
+    mode = getattr(getattr(obj, 'fss_ao_bake', None), 'lo_flatten', 'DEFAULT') or 'DEFAULT'
+    if mode == 'DEFAULT':  # bake-panel redesign hand-off 3a: Default Settings' Flatten LO (Off unless changed)
+        mode = getattr(bpy.context.scene.fss_ao_bake if scene is None else scene.fss_ao_bake, 'lo_flatten', 'OFF')
     return {'WHITE': 'WHITE', 'ON': 'MEAN'}.get(mode)
 
 
@@ -810,11 +814,25 @@ def texture_size(material):
 ORTHO_TOL = 1e-4
 
 
-def denoise_opts(scene):
+def _texture_density(ev, uv, sizes, skip):
+    """Decision 38: the area-weighted median texel density (px per world unit) of a master's faces in their texture
+    sets' UVs at the textures' sizes, as the runner measures it for x Texture; 0.0 without UVs or area."""
+    if uv not in ev['uv']:
+        return 0.0
+    sel = np.array([(m not in skip) and (str(int(m)) in sizes) for m in ev['mat'].tolist()], dtype=bool)
+    if not sel.any():
+        return 0.0
+    pos, _ = core.to_world(ev)
+    size = np.array([float(sizes[str(int(m))]) for m in ev['mat'][sel]])
+    return float(core.master_density(pos, ev['tris'][sel], ev['uv'][uv][sel] * size[:, None, None], 1.0))
+
+
+def denoise_opts(scene, s=None):
     """Decision 56: the denoise options as core.denoise_master takes them, or None when Denoise is off. What a
-    master's denoise is compared with (the curvature width too when the curvature guides it)."""
+    master's denoise is compared with (the curvature width too when the curvature guides it). s: a master's resolved
+    values (hand-off 3a), else Default Settings'."""
     import math
-    s = scene.fss_ao_bake
+    s = scene.fss_ao_bake if s is None else s
     if not s.denoise:
         return None
     if s.dn_method == 'OIDN':  # Open Image Denoise: only the strength (the device does not change the result's kind)
@@ -829,17 +847,38 @@ def denoise_opts(scene):
     return o
 
 
-def settings_dict(scene):
+def settings_dict(scene, s=None):
+    """The job's settings (the runner's SET). s: a master's resolved values (hand-off 3a), else Default Settings'."""
+    v = scene.fss_ao_bake if s is None else s
     s = scene.fss_ao_bake
-    return dict(ao_distance=round(float(s.distance), 6), samples=int(s.samples), device=s.device,
+    return dict(ao_distance=round(float(v.distance), 6), samples=int(v.samples), device=s.device,
                 threads=core.native_copy().threads_of(s.threads),  # decision 5 of apply-native-copy: 0 is Auto
-                sample_split=s.sample_quality == 'SPLIT', curvature=bool(s.curvature),
-                curv_width=round(float(s.curv_width), 6), denoise=denoise_opts(scene),
-                baker=s.baker, optix_samples=int(s.optix_samples),  # OptiX baker decisions 22, 24
-                channel_samples=int(s.channel_samples), vertex_color=vertex_color_sources(s),
-                vc_attribute=s.vc_attribute,  # decision 91
-                custom_value=custom_value_sources(s),  # decision 99
-                lo=lo_settings(scene))  # light-occlusion journal decision 16
+                sample_split=v.sample_quality == 'SPLIT', curvature=bool(s.curvature),
+                curv_width=round(float(v.curv_width), 6), denoise=denoise_opts(scene, v),
+                baker=s.baker, optix_samples=int(v.optix_samples),  # OptiX baker decisions 22, 24
+                channel_samples=int(v.channel_samples), vertex_color=vertex_color_sources(v),
+                vc_attribute=v.vc_attribute,  # decision 91
+                custom_value=custom_value_sources(v),  # decision 99
+                lo=lo_settings(scene, v))  # light-occlusion journal decision 16
+
+
+# bake-panel redesign hand-off 3a: the settings a job item carries, its own (per object, per mesh); the job's
+# baker, device, threads and the ticks (curvature) stay the job's
+ITEM_SETTINGS = ('ao_distance', 'samples', 'sample_split', 'curv_width', 'denoise', 'optix_samples',
+                 'channel_samples', 'vertex_color', 'vc_attribute', 'custom_value', 'lo')
+
+
+def item_settings(scene, obj=None, mesh=None, source=None):
+    """Hand-off 3a, step 2: a job item's own settings, from its object's and mesh's resolved values (Default:
+    Default Settings'); source: the object the material channels come from (a shared mesh's bake copy), whose
+    sources and colour attribute it carries."""
+    v = values.view(scene, obj, mesh)
+    d = settings_dict(scene, v)
+    if source is not None and source is not obj:
+        vs = values.view(scene, source, mesh)
+        d.update(vertex_color=vertex_color_sources(vs), vc_attribute=vs.vc_attribute,
+                 custom_value=custom_value_sources(vs))
+    return {k: d[k] for k in ITEM_SETTINGS}
 
 
 VC_GROUPS = ('ao', 'albedo', 'rough', 'metal', 'emis')  # decisions 88, 95: the channels with a vertex colour source
@@ -884,10 +923,10 @@ def custom_values(obj):
 LO_GRADES = ('UP_TO_DATE', 'SETTINGS', 'SHAPE', 'MESH', 'MISSING', 'WHITE', 'FLATTEN')  # SHAPE: decision 117
 
 
-def lo_settings(scene):
+def lo_settings(scene, s=None):
     """The LO and GI settings a master is baked with and graded against (P18): Bounce Surfaces, the grey, Bounces, LO
-    Samples and LO Density (the AO master's density divided by it)."""
-    s = scene.fss_ao_bake
+    Samples and LO Density (the AO master's density divided by it). s: a master's resolved values (hand-off 3a)."""
+    s = scene.fss_ao_bake if s is None else s
     out = dict(bounce=str(s.lo_bounce), grey=round(float(s.lo_grey), 4), bounces=int(s.lo_bounces),
                samples=int(s.lo_samples), density=int(s.lo_density))
     # light-occlusion journal decision 36: Surface Colour's Loss Scale, a key only when not 100% (so the masters baked
@@ -1058,7 +1097,8 @@ def lo_job_items(context, lo, blend=False):
                         poses=item.get('lo_poses'),  # decisions 47 and 68: LO Poses
                         portals=list(names.get('portals') or ()), decals=list(names.get('decals') or ()),
                         lo_movers=len(names.get('movers') or ()),
-                        flatten=lo_flatten(obj, scene, item))  # decision 54: what the bake records
+                        flatten=lo_flatten(obj, scene, item),  # decision 54: what the bake records
+                        settings=item_settings(scene, obj, bpy.data.meshes.get(item['mesh'])))  # hand-off 3a
         if item.get('copies'):  # auto-bake decision 47: each copy in its own placement, poses and occluders
             job_item['combine'] = item['combine']
             copies = []
@@ -1094,8 +1134,9 @@ def vc_overwritten(entry):
 def item_distance(obj, scene):
     """Decision 51: a master's AO distance. The scene's; with Auto Distance, the factor times the longest axis of the
     object's own box (its local bounding box at its world scale), at most the scene's, so only small objects get a
-    shorter one. A shared mesh measures its first copy, so every copy bakes at one distance."""
-    s = scene.fss_ao_bake
+    shorter one. A shared mesh measures its first copy, so every copy bakes at one distance. Hand-off 3a: the values
+    of the object's mesh (decision 52), Default: Default Settings'."""
+    s = values.view(scene, obj)
     d = round(float(s.distance), 6)
     if not s.auto_distance:
         return d
@@ -1105,17 +1146,17 @@ def item_distance(obj, scene):
     return min(d, round(max(float(s.auto_distance_factor) * longest, 0.001), 6))
 
 
-def falloff_steps(scene):
+def falloff_steps(scene, s=None):
     """Decision 53: the steps of the distance falloff (0: off). Each view is baked at the master's AO distance times
     1/n, 2/n ... 1 and the results averaged, so an occluder darkens less the farther it is (linear, 0 at the
-    distance)."""
-    s = scene.fss_ao_bake
+    distance). s: a master's resolved values (hand-off 3a)."""
+    s = scene.fss_ao_bake if s is None else s
     return int(s.falloff_steps) if s.falloff else 0
 
 
-def falloff_curve(scene):
+def falloff_curve(scene, s=None):
     """Decision 105: the falloff's curve (core.FALLOFF_CURVES), 'LINEAR' when the falloff is off."""
-    s = scene.fss_ao_bake
+    s = scene.fss_ao_bake if s is None else s
     return str(s.falloff_curve) if s.falloff and s.falloff_curve in core.FALLOFF_CODE else 'LINEAR'
 
 
@@ -1352,10 +1393,8 @@ def refresh(context, relink=True, instances=None, blend_copies=None):
     frame = scene.frame_current
     items = {}
     by_object = {}
-    split = scene.fss_ao_bake.sample_quality == 'SPLIT'
-    samples = int(scene.fss_ao_bake.samples)
-    falloff = falloff_steps(scene)
-    curve = falloff_curve(scene)
+    # bake-panel redesign hand-off 3a: each master's values resolved from its first object and its mesh (decision
+    # 52: the values that shape the master are the mesh's); Default: Default Settings'
 
     def occluder_key(n):
         if n not in occ_key:
@@ -1386,10 +1425,13 @@ def refresh(context, relink=True, instances=None, blend_copies=None):
             return lo_cache[n]
         return motion_frames(obj, scene, lo_movers + [obj], mo['frames'], n=n)[0]
 
-    def surroundings(obj, mover, distance):
+    def surroundings(obj, mover, distance, rv):
         """One object's occluders within its master's AO distance (a moving one's box over its motion), poses and
         surroundings key (decisions 15, 34, 35, 51, 59): (mode, occluder names, pose frames or None, pose note, posed
-        occluder names, key, the occluders moving against it, the poses' frame range)."""
+        occluder names, key, the occluders moving against it, the poses' frame range). rv: the master's resolved
+        values (hand-off 3a)."""
+        split, samples = rv.sample_quality == 'SPLIT', int(rv.samples)
+        falloff, curve = falloff_steps(scene, rv), falloff_curve(scene, rv)
         frames, pose_note, rng = None, '', None
         # the scene rule: several poses, what comes near over the motion; one pose, what is near at the current frame.
         # Kept for every object for the panel's Detected list (decision 62), whatever its occluders
@@ -1430,6 +1472,8 @@ def refresh(context, relink=True, instances=None, blend_copies=None):
         objs = sorted(objs, key=lambda o: o.name)
         shared = len(objs) > 1
         first = objs[0]
+        rv = values.view(scene, first, me)  # hand-off 3a: the master's own values
+        split, falloff, curve = rv.sample_quality == 'SPLIT', falloff_steps(scene, rv), falloff_curve(scene, rv)
         kind, name = ('mesh', me.name) if shared else ('object', first.name)
         stem = core.safe_stem(kind, name)
         uv = me.uv_layers.active.name
@@ -1487,7 +1531,7 @@ def refresh(context, relink=True, instances=None, blend_copies=None):
             lo_n = max(lo_pose_count(o, scene) for o in objs)  # decision 74: every copy in the highest count
             for o in ([one[0]] if one else objs):
                 m_o = moving(o) or unknown(o)
-                c_mode, c_occ, c_frames, c_note, c_posed, c_key, c_against, c_rng = surroundings(o, m_o, dist)
+                c_mode, c_occ, c_frames, c_note, c_posed, c_key, c_against, c_rng = surroundings(o, m_o, dist, rv)
                 copies.append(dict(object=o.name, occluder_mode=c_mode, occluders=c_occ, poses=c_frames,
                                    pose_note=c_note, posed=c_posed, mover=m_o, against=c_against, pose_range=c_rng,
                                    pose_combine=pose_combine(o, scene), lo_poses=lo_frames(o, m_o, lo_n)))
@@ -1506,7 +1550,7 @@ def refresh(context, relink=True, instances=None, blend_copies=None):
                     if o is None:
                         continue
                     m_o = moving(o) or unknown(o)
-                    b = surroundings(o, m_o, dist)
+                    b = surroundings(o, m_o, dist, rv)
                     blend_list.append(dict(object=o.name, occluder_mode=b[0], occluders=b[1], poses=None,
                                            pose_note='', posed=b[4], mover=m_o, against=[], pose_range=None,
                                            pose_combine='AVERAGE', lo_poses=None))
@@ -1514,7 +1558,7 @@ def refresh(context, relink=True, instances=None, blend_copies=None):
             occ = sorted({n for c in copies for n in c['occluders']})
             frames, pose_note, posed, against, rng = None, '', [], [], None
         else:
-            mode, occ, frames, pose_note, posed, key, against, rng = surroundings(first, mover, dist)
+            mode, occ, frames, pose_note, posed, key, against, rng = surroundings(first, mover, dist, rv)
             sur = _hash(key)
         # light-occlusion journal decision 62: a shared mesh's users may hold other materials (object-linked slots); its
         # master goes into every user's texture set at those faces
@@ -1525,9 +1569,9 @@ def refresh(context, relink=True, instances=None, blend_copies=None):
         # UVs of those faces and the texture size, so a UV change makes it stale
         layout = 'AUTO'
         # decision 62: the first user's own sets, as before (other users' materials leave the master's key alone)
-        if scene.fss_ao_bake.master_layout == 'PER_FACE':  # hand-off 1: every polygon its own island
+        if rv.master_layout == 'PER_FACE':  # hand-off 1: every polygon its own island
             layout = 'PER_FACE'
-        if scene.fss_ao_bake.master_layout == 'OBJECT_UV' and len({slots[m].name for m in set_mats}) == 1:
+        if rv.master_layout == 'OBJECT_UV' and len({slots[m].name for m in set_mats}) == 1:
             layout = 'OBJECT_UV'
             sel_t = np.isin(ev['mat'], np.array(set_mats))
             uvh = hashlib.sha1(np.ascontiguousarray(ev['uv'][uv][sel_t], np.float32).tobytes()).hexdigest()
@@ -1536,7 +1580,7 @@ def refresh(context, relink=True, instances=None, blend_copies=None):
                 sur = _hash(dict(sur=sur, **lay_key))
             else:
                 sur = _hash(dict(key, **lay_key))
-        lay_s = layout_settings(scene, layout)  # hand-off 1: the layout settings, recorded with the master
+        lay_s = layout_settings(scene, layout, s=rv)  # hand-off 1: the layout settings, recorded with the master
         if lay_s.get('method') == 'AUTO' and lay_s.get('seams'):  # its marked seams (a change: Layout Changed)
             lay_s['seam_hash'] = core.seam_hash(core.tri_seams(ev, np.nonzero(np.isin(ev['mat'], set_mats))[0]))
         item = dict(key=stem, kind=kind, name=name, object=first.name, mesh=me.name, users=[o.name for o in objs],
@@ -1549,6 +1593,10 @@ def refresh(context, relink=True, instances=None, blend_copies=None):
                     lo_poses=None if shared else lo_frames(first, mover))
         if all_tris is not None:  # light-occlusion journal decision 75
             item['all_tris'] = all_tris
+        item['tex_density'] = _texture_density(ev, uv, tex, skip)  # decision 38: the panel's ratio
+        # hand-off 3a, step 2: what the master's grades compare with, its own resolved values
+        item['want'] = dict(curv_width=round(float(rv.curv_width), 6), dn=denoise_opts(scene, rv),
+                            lo=lo_settings(scene, rv))
         if one:  # decision 77: the copy graded and baked, where it came from, the copy the master was baked from
             item.update(instance=one[0].name, instance_from=one[1], baked_from=one[2])
         if blend_list is not None:
@@ -1583,18 +1631,20 @@ def refresh(context, relink=True, instances=None, blend_copies=None):
             relinked.append((entry['relinked_from'], item['name']))
         if relinked:
             write_index(folder, index)
-    width = round(float(scene.fss_ao_bake.curv_width), 6)
+    width = round(float(scene.fss_ao_bake.curv_width), 6)  # Default Settings' (the panel's lines)
     dn_want = denoise_opts(scene)
     lo_want = lo_settings(scene)  # light-occlusion journal decision 16
     _state['lo_scene'] = lo_names  # decisions 63 and 68: made before the items (their LO Poses)
     _state['lo_want'] = lo_want
-    for stem, item in items.items():
+    for stem, item in items.items():  # hand-off 3a: each master against its own values (item['want'])
+        want = item['want']
         item['grade'] = grade(item, masters.get(stem), folder)
         item['layout_changed'] = layout_changed(item, masters.get(stem), folder)  # hand-off 1
-        item['cm_grade'] = curv_grade(item, masters.get(stem), folder, width)
-        item['dn_grade'] = dn_grade(item, masters.get(stem), folder, dn_want)
+        item['cm_grade'] = curv_grade(item, masters.get(stem), folder, want['curv_width'])
+        item['dn_grade'] = dn_grade(item, masters.get(stem), folder, want['dn'])
         item['ch_grades'] = channel_grades(item, masters.get(stem), folder)
-        item['lo_grades'] = lo_grades(item, masters.get(stem), folder, lo_want, vl_names.get(item.get('object') or ''))
+        item['lo_grades'] = lo_grades(item, masters.get(stem), folder, want['lo'],
+                                      vl_names.get(item.get('object') or ''))
     _state.update(items=items, by_object=by_object, excluded=excluded, refreshed=time.time(), folder=folder,
                   relinked=relinked, sets=texture_set_rows(items, masters), curv_width=width,
                   dn_want=dn_want, motion_frames=len(mo['frames']), moving=int(mo['moving'].sum()),
@@ -1736,13 +1786,15 @@ def bake_choice(stems, want_ao, want_cm, selected, denoise=None):
     their curvature). Selected: everything ticked; Missing and Stale: the stale parts. When the AO is baked and CM is
     ticked, the curvature is written with it (the layout may change). Decision 56: with AO ticked, a master whose AO
     is up to date but whose denoise is not gets the filter again from its raw bake (dn, no rays); when the curvature
-    guides the denoise (denoise: the options, None off), a stale curvature is written first, CM ticked or not."""
+    guides the denoise (denoise: the options, None off; a master's own from its Refresh, hand-off 3a), a stale
+    curvature is written first, CM ticked or not."""
     what, needs_ao = {}, []
-    guide = denoise is not None and denoise.get('curv_mode', 'OFF') != 'OFF'
     for stem in stems:
         it = _state['items'][stem]
         if it.get('channels_only'):  # decision 110: no AO, curvature or denoise
             continue
+        dn_opts = it['want'].get('dn') if it.get('want') else denoise  # hand-off 3a: the master's own denoise
+        guide = dn_opts is not None and dn_opts.get('curv_mode', 'OFF') != 'OFF'
         ao = want_ao and (selected or it['grade'] != 'UP_TO_DATE')
         dn = want_ao and not ao and it.get('dn_grade') == 'STALE'
         cm = want_cm and (ao or selected or it.get('cm_grade') != 'UP_TO_DATE')
@@ -1799,11 +1851,13 @@ def regrade():
                 item['baked_from'] = entry['instance']
         item['grade'] = grade(item, masters.get(stem), folder)
         item['layout_changed'] = layout_changed(item, masters.get(stem), folder)  # hand-off 1
-        item['cm_grade'] = curv_grade(item, masters.get(stem), folder, _state.get('curv_width', 0.0))
-        item['dn_grade'] = dn_grade(item, masters.get(stem), folder, _state.get('dn_want'))
+        want = item.get('want') or dict(curv_width=_state.get('curv_width', 0.0), dn=_state.get('dn_want'),
+                                        lo=_state.get('lo_want'))  # hand-off 3a: the master's own values
+        item['cm_grade'] = curv_grade(item, masters.get(stem), folder, want['curv_width'])
+        item['dn_grade'] = dn_grade(item, masters.get(stem), folder, want['dn'])
         item['ch_grades'] = channel_grades(item, masters.get(stem), folder)
-        if 'lo_want' in _state:  # light-occlusion journal decision 16
-            item['lo_grades'] = lo_grades(item, masters.get(stem), folder, _state['lo_want'])
+        if want.get('lo') is not None:  # light-occlusion journal decision 16
+            item['lo_grades'] = lo_grades(item, masters.get(stem), folder, want['lo'])
     _state['sets'] = texture_set_rows(_state['items'], masters)
 
 
@@ -1899,12 +1953,16 @@ def make_job(context, stems, test_delay_s=0.0, tile_px=0, test_tile_delay_s=0.0,
                         pose_combine=item.get('pose_combine') or 'AVERAGE')
         ao, cm, dn = (what or {}).get(stem, (True, bool(scene.fss_ao_bake.curvature), False))
         job_item.update(ao=bool(ao), cm=bool(cm), dn=bool(dn))
+        first = bpy.data.objects.get(item['object'])
+        src = None
         if (channels or {}).get(stem):  # decision 79
             job_item.update(channels=list(channels[stem]),
                             channel_object=(channel_objects or {}).get(stem) or item['object'])
-            src = bpy.data.objects.get(job_item['channel_object']) or bpy.data.objects.get(item['object'])
+            src = bpy.data.objects.get(job_item['channel_object']) or first
             if src is not None:  # decision 99: the Custom values of the object the channels come from
                 job_item['custom_values'] = custom_values(src)
+        # bake-panel redesign hand-off 3a, step 2: the item's own settings (its object's and mesh's values)
+        job_item['settings'] = item_settings(scene, first, bpy.data.meshes.get(item['mesh']), source=src)
         if item.get('copies'):  # decision 47: a shared mesh's copies, each with its own surroundings
             job_item['combine'] = item['combine']
             job_item['copies'] = [dict(c, occluders=[dict(name=n, skip_slots=skip_slots(bpy.data.objects[n]),

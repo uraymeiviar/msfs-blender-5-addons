@@ -32,7 +32,7 @@ from . import ao_bake_core as core
 from . import ao_bake_preview as preview
 from . import ao_bake_store as store
 
-BAKE, APPLY = 'BAKE', 'APPLY'
+BAKE, APPLY, FETCH = 'BAKE', 'APPLY', 'FETCH'  # FETCH: From Master into a vertex colour (hand-off 3a)
 PENDING, RUNNING, PAUSED, DONE, FAILED, CANCELLED = 'PENDING', 'RUNNING', 'PAUSED', 'DONE', 'FAILED', 'CANCELLED'
 STATE_ICONS = {PENDING: 'TIME', RUNNING: 'PLAY', PAUSED: 'PAUSE', DONE: 'CHECKMARK', FAILED: 'ERROR',
                CANCELLED: 'CANCEL'}
@@ -226,9 +226,33 @@ def _layers(s, kind):
             + [core.CHANNEL_NAMES[g] for g in ao_bake.apply_groups(s)])
 
 
-def enqueue(context, kind, opts=None):
+def _stored_number(s, prop, value):
+    """What Blender stores for a setting's value (an enum's number, a bool as 0 or 1, a number as it is)."""
+    rna = s.bl_rna.properties[prop]
+    if rna.type == 'ENUM':
+        return rna.enum_items[value].value
+    if rna.type == 'BOOLEAN':
+        return int(bool(value))
+    return value
+
+
+def override_values(values, context, overrides):
+    """Bake-panel redesign hand-off 3a, step 6: the job's own choices of the scene's ticks (which layer it bakes,
+    Replace or Blend, the vertex colour modes) put into its captured Default Settings, so the job plans as the old
+    Run did with those ticks and nothing else changes."""
+    key = ('SCENE', context.scene.name, 'fss_ao_bake')
+    s = context.scene.fss_ao_bake
+    vals = dict(values.get(key) or {})
+    for prop, value in (overrides or {}).items():
+        vals[prop] = _stored_number(s, prop, value)
+    values[key] = vals
+    return values
+
+
+def enqueue(context, kind, opts=None, overrides=None, title=None, what=None):
     """A job of the selected objects (decision 8), added at the end of the queue. opts: the tests' options (hidden,
-    test_tile_delay, tile, test_delay)."""
+    test_tile_delay, tile, test_delay). Hand-off 3a: overrides, the job's own ticks (override_values); title, its name
+    in the queue ('AO Bake Master'); what, a Fetch job's master (ALBEDO, ORM, EMIS)."""
     s = context.scene.fss_ao_bake
     objs = sorted(context.selected_objects, key=lambda o: o.name)
     dg = context.evaluated_depsgraph_get()
@@ -237,13 +261,17 @@ def enqueue(context, kind, opts=None):
         mats = list(dict.fromkeys(sl.material for o in objs for sl in getattr(o, 'material_slots', ())
                                   if sl.material is not None))
     active = context.view_layer.objects.active
-    blend = kind == BAKE and s.run_kind == 'BLEND'
-    layers = _layers(s, kind)
-    job = dict(id=Q['next_id'], kind=kind, blend=blend, layers=layers,
+    values = capture(context, objs, mats)
+    if overrides:
+        override_values(values, context, overrides)
+    run_kind = (overrides or {}).get('run_kind', s.run_kind)
+    blend = kind == BAKE and run_kind == 'BLEND'
+    layers = _layers(s, kind) if overrides is None else []
+    job = dict(id=Q['next_id'], kind=kind, blend=blend, layers=layers, title=title, what=what,
                objects=[dict(name=o.name, hash=mesh_hash(o, dg), result='', reason='') for o in objs],
                active=active.name if active is not None else '', frame=(context.scene.frame_current,
                                                                         context.scene.frame_subframe),
-               values=capture(context, objs, mats), unit_scale=context.scene.unit_settings.scale_length,
+               values=values, unit_scale=context.scene.unit_settings.scale_length,
                state=PENDING, opts=dict(opts or {}), open=False,
                plan=None, finished=[], n_items=0, results=[], reports=[], lines=[], spent=0.0, progress=0.0,
                segments=0, done_units=0, apply_sets=None, created=time.time())
@@ -253,10 +281,13 @@ def enqueue(context, kind, opts=None):
 
 
 def label(job):
-    what = ('Blend Bake' if job['blend'] else 'Bake Master') if job['kind'] == BAKE else 'From Master'
     n = len(job['objects'])
+    objects = f"[{n} Object{'s' if n != 1 else ''}]"
+    if job.get('title'):  # hand-off 3a: the layer and the tab it was enqueued from
+        return f"{job['title']}{' (Blend)' if job['blend'] else ''} {objects}"
+    what = ('Blend Bake' if job['blend'] else 'Bake Master') if job['kind'] == BAKE else 'From Master'
     layers = ', '.join(job['layers'])
-    return f"{what} {layers} [{n} Object{'s' if n != 1 else ''}]".replace('  ', ' ')
+    return f"{what} {layers} {objects}".replace('  ', ' ')
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -428,6 +459,8 @@ def _start(job):
         return
     if job['kind'] == BAKE:
         _start_bake(job, objs, gone, resume)
+    elif job['kind'] == FETCH:
+        _run_fetch(job, objs, gone)
     else:
         _start_apply(job, objs, gone)
 
@@ -623,6 +656,40 @@ def _end_job(job):
         Q.update(state='IDLE', cancel=False, pause=False)
     elif Q['pause']:
         Q.update(state='PAUSED', pause=False)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# From Master into a vertex colour (Fetch) in this Blender (hand-off 3a, step 6)
+# ---------------------------------------------------------------------------------------------------------------------
+
+def _run_fetch(job, objs, gone):
+    """Decision 93's Fetch as a job: the objects' masters into the colour attribute each one's Read names, at once."""
+    from . import ao_bake
+    with job_frame(job), job_values(job):
+        rows = _checks(job, objs, gone)
+        if rows:
+            _fail(job, [f'{n}: {why}' for n, why in sorted(rows.items())], rows)
+            return
+        with job_selection(job, objs) as ctx:
+            if store._state['refreshed'] is None or any(o.name not in store._state['by_object'] for o in objs):
+                store.refresh(ctx)
+                ao_bake.sync_state(ctx)
+            why = ao_bake.fetch_problems(ctx).get(job['what'])
+            if why:
+                _fail(job, [f"Fetch {apply_mod.FETCH_NAMES[job['what']]}: {why}"])
+                return
+            t = time.time()
+            rep = ao_bake.fetch(ctx, list(objs), job['what'])
+    job['spent'] += time.time() - t
+    job['lines'] += [f"{rep['corners']} corners"] + list(rep['lines'])[:6]
+    for row in job['objects']:
+        row['result'] = 'fetched'
+    job['state'] = DONE if rep['corners'] else FAILED
+    job['progress'] = 1.0
+    if job['state'] == FAILED:
+        _fail(job, ['nothing fetched'])
+        return
+    _end_job(job)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -895,6 +962,7 @@ class FSS_PT_AOQueue(bpy.types.Panel):
     bl_region_type = 'UI'
     bl_category = 'FSS MSFS Tools'
     bl_parent_id = 'FSS_PT_ao_bake'
+    bl_order = 3  # bake-panel redesign decision 2: after Masters, Selected Objects and Default Settings
 
     def draw_header(self, context):
         self.layout.label(text=queue_title()[len('Jobs Queue '):])
@@ -938,13 +1006,15 @@ class FSS_PT_AOQueue(bpy.types.Panel):
                     if st.n_tiles > 1:
                         col.label(text=f'Tile {st.tile} of {st.n_tiles}')
                     if st.n_poses > 1:
-                        col.label(text=f'Pose {max(st.pose, 1)} of {st.n_poses}')
+                        col.label(text=f'Frame {max(st.pose, 1)} of {st.n_poses}')  # decision 12: Frames
                 elif job['kind'] == APPLY and st.applying:
                     col.label(text=f'{st.apply_material}: {st.apply_what}')
             if job['state'] == PAUSED and job.get('where'):
                 box.label(text=f"Paused: {job['where']}", icon='PAUSE')
             for line in job['lines'][-4:] if job['state'] in (FAILED, CANCELLED, DONE) else ():
                 box.label(text=line, icon='INFO' if job['state'] == DONE else 'ERROR')
+            if job['state'] == DONE and job['kind'] == BAKE and job['blend']:  # decision 29: Undo on a Blend job
+                box.operator('fss.ao_blend_undo', icon='LOOP_BACK')
             if job['open']:
                 col = box.column(align=True)
                 for r in job['objects']:

@@ -1162,6 +1162,17 @@ def test_rules_apply():
           f"{rep2['faces_under_4x']} of {rep2['faces']} at 1024 px)")
 
 
+class _PanelSelf:
+    """A panel's self in a draw: the layout, then the class's attributes (a Bake layer panel's layer)."""
+
+    def __init__(self, cls, layout):
+        self.layout = layout
+        self._cls = cls
+
+    def __getattr__(self, name):
+        return getattr(self._cls, name)
+
+
 class _Layout:
     def __init__(self, calls):
         self.calls = calls
@@ -1179,6 +1190,21 @@ class _Layout:
         return call
 
 
+def bake_panels(calls):
+    """Bake-panel hand-off 3a: the Bake panel and its subpanels (Masters, Selected Objects and its layer panels in
+    their tabs as they are, Default Settings, the Jobs Queue), each through its poll, header and draw."""
+    import sys
+    panel = sys.modules['fss_blender_tools.ao_bake_panel']
+    for cls in [bpy.types.FSS_PT_ao_bake, bpy.types.FSS_PT_bake_masters, bpy.types.FSS_PT_bake_selected,
+                *panel.LAYER_PANELS, bpy.types.FSS_PT_bake_defaults, bpy.types.FSS_PT_bake_defaults_general,
+                *panel.DEFAULT_PANELS, bpy.types.FSS_PT_ao_queue]:
+        if hasattr(cls, 'poll') and not cls.poll(bpy.context):
+            continue
+        for fn in ('draw_header_preset', 'draw'):
+            if hasattr(cls, fn):
+                getattr(cls, fn)(_PanelSelf(cls, _Layout(calls)), bpy.context)
+
+
 def test_draw():
     refresh()
     st = bpy.context.window_manager.fss_ao_bake_state
@@ -1191,11 +1217,10 @@ def test_draw():
         st.active_set = i
         before = props()
         calls = []
-        bpy.types.FSS_PT_ao_bake.draw(SimpleNamespace(layout=_Layout(calls)), bpy.context)
-        bpy.types.FSS_PT_ao_run.draw(SimpleNamespace(layout=_Layout(calls)), bpy.context)  # decisions 75, 76
+        bake_panels(calls)  # bake-panel hand-off 3a: the Bake panel and its subpanels
         assert props() == before
         ops = [args[0] for name, args, _kw in calls if name == 'operator']
-        assert 'fss.ao_bake_refresh' in ops and 'fss.ao_run' in ops, ops
+        assert 'fss.ao_bake_refresh' in ops and 'fss.bake_enqueue' in ops, ops
     print(f"PASS: test_draw ({len(st.sets)} texture set rows drawn without writing; rows "
           f"{[(r.material, r.state) for r in st.sets]})")
 
@@ -2496,7 +2521,7 @@ def test_denoise():
     assert store._state['items'][stem]['dn_grade'] == 'STALE'
     assert core.denoise_levels(1.0, 5) == 1 and core.denoise_levels(18.0, 5) == 5 and core.denoise_levels(200, 7) == 7
     calls = []
-    bpy.types.FSS_PT_ao_bake.draw(SimpleNamespace(layout=_Layout(calls)), bpy.context)
+    bake_panels(calls)  # bake-panel hand-off 3a: Default Settings' AO panel draws the denoise
     drawn = {args[1] for name, args, _kw in calls if name == 'prop' and len(args) > 1}
     assert {'dn_radius', 'dn_levels', 'dn_detail', 'dn_normal', 'dn_curv_mode', 'dn_curv_threshold', 'dn_noise',
             'dn_strength'} <= drawn, drawn
@@ -2606,7 +2631,7 @@ def test_denoise_oidn():
     refresh()
     assert store._state['items'][stem]['dn_grade'] == 'UP_TO_DATE'
     calls = []
-    bpy.types.FSS_PT_ao_bake.draw(SimpleNamespace(layout=_Layout(calls)), bpy.context)
+    bake_panels(calls)  # bake-panel hand-off 3a: Default Settings' AO panel draws the denoise
     drawn = {args[1] for name, args, _kw in calls if name == 'prop' and len(args) > 1}
     assert {'dn_method', 'dn_strength'} <= drawn and not {'dn_radius', 'dn_levels', 'dn_detail', 'dn_normal',
                                                          'dn_curv_mode', 'dn_noise'} & drawn, drawn
@@ -2762,11 +2787,9 @@ def test_object_preview():
     refresh()
     select(['A'])
     calls = []
-    bpy.types.FSS_PT_ao_bake.draw(SimpleNamespace(layout=_Layout(calls)), bpy.context)
-    assert bpy.types.FSS_PT_ao_run.poll(bpy.context)  # decision 76: Run is shown again once the bake is done
-    bpy.types.FSS_PT_ao_run.draw(SimpleNamespace(layout=_Layout(calls)), bpy.context)
+    bake_panels(calls)  # bake-panel hand-off 3a: the layer tabs' Enqueue in place of Run
     ops = [args[0] for name, args, _kw in calls if name == 'operator']
-    assert 'fss.ao_run' in ops, ops  # the buttons back after test_run_mode's bake
+    assert 'fss.bake_enqueue' in ops, ops  # the buttons back after test_run_mode's bake
     assert not any(name == 'template_icon' for name, _a, _kw in calls), 'a picture is drawn'
     labels = [kw.get('text', args[0] if args else '') for name, args, kw in calls if name == 'label']
     assert not any(str(t).startswith(('Baked by ', 'No master baked')) for t in labels), labels
@@ -3832,7 +3855,7 @@ def test_index_crash():
             problem = store.index_problems.get(str(FOLDER))
             assert problem and 'nothing is written over it' in problem, problem
             calls = []
-            bpy.types.FSS_PT_ao_bake.draw(SimpleNamespace(layout=_Layout(calls)), bpy.context)
+            bake_panels(calls)  # bake-panel hand-off 3a: the Masters panel says it
             labels = [(kw.get('text'), kw.get('icon')) for name, _a, kw in calls if name == 'label']
             assert (problem, 'ERROR') in labels, labels[:6]
             select(['A'])
@@ -6551,8 +6574,18 @@ class _Rec:
 
 
 def pt_draw():
+    """Bake-panel hand-off 3a: every layer panel of Selected Objects in its To Master tab (Curvature and LO in their
+    Bake Master), as the Run panel was drawn before."""
+    import sys
+    panel = sys.modules['fss_blender_tools.ao_bake_panel']
     calls = []
-    bpy.types.FSS_PT_ao_run.draw(SimpleNamespace(layout=_Rec(calls)), bpy.context)
+    wm = bpy.context.window_manager.fss_bake_panel
+    for cls in panel.LAYER_PANELS:
+        tabs = panel.LAYER[cls.layer]['tabs']
+        if len(tabs) > 1:
+            setattr(wm, f'tab_{cls.layer}', 'TO' if 'TO' in tabs else tabs[0])
+        if cls.poll(bpy.context):
+            cls.draw(_PanelSelf(cls, _Layout(calls)), bpy.context)
     props = [a[1] for n, a, _k in calls if n == 'prop' and len(a) > 1]
     texts = [k.get('text', '') for n, _a, k in calls if n in ('prop', 'label', 'operator')]
     ops = [(a[0], k.get('text')) for n, a, k in calls if n == 'operator']
@@ -6674,32 +6707,29 @@ def test_paint_faces():
         s.albedo_source = 'VERTEX_COLOR'
         select(['P1'])
         props_o, texts_o, ops_o = pt_draw()
-        assert {'albedo_source', 'rough_source', 'metal_source', 'emis_source', 'vc_ao'} <= set(props_o), props_o
-        assert not any(p in props_o for p in ('ao_value', 'cv_ao_mode')) and ('fss.ao_run', None) in ops_o, ops_o
-        assert not any(p.startswith('paint_') for p in props_o), props_o
-        assert any(op == 'fss.ao_fetch_vertex_color' for op, _t in ops_o)
+        # bake-panel hand-off 3a: the layer tabs' Source rows; no value painted; Enqueue per tab
+        assert {'v_albedo_source', 'v_rough_source', 'v_metal_source', 'v_emis_source'} <= set(props_o), props_o
+        assert not any(p.endswith('_value') for p in props_o), props_o
+        assert any(op == 'fss.bake_enqueue' and (t or '').startswith('Enqueue: ') for op, t in ops_o), ops_o
         pt_edit(['P1'], {'P1': [0]})
         pt_ticks(PT_GROUPS)
         counts = {a: len(getattr(bpy.data, a)) for a in ('objects', 'meshes', 'materials', 'images')}
         dirty = bpy.data.is_dirty
         props_e, texts_e, ops_e = pt_draw()
         assert {a: len(getattr(bpy.data, a)) for a in counts} == counts and bpy.data.is_dirty == dirty
-        assert not [p for p in props_e if p.endswith('_source') or p.startswith('vc_')], props_e
-        assert [p for p in props_e if p.startswith('paint_')] == [f'paint_{g}' for g in PT_GROUPS], props_e
-        assert not [p for p in props_e if p in bake_props and p != 'curvature'], props_e
-        want = ['cv_ao_mode', 'cv_albedo_mode', 'cv_alpha_mode', 'cv_rough_mode', 'cv_metal_mode', 'cv_emis_mode',
-                'ao_value', 'albedo_value', 'albedo_alpha', 'rough_value', 'metal_value', 'emis_value']
+        assert not [p for p in props_e if p.endswith('_source')], props_e  # To Master: the value, no source
+        want = ['albedo_value', 'albedo_alpha', 'ao_value', 'rough_value', 'metal_value', 'emis_value']
         assert [p for p in props_e if p in want] == want, props_e
-        assert ('fss.ao_run', 'Run: Paint Selected Faces') in ops_e and not any(
-            op == 'fss.ao_fetch_vertex_color' for op, _t in ops_e), ops_e
-        assert 'AO Paint Selected Faces' in texts_e and 'CM Bake: Object Mode' in texts_e, texts_e
+        paints = [t for op, t in ops_e if op == 'fss.bake_enqueue' and (t or '').startswith('Paint ')]
+        assert len(paints) == 5 and all(t.endswith('on 1 Face of 1 Object (Replace)') for t in paints), paints
+        assert 'Object Mode: in Edit Mode only To Master paints the selected faces' in texts_e, texts_e
         assert 'Paint the selected faces' in ao_bake.FSS_OT_AORun.description(bpy.context, None)
         bpy.ops.object.mode_set(mode='OBJECT')
         assert pt_draw()[0] == props_o
         s.albedo_source = 'MATERIAL'
-        found['UI'] = (f"Edit Mode ticks {[p for p in props_e if p.startswith('paint_')]}, rows "
-                       f"{[p for p in props_e if p in want]}, no bake tick but the greyed CM, no source or Vertex "
-                       f"Color, Fetch hidden; Object Mode the same before and after")
+        found['UI'] = (f"Edit Mode: the layer tabs' values {[p for p in props_e if p in want]}, {len(paints)} Paint "
+                       f"Enqueues, Curvature and LO greyed (Object Mode), no source row; Object Mode the same before "
+                       f"and after")
 
         # the Preview's copies of the AO made and stored (decision 55), kept in memory
         s.preview_resolution, s.preview_layer = '512', 'AO'

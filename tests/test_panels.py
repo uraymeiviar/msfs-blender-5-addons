@@ -55,8 +55,27 @@ EXPECTED = {
     'FSS_PT_uv_marks_results': ("Check Results", 'FSS_PT_uv_marks', 0, MSFS),
     'FSS_PT_uv_marks_advanced': ("Advanced", 'FSS_PT_uv_marks', 1, MSFS),
     'FSS_PT_ao_bake': ("Bake", '', 8, MSFS),
-    'FSS_PT_ao_run': ("Run", 'FSS_PT_ao_bake', 0, MSFS),  # AO bake journal decisions 75, 76
-    'FSS_PT_ao_queue': ("Jobs Queue", 'FSS_PT_ao_bake', 0, MSFS),  # bake-panel journal hand-off 2 (decision 29)
+    # bake-panel journal hand-off 3a (decisions 1, 5, 29): Masters, Selected Objects with a panel per layer, Default
+    # Settings with General and a panel per layer, the Jobs Queue
+    'FSS_PT_bake_masters': ("Masters", 'FSS_PT_ao_bake', 0, MSFS),
+    'FSS_PT_bake_selected': ("Selected Objects", 'FSS_PT_ao_bake', 1, MSFS),
+    'FSS_PT_bake_sel_albedo': ("Albedo", 'FSS_PT_bake_selected', 0, MSFS),
+    'FSS_PT_bake_sel_ao': ("Ambient Occlusion", 'FSS_PT_bake_selected', 1, MSFS),
+    'FSS_PT_bake_sel_lo': ("Lights Occlusion and GI", 'FSS_PT_bake_selected', 2, MSFS),
+    'FSS_PT_bake_sel_curv': ("Curvature", 'FSS_PT_bake_selected', 3, MSFS),
+    'FSS_PT_bake_sel_rough': ("Roughness", 'FSS_PT_bake_selected', 4, MSFS),
+    'FSS_PT_bake_sel_metal': ("Metal", 'FSS_PT_bake_selected', 5, MSFS),
+    'FSS_PT_bake_sel_emis': ("Emissive", 'FSS_PT_bake_selected', 6, MSFS),
+    'FSS_PT_bake_defaults': ("Default Settings", 'FSS_PT_ao_bake', 2, MSFS),
+    'FSS_PT_bake_defaults_general': ("General", 'FSS_PT_bake_defaults', 0, MSFS),
+    'FSS_PT_bake_defaults_albedo': ("Albedo", 'FSS_PT_bake_defaults', 1, MSFS),
+    'FSS_PT_bake_defaults_ao': ("Ambient Occlusion", 'FSS_PT_bake_defaults', 2, MSFS),
+    'FSS_PT_bake_defaults_lo': ("Lights Occlusion and GI", 'FSS_PT_bake_defaults', 3, MSFS),
+    'FSS_PT_bake_defaults_curv': ("Curvature", 'FSS_PT_bake_defaults', 4, MSFS),
+    'FSS_PT_bake_defaults_rough': ("Roughness", 'FSS_PT_bake_defaults', 5, MSFS),
+    'FSS_PT_bake_defaults_metal': ("Metal", 'FSS_PT_bake_defaults', 6, MSFS),
+    'FSS_PT_bake_defaults_emis': ("Emissive", 'FSS_PT_bake_defaults', 7, MSFS),
+    'FSS_PT_ao_queue': ("Jobs Queue", 'FSS_PT_ao_bake', 3, MSFS),  # bake-panel journal hand-off 2 (decision 29)
     'FSS_PT_tools': ("General", '', 0, TOOLS),
     'FSS_PT_empty_bounds': ("Empty Bounds", '', 1, TOOLS),
     'FSS_PT_uv_heatmap': ("Heatmap", '', 2, TOOLS),
@@ -123,6 +142,17 @@ def test_layout():
           f"no Utilities; UV editor: {MSFS} > Packing)")
 
 
+class _Self:
+    """A panel's self in a draw: the layout, then the class's attributes (a Bake layer panel's layer)."""
+
+    def __init__(self, cls, layout):
+        self.layout = layout
+        self._cls = cls
+
+    def __getattr__(self, name):
+        return getattr(self._cls, name)
+
+
 class _Layout:
     """Records what a panel draws (background Blender has no UI to draw into)."""
 
@@ -158,7 +188,7 @@ def test_draw_all():
         if hasattr(cls, 'poll') and not cls.poll(bpy.context):
             continue
         calls = []
-        cls.draw(SimpleNamespace(layout=_Layout(calls)), bpy.context)
+        cls.draw(_Self(cls, _Layout(calls)), bpy.context)
         drawn.append(idname)
     seams = []
     bpy.types.FSS_PT_uv_autoseam.draw(SimpleNamespace(layout=_Layout(seams)), bpy.context)
@@ -875,7 +905,7 @@ def _drawn():
             out[idname] = None
             continue
         calls = []
-        cls.draw(SimpleNamespace(layout=_Layout(calls)), bpy.context)
+        cls.draw(_Self(cls, _Layout(calls)), bpy.context)
         out[idname] = [(n, a, {k: v for k, v in kw.items() if k != '_op'}) for n, a, kw in calls]
     return out
 
@@ -894,6 +924,21 @@ def _polls():
 def _md5(path):
     import hashlib
     return hashlib.md5(Path(path).read_bytes()).hexdigest()
+
+
+def _enqueue_reasons(calls):
+    """The reason lines drawn right after a Bake layer tab's Enqueue (empty when it can run)."""
+    return [calls[i + 1][2].get('text') for i, (n, a, _k) in enumerate(calls[:-1])
+            if n == 'operator' and a[0] == 'fss.bake_enqueue' and calls[i + 1][0] == 'label']
+
+
+def _without_reasons(calls):
+    out = []
+    for i, c in enumerate(calls):
+        if i and c[0] == 'label' and calls[i - 1][0] == 'operator' and calls[i - 1][1][0] == 'fss.bake_enqueue':
+            continue
+        out.append(c)
+    return out
 
 
 def test_ao_bake_unavailable():
@@ -924,7 +969,13 @@ def test_ao_bake_unavailable():
         ao = draw['FSS_PT_ao_bake']
         assert ao[0] == ('label', (), {'text': f'Not available: {why}', 'icon': 'ERROR'}), ao[:2]
         assert ao[1:] == before_draw['FSS_PT_ao_bake'], 'the rest of AO Bake changed'
-        other = [k for k in draw if k != 'FSS_PT_ao_bake' and draw[k] != before_draw[k]]
+        # bake-panel hand-off 3a: a layer tab's Enqueue is greyed with this reason in place of its own (decision 22)
+        tabs = [k for k in draw if k.startswith('FSS_PT_bake_sel_') and draw[k] is not None]
+        for k in tabs:
+            reasons = _enqueue_reasons(draw[k])
+            assert reasons and set(reasons) == {f'Not available: {why}'}, (k, reasons)
+            assert _without_reasons(draw[k]) == _without_reasons(before_draw[k]), f'the rest of {k} changed'
+        other = [k for k in draw if k != 'FSS_PT_ao_bake' and k not in tabs and draw[k] != before_draw[k]]
         assert not other, other
         assert not any(polls[n] for n in AO_OPERATORS), {n: polls[n] for n in AO_OPERATORS}
         changed = {n for n in polls if polls[n] != before_polls[n]}
@@ -937,10 +988,11 @@ def test_ao_bake_unavailable():
 
 
 def test_ao_one_instance_box():
-    """AO bake decision 77: the Object box of a One Instance mesh's copy draws no Copy picker (`instance`); the
+    """AO bake decision 77, in the AO layer's Bake Master tab (bake-panel hand-off 3a): a One Instance mesh's copy
+    draws no Copy picker (`instance`); the
     drop-down (`bake_copy`) only with two or more of the mesh's copies selected, its items those copies by name, its
     value the active one until the artist picks another; from the last Refresh, "One Instance: baked from <copy>" for
-    a master with an index entry, "One Instance: <copy> (first by name)" without one, and "Bake Selected bakes <copy>"
+    a master with an index entry, "One Instance: <copy> (first by name)" without one, and "Enqueue bakes <copy>"
     when the selection would bake another copy."""
     from fss_blender_tools import ao_bake, ao_bake_store as store
     mat = bpy.data.materials.new('PANEL_ONE_MAT')
@@ -960,7 +1012,8 @@ def test_ao_one_instance_box():
     def box(selected, active):
         _select(selected, active)
         calls = []
-        ao_bake._draw_object(_Layout(calls), bpy.context)
+        bpy.context.window_manager.fss_bake_panel.tab_AO = 'BAKE'  # bake-panel hand-off 3a: the AO's Bake Master
+        bpy.types.FSS_PT_bake_sel_ao.draw(_Self(bpy.types.FSS_PT_bake_sel_ao, _Layout(calls)), bpy.context)
         props = [args[1] for name, args, _kwargs in calls if name == 'prop']
         labels = [kwargs.get('text') for name, _args, kwargs in calls if name == 'label']
         return props, labels
@@ -986,24 +1039,25 @@ def test_ao_one_instance_box():
                                              copies=[dict(object='ONE_B')])},
                             by_object={n: 'k' for n in objs})
         props, labels = box([a, c], c)
-        assert 'One Instance: baked from ONE_B' in labels and 'Bake Selected bakes ONE_A' in labels, labels
-        seen['baked from'] = [t for t in labels if 'One Instance' in (t or '') or 'Bake Selected' in (t or '')]
+        assert 'One Instance: baked from ONE_B' in labels and 'Enqueue bakes ONE_A' in labels, labels
+        seen['baked from'] = [t for t in labels if 'One Instance' in (t or '') or 'Enqueue bakes' in (t or '')]
         # ONE_B alone selected: the copy it was baked from, no second line
         props, labels = box([b], b)
-        assert 'One Instance: baked from ONE_B' in labels and not any('Bake Selected' in (t or '') for t in labels)
+        assert 'One Instance: baked from ONE_B' in labels and not any('Enqueue bakes' in (t or '') for t in labels)
         assert 'bake_copy' not in props, props
         # no index entry: the first by name; ONE_A selected bakes it, the same copy: no second line
         store._state['items']['k']['baked_from'] = None
         props, labels = box([a], a)
         assert 'One Instance: ONE_A (first by name)' in labels, labels
-        assert not any('Bake Selected' in (t or '') for t in labels), labels
+        assert not any('Enqueue bakes' in (t or '') for t in labels), labels
         props, labels = box([b], b)
-        assert 'Bake Selected bakes ONE_B' in labels, labels
-        seen['first by name'] = [t for t in labels if 'One Instance' in (t or '') or 'Bake Selected' in (t or '')]
-        # no motion from a Refresh (before one, or a copy not baked): the Poses row only when it or a parent moves
+        assert 'Enqueue bakes ONE_B' in labels, labels
+        seen['first by name'] = [t for t in labels if 'One Instance' in (t or '') or 'Enqueue bakes' in (t or '')]
+        # no motion from a Refresh (before one, or a copy not baked): Frames always (bake-panel decision 18's table),
+        # Frame Blending only when it or a parent moves
         store._state.update(items={}, by_object={})
         props, labels = box([a], a)
-        assert 'pose_mode' not in props and 'pose_combine' not in props, props
+        assert 'pose_mode' in props and 'pose_combine' not in props, props
         parent = bpy.data.objects.new('ONE_PARENT', None)
         bpy.context.scene.collection.objects.link(parent)
         try:
@@ -1030,652 +1084,16 @@ def test_ao_one_instance_box():
           f'{seen["poses before a Refresh"]})')
 
 
-def test_ao_channel_toggles():
-    """AO bake decisions 79, 82, 84, 85 and 87: the Run panel draws one grid of ticks (checkboxes, not toggles), a row
-    each for AO, CM, Albedo, Roughness, Metal and Emissive, Bake Selected left and Apply right (the channels off by
-    default); an Apply tick is alert when a selected master's grade of it is mesh changed, and the warning line counts
-    them; the Object box lists the material channels its master has (from the last Refresh), one line each with its
-    grade, and none it does not have; a shared mesh with two copies selected shows Bake Copy (the copy its albedo,
-    roughness and metal are baked from) only while one of those is ticked to bake (not for Emissive alone, decision
-    87; One Instance shows it anyway, decision 77)."""
-    from fss_blender_tools import ao_bake, ao_bake_store as store
-    groups = store.core.CHANNEL_GROUPS
-    s = bpy.context.scene.fss_ao_bake
-    assert not any(getattr(s, f'{w}_{g}') for w in ('bake', 'apply') for g in groups)
-    assert s.bake_ao and s.apply_ao and not s.curvature and not s.apply_cm
-    grid_props = ['bake_ao', 'apply_ao', 'curvature', 'apply_cm'] + [f'{w}_{g}' for g in groups
-                                                                      for w in ('bake', 'apply')]
-
-    def run_grid():
-        calls = []
-        bpy.types.FSS_PT_ao_run.draw(SimpleNamespace(layout=_Layout(calls)), bpy.context)
-        ticks = [(args[1], kwargs) for name, args, kwargs in calls if name == 'prop' and args[1] in grid_props]
-        labels = [kwargs.get('text') for name, _args, kwargs in calls if name == 'label']
-        return calls, ticks, labels
-    calls, ticks, _labels = run_grid()
-    toggles = [p for p, _kw in ticks]
-    assert toggles == grid_props, toggles  # decision 84: AO to Emissive, Bake left, Apply right
-    assert not any(kw.get('toggle') for name, _a, kw in calls if name == 'prop'), 'a toggle button is drawn'
-    assert sum(1 for name, _a, _kw in calls if name == 'grid_flow') == 1
-    n_sel = len(bpy.context.selected_objects)
-    texts = [kw.get('text') for _p, kw in ticks]
-    assert texts[4] == f'Albedo Bake Selected ({n_sel})', texts
-    assert texts[11].startswith(f'Apply Emissive to Texture ({n_sel} objs, '), texts
-    names = [s.bl_rna.properties[f'bake_{g}'].name for g in groups]
-    assert names == ['Albedo', 'Roughness', 'Metal', 'Emissive'], names
-    # Channel Samples (Session 64): 64 by default, drawn with the baker's settings, in the job's settings
-    assert s.channel_samples == 64, s.channel_samples
-    bake_calls = []
-    ao_bake._draw_bake(_Layout(bake_calls), bpy.context, s)
-    assert 'channel_samples' in [args[1] for name, args, _kw in bake_calls if name == 'prop'], bake_calls
-    assert store.settings_dict(bpy.context.scene)['channel_samples'] == 64
-    mat = bpy.data.materials.new('PANEL_CH_MAT')
-    me = bpy.data.meshes.new('PANEL_CH_MESH')
-    me.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
-    me.uv_layers.new(name='UVMap')
-    me.materials.append(mat)
-    a = bpy.data.objects.new('CH_A', me)
-    b = bpy.data.objects.new('CH_B', me)
-    for i, o in enumerate((a, b)):
-        o.location = (3.0 * i, 20.0, 0.0)
-        bpy.context.scene.collection.objects.link(o)
-    bpy.context.view_layer.update()
-
-    def box(selected, active):
-        _select(selected, active)
-        calls = []
-        ao_bake._draw_object(_Layout(calls), bpy.context)
-        return ([args[1] for name, args, _kwargs in calls if name == 'prop'],
-                [kwargs.get('text') for name, _args, kwargs in calls if name == 'label'])
-
-    def lines(labels):
-        return [t for t in labels if t and t.split(':')[0] in ('Albedo', 'Roughness', 'Metal', 'Emissive')]
-    saved = dict(store._state)
-    seen = {}
-    try:
-        _props, labels = box([a], a)
-        assert lines(labels) == [], labels  # before a Refresh
-        store._state.update(items={'k': dict(users=['CH_A', 'CH_B'],
-                                             ch_grades={'albedo': 'UP_TO_DATE', 'rough': 'MESH'})},
-                            by_object={'CH_A': 'k', 'CH_B': 'k'})
-        _props, labels = box([a], a)
-        assert lines(labels) == ['Albedo: up to date', 'Roughness: mesh changed'], labels
-        seen['two channels'] = lines(labels)
-        # decision 85: an Apply tick alert where a selected master's grade of it is mesh changed, and the warning
-        _select([a], a)
-        s.apply_rough = s.apply_albedo = True
-        _calls, ticks, labels = run_grid()
-        alert = {p: kw['_alert'] for p, kw in ticks}
-        assert alert['apply_rough'] and not alert['apply_albedo'] and not alert['apply_ao'], alert
-        assert not alert['bake_rough'], alert
-        warn = [t for t in labels if t and 'applied anyway' in t]
-        assert warn == ['1 mesh changed since its bake: applied anyway'], labels
-        s.apply_rough = False
-        _calls, ticks, labels = run_grid()
-        assert not any(kw['_alert'] for _p, kw in ticks), ticks
-        assert not [t for t in labels if t and 'applied anyway' in t], labels
-        s.apply_albedo = False
-        seen['alert'] = f"Apply Roughness alert, '{warn[0]}'"
-        store._state['items']['k']['ch_grades'] = {}
-        _props, labels = box([a], a)
-        assert lines(labels) == [], labels
-        # Bake Copy for a shared mesh's channels (Average): only while a channel is ticked to bake
-        props, _labels = box([a, b], a)
-        assert 'bake_copy' not in props, props
-        s.bake_emis = True  # decision 87: the emissive is combined over the copies, no copy to choose
-        props, _labels = box([a, b], a)
-        assert 'bake_copy' not in props, props
-        s.bake_emis = False
-        s.bake_albedo = True
-        props, _labels = box([a, b], a)
-        assert props.count('bake_copy') == 1, props
-        props, _labels = box([a], a)
-        assert 'bake_copy' not in props, props  # one copy selected
-        seen['Bake Copy'] = 'with Albedo ticked and two copies selected'
-    finally:
-        s.bake_albedo = s.bake_emis = s.apply_rough = s.apply_albedo = False
-        store._state.clear()
-        store._state.update(saved)
-        for o in (a, b):
-            bpy.data.objects.remove(o)
-        bpy.data.meshes.remove(me)
-        bpy.data.materials.remove(mat)
-    print(f"PASS: test_ao_channel_toggles (Run grid: {len(toggles)} checkboxes {toggles}, none a toggle; "
-          f"{seen['alert']}; the Object box: {seen['two channels']}, none without; Bake Copy {seen['Bake Copy']}, "
-          f"not with Emissive alone)")
 
 
-def test_ao_vertex_color_rows():
-    """AO bake decisions 88, 89 and 95: under the Run grid, one row per ticked Bake of AO, Albedo, Roughness, Metal and
-    Emissive (in that order) with its vertex colour source checkbox, and Overwrite / Multiply expanded only while the
-    source is ticked; none for a channel whose Bake is not ticked; off and Multiply by default; the job's
-    settings carry the ticked sources. Decision 91: Read (Second Color Attribute by default, or Active Attribute)
-    drawn once, after the rows, only while a drawn source is ticked, and carried in the job's settings."""
-    from fss_blender_tools import ao_bake_store as store
-    s = bpy.context.scene.fss_ao_bake
-    vc = ('ao', 'albedo', 'rough', 'metal', 'emis')
-    assert not any(getattr(s, f'vc_{g}') for g in vc)
-    assert all(getattr(s, f'vc_{g}_mode') == 'MULTIPLY' for g in vc)
-    names = [s.bl_rna.properties[f'vc_{g}'].name for g in vc]
-    assert names == ['AO from Vertex Color Red', 'Albedo from Vertex Color', 'Roughness from Vertex Color Green',
-                     'Metal from Vertex Color Blue', 'Emissive from Vertex Color'], names
-    keep = {p_: getattr(s, p_) for p_ in ('bake_ao', 'bake_albedo', 'bake_rough', 'bake_metal', 'bake_emis')}
-
-    def rows():
-        calls = []
-        bpy.types.FSS_PT_ao_run.draw(SimpleNamespace(layout=_Layout(calls)), bpy.context)
-        return [(args[1], bool(kw.get('expand'))) for name, args, kw in calls
-                if name == 'prop' and (args[1].startswith(('vc_', 'cv_')) or args[1].endswith('_source'))]
-    seen = {}
-    try:
-        for p_ in keep:
-            setattr(s, p_, False)
-        assert rows() == [], rows()
-        s.bake_emis = True
-        assert rows() == [('emis_source', False)], rows()  # decisions 95, 100: the Emissive source
-        s.bake_ao = s.bake_rough = True
-        assert rows() == [('vc_ao', False), ('rough_source', False), ('emis_source', False)], rows()  # decision 99
-        enum = s.bl_rna.properties['vc_attribute'].enum_items
-        assert s.vc_attribute == 'SECOND' and enum['SECOND'].name == 'Second Color Attribute' and \
-            enum['ACTIVE'].name == 'Active Attribute'
-        s.vc_rough = True
-        assert s.rough_source == 'VERTEX_COLOR'  # decision 99: a ticked vertex colour source carries over
-        assert rows() == [('vc_ao', False), ('rough_source', False), ('vc_rough_mode', True),
-                          ('emis_source', False), ('vc_attribute', True)], rows()
-        s.bake_albedo = s.bake_metal = True
-        got = rows()
-        assert got == [('vc_ao', False), ('albedo_source', False), ('rough_source', False), ('vc_rough_mode', True),
-                       ('metal_source', False), ('emis_source', False), ('vc_attribute', True)], got
-        seen['all ticked'] = [n for n, _e in got]
-        s.bake_rough = False  # its source stays ticked but its row goes with its Bake tick, and Read with it
-        assert rows() == [('vc_ao', False), ('albedo_source', False), ('metal_source', False),
-                          ('emis_source', False)], rows()
-        s.vc_emis = True
-        assert s.emis_source == 'VERTEX_COLOR'  # decision 100: carried over
-        assert ('vc_emis_mode', True) in rows() and ('vc_attribute', True) in rows(), rows()
-        assert store.settings_dict(bpy.context.scene)['vertex_color'] == {'rough': 'MULTIPLY', 'emis': 'MULTIPLY'}
-        s.vc_emis = False
-        assert store.settings_dict(bpy.context.scene)['vertex_color'] == {'rough': 'MULTIPLY'}
-        s.vc_ao, s.vc_ao_mode = True, 'OVERWRITE'
-        assert store.settings_dict(bpy.context.scene)['vertex_color'] == {'ao': 'OVERWRITE', 'rough': 'MULTIPLY'}
-        assert ('vc_attribute', True) in rows()  # the AO's source ticked
-        s.vc_attribute = 'ACTIVE'
-        assert store.settings_dict(bpy.context.scene)['vc_attribute'] == 'ACTIVE'
-    finally:
-        for p_, v in keep.items():
-            setattr(s, p_, v)
-        for g in vc:
-            setattr(s, f'vc_{g}', False)
-            setattr(s, f'vc_{g}_mode', 'MULTIPLY')
-        s.vc_attribute = 'SECOND'
-    print(f"PASS: test_ao_vertex_color_rows (rows {seen['all ticked']}; the mode expanded only with its source "
-          f"ticked, Read once while a drawn source is ticked; the Emissive row while Bake Emissive is ticked; the "
-          f"job's settings carry the ticked sources and Read)")
 
 
-def test_ao_custom_value_rows():
-    """AO bake decision 99: Roughness and Metal take Material, Vertex Color or Custom as one choice (kept in vc_<g> and
-    cv_<g>); Custom draws its Overwrite / Multiply (Overwrite by default) and the active object's own value, with a
-    line when the selected meshes' values differ; the job's settings carry the Custom sources apart from the vertex
-    colour ones, and each job item the values of the object its channels come from."""
-    from fss_blender_tools import ao_bake_store as store
-    s = bpy.context.scene.fss_ao_bake
-    keep = {p_: getattr(s, p_) for p_ in ('bake_ao', 'bake_albedo', 'bake_rough', 'bake_metal', 'bake_emis')}
-    objs = []
-    for i, v in enumerate((0.25, 0.25)):
-        me = bpy.data.meshes.new(f'CV_TEST_MESH{i}')
-        me.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
-        o = bpy.data.objects.new(f'CV_TEST{i}', me)
-        bpy.context.scene.collection.objects.link(o)
-        objs.append(o)
-    a, b = objs
-    a.fss_ao_bake.rough_value = b.fss_ao_bake.rough_value = 0.25
-
-    def draw():
-        calls = []
-        bpy.types.FSS_PT_ao_run.draw(SimpleNamespace(layout=_Layout(calls)), bpy.context)
-        props = [(args[1], bool(kw.get('expand'))) for name, args, kw in calls if name == 'prop'
-                 and (args[1].startswith(('vc_', 'cv_')) or args[1].endswith(('_source', '_value', '_alpha')))]
-        labels = [kw.get('text', '') for name, _a, kw in calls if name == 'label']
-        return props, labels
-    found = {}
-    try:
-        for p_ in keep:
-            setattr(s, p_, False)
-        o_rna = a.fss_ao_bake.bl_rna.properties
-        assert (a.fss_ao_bake.rough_value, b.fss_ao_bake.metal_value) == (0.25, 0.0)
-        assert o_rna['rough_value'].default == 1.0 and o_rna['metal_value'].default == 0.0
-        assert s.rough_source == 'MATERIAL' and s.metal_source == 'MATERIAL'
-        assert s.cv_rough_mode == 'OVERWRITE' and s.cv_metal_mode == 'OVERWRITE'
-        enum = [e.name for e in s.bl_rna.properties['rough_source'].enum_items]
-        assert enum == ['Material', 'Vertex Color Green', 'Custom'], enum
-        assert [e.name for e in s.bl_rna.properties['metal_source'].enum_items] == ['Material', 'Vertex Color Blue',
-                                                                                     'Custom']
-        s.bake_rough = s.bake_metal = True
-        s.rough_source = 'CUSTOM'
-        assert s.cv_rough and not s.vc_rough
-        bpy.context.view_layer.objects.active = a
-        for o in bpy.context.view_layer.objects:
-            o.select_set(o in objs)
-        props, labels = draw()
-        assert props == [('rough_source', False), ('cv_rough_mode', True), ('metal_source', False),
-                         ('rough_value', False)], props
-        assert 'Custom values of CV_TEST0' in labels and not any('differ' in t for t in labels), labels
-        found['Custom'] = [n for n, _e in props]
-        b.fss_ao_bake.rough_value = 0.5
-        props, labels = draw()
-        assert any(t.startswith('Roughness: the selected objects') for t in labels), labels
-        found['differ'] = [t for t in labels if 'differ' in t]
-        s.metal_source = 'VERTEX_COLOR'
-        sd = store.settings_dict(bpy.context.scene)
-        assert sd['custom_value'] == {'rough': 'OVERWRITE'} and sd['vertex_color'] == {'metal': 'MULTIPLY'}, sd
-        s.metal_source, s.cv_metal_mode = 'CUSTOM', 'MULTIPLY'
-        props, _l = draw()
-        assert ('vc_attribute', True) not in props and ('metal_value', False) in props, props
-        sd = store.settings_dict(bpy.context.scene)
-        assert sd['custom_value'] == {'rough': 'OVERWRITE', 'metal': 'MULTIPLY'} and sd['vertex_color'] == {}, sd
-        s.vc_rough, s.cv_rough = True, True  # both stored: Custom wins, the vertex colour source not sent
-        assert s.rough_source == 'CUSTOM' and 'rough' not in store.vertex_color_sources(s)
-        s.rough_source = 'MATERIAL'
-        assert not s.vc_rough and not s.cv_rough
-        assert store.custom_values(b) == {'albedo': [1.0, 1.0, 1.0, 1.0], 'rough': 0.5, 'metal': 0.0,
-                                          'emis': [0.0, 0.0, 0.0]}, store.custom_values(b)
-        # decision 100: Albedo and Emissive, a colour each (white and black by default), in the same rows
-        o_rna = a.fss_ao_bake.bl_rna.properties
-        assert tuple(o_rna['albedo_value'].default_array) == (1.0, 1.0, 1.0) and \
-            tuple(o_rna['emis_value'].default_array) == (0.0, 0.0, 0.0) and o_rna['albedo_value'].subtype == 'COLOR'
-        assert s.cv_albedo_mode == 'OVERWRITE' and s.cv_emis_mode == 'OVERWRITE'
-        assert [e.name for e in s.bl_rna.properties['albedo_source'].enum_items] == ['Material', 'Vertex Color',
-                                                                                      'Custom']
-        s.bake_rough = s.bake_metal = False
-        s.bake_albedo = s.bake_emis = True
-        s.albedo_source = s.emis_source = 'CUSTOM'
-        assert s.cv_albedo and s.cv_emis and not s.vc_albedo and not s.vc_emis
-        bpy.context.view_layer.objects.active = a
-        props, labels = draw()
-        assert props == [('albedo_source', False), ('cv_albedo_mode', True), ('emis_source', False),
-                         ('cv_emis_mode', True), ('albedo_value', False), ('albedo_alpha', False),
-                         ('emis_value', False)], props
-        assert not any('differ' in t for t in labels), labels
-        b.fss_ao_bake.albedo_value = (0.5, 0.2, 0.1)
-        _p, labels = draw()
-        assert any(t.startswith('Albedo: the selected objects') for t in labels), labels
-        found['colours'] = [n for n, _e in props]
-        sd = store.settings_dict(bpy.context.scene)
-        assert sd['custom_value'] == {'albedo': 'OVERWRITE', 'metal': 'MULTIPLY', 'emis': 'OVERWRITE'}, sd
-        assert store.custom_values(b)['albedo'] == [0.5, 0.2, 0.1, 1.0]  # decision 111: the alpha last
-        bpy.context.view_layer.objects.active = None
-        _p, labels = draw()
-        assert 'Custom: make a mesh active to set its value' in labels, labels
-    finally:
-        for p_, v in keep.items():
-            setattr(s, p_, v)
-        s.rough_source = s.metal_source = s.albedo_source = s.emis_source = 'MATERIAL'
-        s.cv_rough_mode = s.cv_metal_mode = s.cv_albedo_mode = s.cv_emis_mode = 'OVERWRITE'
-        for o in objs:
-            me = o.data
-            bpy.data.objects.remove(o)
-            bpy.data.meshes.remove(me)
-    print(f"PASS: test_ao_custom_value_rows (rows {found['Custom']}, with colours {found['colours']}; "
-          f"{found['differ']}; Custom Overwrite by default, "
-          f"the vertex colour carried over, one choice; the job's settings and values)")
 
 
-def test_ao_fetch_buttons():
-    """AO bake decision 93: Fetch Albedo, Fetch ORM and Fetch Emis drawn in the Run panel as one row, always (no Bake
-    ticked too), greyed with the reason before a Refresh and without a master in the selection."""
-    from fss_blender_tools import ao_bake, ao_bake_store as store
-    s = bpy.context.scene.fss_ao_bake
-    props = ('bake_ao', 'curvature') + tuple(f'bake_{g}' for g in store.core.CHANNEL_GROUPS)
-    keep = {p_: getattr(s, p_) for p_ in props}
-
-    def draw():
-        calls = []
-        bpy.types.FSS_PT_ao_run.draw(SimpleNamespace(layout=_Layout(calls)), bpy.context)
-        fetch = [(kw.get('text'), kw['_op']) for name, args, kw in calls
-                 if name == 'operator' and args[0] == 'fss.ao_fetch_vertex_color']
-        labels = [kw.get('text') for name, _a, kw in calls if name == 'label']
-        return [t for t, _o in fetch], [o.what for _t, o in fetch], labels
-    saved = dict(store._state)
-    seen = {}
-    try:
-        for p_ in keep:
-            setattr(s, p_, False)
-        store._state['refreshed'] = None
-        ops, whats, labels = draw()
-        assert ops == ['Fetch Albedo', 'Fetch ORM', 'Fetch Emis'] and whats == ['ALBEDO', 'ORM', 'EMIS'], (ops, whats)
-        assert 'Fetch: press Refresh first' in labels, labels
-        seen['before a Refresh'] = 'Fetch: press Refresh first'
-        assert ao_bake.fetch_problems(bpy.context) == {w: 'press Refresh first' for w in ('ALBEDO', 'ORM', 'EMIS')}
-        me = bpy.data.meshes.new('PANEL_FETCH_MESH')
-        me.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
-        o = bpy.data.objects.new('FETCH_A', me)
-        bpy.context.scene.collection.objects.link(o)
-        try:
-            _select([o], o)
-            store._state.update(refreshed=1.0, items={'k': dict(grade='UP_TO_DATE', ch_grades={'rough': 'MESH'},
-                                                                 sets=[])}, by_object={'FETCH_A': 'k'})
-            fp = ao_bake.fetch_problems(bpy.context)
-            assert fp == {'ALBEDO': 'no Albedo master in the selection', 'ORM': '',
-                          'EMIS': 'no Emis master in the selection'}, fp
-            _ops, _w, labels = draw()
-            line = [t for t in labels if t and t.startswith('Fetch: ')]
-            assert line == ['Fetch: no Albedo master in the selection; no Emis master in the selection'], labels
-            seen['ORM only'] = line[0]
-        finally:
-            bpy.data.objects.remove(o)
-            bpy.data.meshes.remove(me)
-    finally:
-        for p_, v in keep.items():
-            setattr(s, p_, v)
-        store._state.clear()
-        store._state.update(saved)
-    print(f"PASS: test_ao_fetch_buttons (three buttons {ops}, drawn with no Bake ticked; {seen['before a Refresh']}; "
-          f"an AO master alone: '{seen['ORM only']}')")
 
 
-def test_ao_preview_rows():
-    """Light-occlusion journal decision 15: the Run panel's Preview box after Run: Preview Selected and Preview Off in
-    one row, the layer and the resolution in the next, Update; while the preview is on, the layer, the size and the
-    sets listed. The layer drop-down offers only the layers whose masters exist (the last Refresh). Drawing writes
-    nothing (the preview's state, the file's datablock counts and is_dirty unchanged)."""
-    from fss_blender_tools import ao_bake_preview as preview, ao_bake_store as store
-    s = bpy.context.scene.fss_ao_bake
-
-    def draw():
-        calls = []
-        bpy.types.FSS_PT_ao_run.draw(SimpleNamespace(layout=_Layout(calls)), bpy.context)
-        start = next(i for i, (n, a, _k) in enumerate(calls) if n == 'operator' and a[0] == 'fss.ao_run')
-        after = calls[start + 1:]
-        ops = [a[0] for n, a, _k in after if n == 'operator' and a[0].startswith('fss.ao_preview')]
-        props = [a[1] for n, a, _k in after if n == 'prop' and a[0] == s]
-        labels = [kw.get('text') for n, _a, kw in after if n == 'label']
-        return ops, props, labels
-
-    saved, saved_pv = dict(store._state), dict(preview._state)
-    counts = {a: len(getattr(bpy.data, a)) for a in ('materials', 'images', 'node_groups', 'objects')}
-    dirty = bpy.data.is_dirty
-    seen = {}
-    try:
-        store._state.update(refreshed=None, items={})
-        assert preview.available_layers() == [] and [i[0] for i in preview.layer_items(s, bpy.context)] == ['NONE']
-        ops, props, labels = draw()
-        assert ops == ['fss.ao_preview', 'fss.ao_preview_all', 'fss.ao_preview_off'], ops  # no Update; decision 56
-        assert props[:2] == ['preview_layer', 'preview_resolution'], props
-        assert not any(t and t.startswith('AO, ') for t in labels), labels
-        seen['off'] = ops + props[:2]
-        store._state.update(refreshed=1.0, items={
-            'a': dict(grade='UP_TO_DATE', cm_grade='MISSING', ch_grades={'albedo': 'MESH', 'rough': 'MISSING'}),
-            'b': dict(grade='MISSING', cm_grade='NEEDS_AO', ch_grades={'emis': 'UP_TO_DATE'})})
-        offered = [i[0] for i in preview.layer_items(s, bpy.context)]
-        assert offered == ['AO', 'ALBEDO', 'EMIS'], offered
-        seen['offered'] = offered
-        preview._state.update(on=True, layer='AO', size=1024, sets={'SET_X': {}, 'SET_Y': {}},
-                              notes=['SET_X: 12 px of faces without a AO master (magenta)'], suspended='',
-                              need=None)  # decision 56: Preview All
-        before = {k: (dict(v) if isinstance(v, dict) else list(v) if isinstance(v, list) else v)
-                  for k, v in preview._state.items()}
-        ops, props, labels = draw()
-        assert ops == ['fss.ao_preview', 'fss.ao_preview_all', 'fss.ao_preview_off'], ops  # no Update; decision 56
-        assert 'AO, 1024 px, all objects: SET_X, SET_Y' in labels, labels
-        assert 'SET_X: 12 px of faces without a AO master (magenta)' in labels, labels
-        assert {k: (dict(v) if isinstance(v, dict) else list(v) if isinstance(v, list) else v)
-                for k, v in preview._state.items()} == before, 'drawing changed the preview state'
-        seen['on'] = 'AO, 1024 px, all objects: SET_X, SET_Y'
-        # Sessions 37 and 40: a copy running (in steps): its progress and Cancel in place of the two buttons
-        preview._job.update(gen=object(), done=0.4, what='SET_X: master 3 of 9')
-        ops, props, labels = draw()
-        assert ops == ['fss.ao_preview_cancel'] and 'Preview is updating ...' in labels, (ops, labels)
-        assert 'SET_X: master 3 of 9' in labels, labels
-        assert props[:2] == ['preview_layer', 'preview_resolution'], props
-        seen['updating'] = 'Preview is updating ...'
-    finally:
-        store._state.clear()
-        store._state.update(saved)
-        preview._state.clear()
-        preview._state.update(saved_pv)
-        preview._job.update(gen=None, done=0.0, what='')
-    assert {a: len(getattr(bpy.data, a)) for a in counts} == counts and bpy.data.is_dirty == dirty
-    print(f"PASS: test_ao_preview_rows (after Run: {seen['off']}; layers offered from the masters {seen['offered']}; "
-          f"while on: '{seen['on']}' and the notes; while a copy runs: '{seen['updating']}', its progress and Cancel in "
-          f"place of the two buttons; drawing wrote nothing)")
 
 
-def test_ao_lo_gi_rows():
-    """Light-occlusion journal decision 16: the Run grid's LO and GI rows after the channels' (Bake Selected with the
-    count; no Apply tick, a greyed line saying so); the LO and GI settings under the grid only while LO or GI is ticked
-    (Bounce Surfaces and LO Density expanded, Grey, Bounces, LO Samples; the Cycles note with another Baker); the
-    Object box's LO and GI grades once baked; the defaults of P17 and decision 16. Drawing writes nothing."""
-    from fss_blender_tools import ao_bake, ao_bake_store as store
-    s = bpy.context.scene.fss_ao_bake
-    assert (s.bake_lo, s.bake_gi, s.lo_bounce, round(s.lo_grey, 4), s.lo_bounces, s.lo_samples, s.lo_density) == (
-        False, False, 'SURFACE', 0.21, 8, 1024, '4')
-    # light-occlusion journal decision 26: Bounces up to Cycles' limit, Grey up to 0.999
-    assert s.bl_rna.properties['lo_bounces'].soft_min == 1 and s.bl_rna.properties['lo_bounces'].hard_max == 1024
-    assert abs(s.bl_rna.properties['lo_grey'].hard_max - 0.999) < 1e-6
-    items = s.bl_rna.properties['lo_density'].enum_items  # decision 27: 1/1 first, the saved values kept
-    assert [(i.identifier, i.value) for i in items] == [('1', 3), ('2', 0), ('4', 1), ('8', 2)], list(items)
-    cp = s.bl_rna.properties['preview_lo_contrast']  # decisions 31 and 32: dragged 0.1 to 10, no cap above
-    assert cp.hard_min == 0.0 and abs(cp.soft_min - 0.1) < 1e-6 and abs(cp.soft_max - 10.0) < 1e-6, cp
-    assert cp.hard_max > 1e6, cp.hard_max
-    s.preview_lo_contrast = 25.0
-    assert abs(s.preview_lo_contrast - 25.0) < 1e-6
-    s.preview_lo_contrast = 1.0
-    lo_props = ['lo_bounce', 'lo_grey', 'lo_bounces', 'lo_samples', 'lo_density']
-
-    def draw():
-        calls = []
-        bpy.types.FSS_PT_ao_run.draw(SimpleNamespace(layout=_Layout(calls)), bpy.context)
-        props = [(a[1], kw) for n, a, kw in calls if n == 'prop' and a[0] == s]
-        labels = [kw.get('text') for n, _a, kw in calls if n == 'label']
-        return calls, props, labels
-    keep = (s.baker,)
-    saved = dict(store._state)
-    counts = {a: len(getattr(bpy.data, a)) for a in ('materials', 'images', 'objects', 'meshes')}
-    seen = {}
-    try:
-        n = len(bpy.context.selected_objects)
-        s.baker = 'CYCLES'
-        _calls, props, labels = draw()
-        names = [p_ for p_, _kw in props]
-        i = names.index('bake_emis')
-        assert names[i + 1:i + 4] == ['apply_emis', 'bake_lo', 'bake_gi'], names[i:i + 4]
-        assert dict(props)['bake_lo']['text'] == f'LO Bake Selected ({n})', dict(props)['bake_lo']
-        assert dict(props)['bake_gi']['text'] == f'GI Bake Selected ({n})'
-        # light-occlusion journal decision 39: the LO applied through Apply AO's Occlusion; GI not applied
-        assert "LO: with Apply AO's Occlusion" in labels and 'Apply GI: not yet (Preview only)' in labels, labels
-        assert not any(p_.startswith('apply_lo') or p_.startswith('apply_gi') for p_ in names)
-        assert not set(lo_props) & set(names), names
-        assert 'apply_occlusion' not in names, names  # no selected object with an LO master
-        seen['rows'] = [dict(props)['bake_lo']['text'], "LO: with Apply AO's Occlusion"]
-        for tick in ('bake_lo', 'bake_gi'):
-            setattr(s, tick, True)
-            _calls, props, labels = draw()
-            names = [p_ for p_, _kw in props]
-            assert [p_ for p_ in names if p_ in lo_props] == lo_props, names
-            kw = dict(props)
-            assert kw['lo_bounce'].get('expand') and kw['lo_density'].get('expand'), kw
-            assert 'LO and GI bake with Cycles' not in labels
-            # decision 36: Loss Scale in Surface Colour, before the Fallback Grey
-            assert names.index('lo_loss_scale') == names.index('lo_grey') - 1, names
-            setattr(s, tick, False)
-        s.bake_lo, s.lo_bounce = True, 'GREY'  # decisions 28 and 30: Lost per Bounce for the grey, its meaning below
-        _calls, props, labels = draw()
-        names = [p_ for p_, _kw in props]
-        assert 'lo_loss' in names and 'lo_grey' not in names and 'lo_loss_scale' not in names, names
-        lp = s.bl_rna.properties['lo_loss']
-        assert abs(lp.hard_min - 0.1) < 1e-6 and abs(lp.hard_max - 100.0) < 1e-6, (lp.hard_min, lp.hard_max)
-        for loss, grey in ((10.0, 0.9), (1.0, 0.99), (0.1, 0.999), (100.0, 0.0), (50.0, 0.5)):
-            s.lo_loss = loss
-            assert abs(s.lo_grey - grey) < 1e-6 and abs(s.lo_loss - loss) < 1e-4, (loss, s.lo_grey, s.lo_loss)
-        s.lo_loss, s.lo_bounces = 1.0, 32
-        _calls, _props, labels = draw()
-        assert 'Grey 0.990: halves every 69 bounces; 72% cut off at 32' in labels, labels
-        s.lo_bounce, s.lo_grey, s.lo_bounces = 'SURFACE', 0.21, 8
-        s.bake_lo, s.baker = True, 'AUTO'
-        _calls, _props, labels = draw()
-        assert 'LO and GI bake with Cycles' in labels, labels
-        s.bake_lo, s.baker = False, 'CYCLES'
-        seen['settings'] = lo_props
-        assert store.settings_dict(bpy.context.scene)['lo'] == dict(bounce='SURFACE', grey=0.21, bounces=8,
-                                                                    samples=1024, density=4)
-        ls = s.bl_rna.properties['lo_loss_scale']  # decision 36: 100 % adds nothing, so older masters stay current
-        assert abs(s.lo_loss_scale - 100.0) < 1e-6 and ls.hard_min == 0.0 and abs(ls.soft_max - 200.0) < 1e-6, ls
-        s.lo_loss_scale = 50.0
-        assert store.settings_dict(bpy.context.scene)['lo'].get('loss_scale') == 0.5
-        s.lo_bounce = 'GREY'
-        assert 'loss_scale' not in store.settings_dict(bpy.context.scene)['lo']
-        s.lo_bounce, s.lo_loss_scale = 'SURFACE', 100.0
-        # the Object box: the grades of the LO and GI once baked
-        me = bpy.data.meshes.new('PANEL_LO_MESH')
-        me.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
-        obj = bpy.data.objects.new('PANEL_LO', me)
-        bpy.context.scene.collection.objects.link(obj)
-        try:
-            _select([obj], obj)
-
-            def box_lines():
-                calls = []
-                ao_bake._draw_object(_Layout(calls), bpy.context)
-                return [kw.get('text') for n_, _a, kw in calls if n_ == 'label' and (kw.get('text') or '').split(':')[0]
-                        in ('LO', 'GI')]
-            store._state.update(items={'k': dict(users=['PANEL_LO'], lo_grades={'lo': 'MISSING', 'gi': 'MISSING'})},
-                                by_object={'PANEL_LO': 'k'})
-            assert box_lines() == [], box_lines()
-            store._state['items']['k']['lo_grades'] = {'lo': 'UP_TO_DATE', 'gi': 'SETTINGS'}
-            got = box_lines()
-            assert got == ['LO: up to date', 'GI: settings changed'], got
-            seen['box'] = got
-            # light-occlusion journal decision 39: Apply AO's Occlusion under Apply AO, offered with an LO master
-            # selected, the Preview's M and B under a combination; its items numbered (saved files keep the choice)
-            items = s.bl_rna.properties['apply_occlusion'].enum_items
-            assert [(i.identifier, i.value) for i in items] == [('AO', 0), ('AO_LO_MIX', 1), ('AO_BASE_LOM', 2)]
-            assert s.apply_occlusion == 'AO'
-            m_b = ['preview_lo_level', 'preview_lo_contrast', 'preview_lo_pivot', 'preview_lo_base']
-            keep_occ = (s.apply_ao, s.apply_occlusion)
-            try:
-                s.apply_ao = True
-                names = [p_ for p_, _kw in draw()[1]]
-                i = names.index('apply_ao')
-                assert names[i + 1:i + 3] == ['apply_occlusion', 'curvature'], names  # M and B not drawn there
-                for formula in ('AO_LO_MIX', 'AO_BASE_LOM'):
-                    s.apply_occlusion = formula
-                    names = [p_ for p_, _kw in draw()[1]]
-                    assert names[i + 1:i + 7] == ['apply_occlusion'] + m_b + ['curvature'], names
-                s.apply_ao = False
-                names = [p_ for p_, _kw in draw()[1]]
-                assert 'apply_occlusion' not in names and names[names.index('apply_ao') + 1] == 'curvature', names
-                s.apply_ao = True
-                store._state['items']['k']['lo_grades'] = {'lo': 'MISSING', 'gi': 'MISSING'}
-                names = [p_ for p_, _kw in draw()[1]]
-                assert 'apply_occlusion' not in names, names
-            finally:
-                s.apply_ao, s.apply_occlusion = keep_occ
-            seen['occlusion'] = 'offered under Apply AO with an LO master selected, M and B under a combination'
-        finally:
-            bpy.data.objects.remove(obj)
-            bpy.data.meshes.remove(me)
-    finally:
-        (s.baker,) = keep
-        s.bake_lo = s.bake_gi = False
-        store._state.clear()
-        store._state.update(saved)
-    assert {a: len(getattr(bpy.data, a)) for a in counts} == counts
-    print(f"PASS: test_ao_lo_gi_rows (rows {seen['rows']}; settings {seen['settings']} while LO or GI is ticked, the "
-          f"Cycles note with Baker Auto; the Object box {seen['box']}; Occlusion {seen['occlusion']}; no datablock "
-          f"added)")
-
-
-def test_ao_texture_target_sections():
-    """AO bake decisions 96 and 97: Texture Target draws an Albedo and an Emissive section, after AO and before
-    Curvature Map, each only while its Apply tick is on: Target expanded; Separate File (the default) with Output
-    Folder, File and Resolution; in place the slot's texture named (and the 8-bit note); Padding. The problem line
-    names a missing slot texture of a ticked channel."""
-    from fss_blender_tools import ao_bake, ao_bake_apply as apply_mod
-    s = bpy.context.scene.fss_ao_bake
-    keep = {p_: getattr(s, p_) for p_ in ('apply_ao', 'apply_cm', 'apply_albedo', 'apply_rough', 'apply_metal',
-                                          'apply_emis')}
-    added = [p_ for p_ in (apply_mod.P_BASE, apply_mod.P_EMIS) if not hasattr(bpy.types.Material, p_)]
-    for p_ in added:  # the exporter's slots, when it is not enabled here
-        setattr(bpy.types.Material, p_, bpy.props.PointerProperty(type=bpy.types.Image))
-    mat = bpy.data.materials.new('PANEL_TT_MAT')
-    st = SimpleNamespace(refreshed=True, sets=[SimpleNamespace(material=mat.name)], active_set=0)
-    image = bpy.data.images.new('PANEL_TT_BASE', 8, 8)  # 8-bit RGBA
-
-    def draw():
-        calls = []
-        ao_bake._draw_target(_Layout(calls), bpy.context, s, st)
-        props = [args[1] for name, args, kw in calls if name == 'prop']
-        labels = [kw.get('text') for name, _a, kw in calls if name == 'label']
-        expanded = [args[1] for name, args, kw in calls if name == 'prop' and kw.get('expand')]
-        return props, labels, expanded
-    seen = {}
-    try:
-        _select([], None)
-        a = mat.fss_ao_apply
-        assert (a.albedo_target, a.emis_target) == ('FILE', 'FILE'), (a.albedo_target, a.emis_target)
-        enum = a.bl_rna.properties['albedo_target'].enum_items
-        assert enum['SLOT'].name == 'Base Color Texture' and enum['FILE'].name == 'Separate File'
-        assert a.bl_rna.properties['emis_target'].enum_items['SLOT'].name == 'Emissive Texture'
-        tip = a.bl_rna.properties['target'].description
-        assert 'AO' in tip and 'roughness' in tip and 'metal' in tip, tip
-        for p_ in keep:
-            setattr(s, p_, False)
-        props, labels, _e = draw()
-        assert 'Albedo' not in labels and 'Emissive' not in labels and 'Curvature Map' in labels, labels
-        assert not [p_ for p_ in props if p_.startswith(('albedo_', 'emis_'))], props
-        s.apply_albedo = True
-        props, labels, expanded = draw()
-        assert labels.index('AO') < labels.index('Albedo') < labels.index('Curvature Map'), labels
-        assert 'Emissive' not in labels, labels
-        rows = [p_ for p_ in props if p_.startswith('albedo_')]
-        # decision 115: Target, folder and file outside; Alpha, resolution and padding under Advanced (closed)
-        assert rows == ['albedo_target', 'albedo_output_folder', 'albedo_file_name', 'albedo_alpha',
-                        'albedo_resolution', 'albedo_padding'], rows
-        calls = []
-        ao_bake._draw_target(_Layout(calls), bpy.context, s, st)
-        cut = next(i for i, (name, args, _kw) in enumerate(calls) if name == 'panel'
-                   and args[0] == 'fss_ao_target_advanced')
-        outside = [args[1] for name, args, _kw in calls[:cut] if name == 'prop']
-        assert [p_ for p_ in outside if p_.startswith('albedo_')] == ['albedo_target', 'albedo_output_folder',
-                                                                     'albedo_file_name'], outside
-        assert not {'padding', 'soften_edges', 'ao_strength', 'edge_filter', 'curv_padding'} & set(outside), outside
-        assert 'albedo_target' in expanded, expanded
-        seen['Separate File'] = rows
-        s.apply_emis = True
-        props, labels, _e = draw()
-        assert labels.index('Albedo') < labels.index('Emissive') < labels.index('Curvature Map'), labels
-        assert [p_ for p_ in props if p_.startswith('emis_')] == ['emis_target', 'emis_output_folder',
-                                                                 'emis_file_name', 'emis_resolution', 'emis_padding']
-        a.albedo_target = 'SLOT'
-        props, labels, _e = draw()
-        assert [p_ for p_ in props if p_.startswith('albedo_')] == ['albedo_target', 'albedo_alpha',
-                                                                    'albedo_padding'], props
-        assert 'No texture in the base colour slot' in labels, labels
-        setattr(mat, apply_mod.P_BASE, image)
-        props, labels, _e = draw()
-        assert 'Base colour texture: PANEL_TT_BASE' in labels and '8-bit file: written as 16-bit' in labels, labels
-        assert 'No texture in the base colour slot' not in labels, labels
-        seen['in place'] = ['albedo_target', 'albedo_alpha', 'albedo_padding', 'Base colour texture: PANEL_TT_BASE',
-                            '8-bit file: written as 16-bit']
-        a.emis_target = 'SLOT'
-        _p, labels, _e = draw()
-        assert 'No texture in the emissive slot' in labels, labels
-        seen['problem'] = 'No texture in the emissive slot'
-        s.apply_albedo = s.apply_emis = False
-        _p, labels, _e = draw()
-        assert 'Albedo' not in labels and 'Emissive' not in labels, labels
-        assert 'No texture in the emissive slot' not in labels, labels
-    finally:
-        for p_, v in keep.items():
-            setattr(s, p_, v)
-        bpy.data.materials.remove(mat)
-        bpy.data.images.remove(image)
-        for p_ in added:
-            delattr(bpy.types.Material, p_)
-    print(f"PASS: test_ao_texture_target_sections (none while their Apply ticks are off; Separate File rows "
-          f"{seen['Separate File']}; in place {seen['in place']}; Emissive after Albedo, both before Curvature Map; "
-          f"'{seen['problem']}' with Apply Emissive ticked, none unticked)")
 
 
 def test_create_clickspot():
@@ -1967,53 +1385,6 @@ def test_origin_to_bounds_edit_mode():
           "unchanged, back in Edit Mode)")
 
 
-def test_light_occluders_list():
-    """Light-occlusion journal decision 35: the object box's AO Occluders (renamed) and its Light Occluders section
-    (its title Scene + n listed, the list, the eyedropper, Add Selected / Remove / Clear); the operator and the
-    eyedropper edit the Light Occluders alone, the AO's Custom list untouched."""
-    objs = []
-    for name in ('LOC_A', 'LOC_B', 'LOC_C'):
-        me = bpy.data.meshes.new(name + '_MESH')
-        me.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
-        o = bpy.data.objects.new(name, me)
-        bpy.context.scene.collection.objects.link(o)
-        objs.append(o)
-    a, b, c = objs
-    try:
-        assert type(a.fss_ao_bake).bl_rna.properties['occluders'].name == 'AO Occluders'
-        for o in list(bpy.context.selected_objects):
-            o.select_set(False)
-        a.select_set(True)
-        b.select_set(True)
-        bpy.context.view_layer.objects.active = a
-        assert bpy.ops.fss.ao_bake_custom_occluders(action='ADD', which='LO') == {'FINISHED'}
-        s = a.fss_ao_bake
-        assert [r.object.name for r in s.lo_custom] == ['LOC_B'] and len(s.custom) == 0, list(s.lo_custom)
-        assert bpy.ops.fss.ao_bake_custom_occluders(action='TOGGLE', which='LO', index=0) == {'FINISHED'}
-        s.lo_pick = c  # the eyedropper adds as Add and empties itself
-        assert s.lo_pick is None
-        assert [(r.object.name, r.ignore) for r in s.lo_custom] == [('LOC_B', True), ('LOC_C', False)]
-        calls = []
-        bpy.types.FSS_PT_ao_bake.draw(SimpleNamespace(layout=_Layout(calls)), bpy.context)
-        labels = [kw.get('text') for n, _a, kw in calls if n == 'label']
-        assert 'Light Occluders: Scene + 2 listed' in labels, labels
-        assert 'FSS_UL_LightOccluders' in [a_[0] for n, a_, _kw in calls if n == 'template_list']
-        lo_ops = [kw.get('text') for n, _a, kw in calls if n == 'operator' and kw.get('text')
-                  and getattr(kw.get('_op'), 'which', None) == 'LO']
-        assert lo_ops == ['Add Selected', 'Remove', 'Clear'], lo_ops
-        assert ('lo_pick' in [a_[1] for n, a_, _kw in calls if n == 'prop' and len(a_) > 1])
-        assert bpy.ops.fss.ao_bake_custom_occluders(action='CLEAR', which='LO') == {'FINISHED'}
-        assert len(s.lo_custom) == 0 and len(s.custom) == 0
-        calls = []
-        bpy.types.FSS_PT_ao_bake.draw(SimpleNamespace(layout=_Layout(calls)), bpy.context)
-        assert 'Light Occluders: Scene' in [kw.get('text') for n, _a, kw in calls if n == 'label']
-    finally:
-        for o in objs:
-            me = o.data
-            bpy.data.objects.remove(o)
-            bpy.data.meshes.remove(me)
-    print("PASS: test_light_occluders_list (AO Occluders; Light Occluders: Add Selected, Ignore, the eyedropper, "
-          "the title Scene + 2 listed, Clear; the AO's list untouched)")
 
 
 def main():
@@ -2031,14 +1402,6 @@ def main():
     test_create_clickspot()
     test_ao_bake_unavailable()  # apply-native-copy decision 6
     test_ao_one_instance_box()  # AO bake decision 77
-    test_ao_channel_toggles()  # AO bake decisions 79, 82, 84, 85 and 87
-    test_ao_vertex_color_rows()  # AO bake decisions 88, 89, 91 and 95
-    test_ao_custom_value_rows()  # AO bake decision 99
-    test_ao_fetch_buttons()  # AO bake decision 93
-    test_ao_texture_target_sections()  # AO bake decisions 96 and 97
-    test_ao_preview_rows()  # light-occlusion journal decision 15
-    test_ao_lo_gi_rows()  # light-occlusion journal decision 16
-    test_light_occluders_list()  # light-occlusion journal decision 35
     print("ALL TESTS PASSED")
 
 

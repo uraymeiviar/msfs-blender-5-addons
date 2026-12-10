@@ -2486,9 +2486,28 @@ def lo_module():
     return _LO['mod']
 
 
+JOB_SET = dict(SET)  # the job's settings; an item's own (bake-panel redesign hand-off 3a) replace them while it bakes
+
+
+def use_item_settings(item):
+    """Bake-panel redesign hand-off 3a, step 2: the item's own settings (its object's and mesh's values, Default:
+    Default Settings') in place of the job's while it bakes; the baker, the device and the threads stay the job's."""
+    global SET, SPLIT, OPTIX_SAMPLES, CH_SAMPLES, VC, VC_ATTRIBUTE, CV
+    SET = dict(JOB_SET, **(item.get('settings') or {}))
+    SPLIT = bool(SET.get('sample_split'))
+    OPTIX_SAMPLES = int(SET.get('optix_samples') or 4096)
+    CH_SAMPLES = (int(os.environ.get('FSS_AO_BAKE_CHANNEL_SAMPLES') or 0) or int(SET.get('channel_samples') or 0)
+                  or core.CHANNEL_SAMPLES)
+    VC = dict(SET.get('vertex_color') or {})
+    VC_ATTRIBUTE = SET.get('vc_attribute') or 'SECOND'
+    CV = dict(SET.get('custom_value') or {})
+
+
 def run_item(item, coll):
     """One job item (a generator, as bake_item): its AO (with curvature and denoise), or its curvature and denoise
-    alone, then its material channels (decision 79); an LO item (layer 'LO'), its LO and GI."""
+    alone, then its material channels (decision 79); an LO item (layer 'LO'), its LO and GI. Its own settings first
+    (hand-off 3a)."""
+    use_item_settings(item)
     if item.get('layer') == 'LO':  # light-occlusion journal decision 16
         return (yield from lo_module().lo_item(item))
     res = None
