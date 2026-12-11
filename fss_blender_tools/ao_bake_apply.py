@@ -676,6 +676,16 @@ def scene_occlusion(scene):
     return value if value in OCCLUSION_NAMES else 'AO'
 
 
+def dither_on(scene, settings):
+    """Occlusion-dither journal decision 1: whether Apply AO dithers this texture set's occlusion: its Dither (On or
+    Off), or with Default Default Settings' (Off unless set)."""
+    value = getattr(settings, 'dither', 'DEFAULT') if settings is not None else 'DEFAULT'
+    if value == 'DEFAULT':
+        s = getattr(scene, 'fss_ao_bake', None)
+        return bool(getattr(s, 'apply_dither', False)) if s is not None else False
+    return value == 'ON'
+
+
 def apply_set(context, material, objects=None, settings=None, band_rows=APPLY_BAND, kind='ao'):
     """Apply for one texture set in one go (apply_set_steps run to its end). Returns the report."""
     return _finish(apply_set_steps(context, material, objects, settings, band_rows, kind))
@@ -786,6 +796,10 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
     Preview's way, with Flatten LO and its padding), then the AO as always, then at every texel with an AO value and
     an LO value the combination (ao_bake_copy.occlusion, C++) with the Preview's M (Level, Contrast, Pivot) and B;
     texels with an AO value and no LO value keep the AO, texels without an AO value their pixels.
+
+    Dither (occlusion-dither journal decision 1, hand-off 2): kind 'ao' into a texture with the set's Dither on
+    (dither_on), after the Occlusion: the texels whose centre a face covers and that were written (not the padding)
+    dithered in C++ (ao_bake_copy.dither) where the model of MSFS's conversion shows a band.
 
     only (light-occlusion journal decision 55, the Preview's stored copies): the item stems to copy, as objects
     chooses them (the set's other objects' faces keep their pixels and take no padding); with a PreviewTarget, its
@@ -1332,6 +1346,8 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
             written_a &= keep
         report['faces_only_px'] = int(keep.sum())
         del keep
+    # occlusion-dither journal decision 1: the texels the dither may move, those a face covers that were written
+    dither_m = written & cover if kind == 'ao' and not in_memory and dither_on(scene, settings) else None
     pending = cover = pad_step = None  # freed (merge, which writes them, has run for every master)
     if in_memory:
         target.missing, target.written, target.owner = missing, written, owner
@@ -1359,6 +1375,12 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
             lo_flat=list(lo_rep.get('lo_flat', ())),
             lo_seconds=lo_rep.get('seconds'))
         del lo_v, both, lo_t
+    if dither_m is not None:  # occlusion-dither journal decision 1: after the Occlusion, in C++
+        yield 'master', len(stems), len(stems), 'Dither'
+        t_d = time.time()
+        got = core.native_copy().dither(Q, dither_m, bottom_up=True, threads=threads)
+        report['dither'] = dict(got, seconds=round(time.time() - t_d, 3))
+        dither_m = None
     if chan:  # decision 82: the components into their columns of the target, the rest as it was
         masks = [None] * (len(Qs) - 1) + [written_a] if alpha else None
         report['png'] = yield from target.write_steps(Qs, written, threads, masks)
@@ -1623,6 +1645,9 @@ def report_lines(rep):
             lines.append('  LO flattened to its mean (Flatten LO): ' + ', '.join(occ['lo_flat']))
         if occ.get('lo_white'):  # decision 49
             lines.append('  the AO alone (Flatten LO White): ' + ', '.join(occ['lo_white']))
+    dit = rep.get('dither')
+    if dit:  # occlusion-dither journal decision 1
+        lines.append(f"  dither: {dit['band']} of {dit['texels']} px in bands, {dit['levels']} px moved a level")
     lines += [f'  {w}' for w in rep['warnings']]
     return lines
 

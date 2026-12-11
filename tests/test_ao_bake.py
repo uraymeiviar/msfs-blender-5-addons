@@ -1139,6 +1139,69 @@ def test_apply_separate():
           f"within {worst:.1e} of their own value in every method and size)")
 
 
+def test_apply_dither():
+    """Occlusion-dither journal hand-off 2, finish lines 1, 3 and 7: Apply AO's Dither (decision 1). Off (the texture
+    set's Default with Default Settings off, and its Off with Default Settings on): the file byte for byte as without
+    the setting; On (the set's On, or Default with Default Settings on): the same file each way; against Off, in the
+    model (ao_bake_copy.dither_model): no texel more than one 8-bit level from its undithered level, every texel but
+    those a face covers byte for byte (the padding too), a separate file's R = G = B, the ORM slot's green and blue
+    byte for byte; the report's line."""
+    with rule_unrecorded():  # added after the scene rule reference was recorded
+        refresh()
+    nat = core.native_copy()
+    s = bpy.context.scene.fss_ao_bake
+    keep = s.apply_dither
+    found = {}
+    try:
+        s.apply_dither = False
+        rep_off = apply_set('SET_A', file_name='dither_off.png')
+        assert 'dither' not in rep_off, rep_off
+        h_off = file_hash(rep_off['path'])
+        assert file_hash(apply_set('SET_A', file_name='dither_off_set.png', dither='OFF')['path']) == h_off
+        rep_on = apply_set('SET_A', file_name='dither_on.png', dither='ON')
+        h_on = file_hash(rep_on['path'])
+        d = rep_on['dither']
+        assert d['band'] > 0 and d['levels'] > 0, d
+        assert any(ln.startswith('  dither: ') for ln in ao_bake_apply.report_lines(rep_on))
+        off, on = read(rep_off['path'])[0], read(rep_on['path'])[0]
+        assert (on[:, :, 0] == on[:, :, 1]).all() and (on[:, :, 0] == on[:, :, 2]).all(), 'R = G = B'
+        faces = np.zeros((SIZE, SIZE), bool)  # the texels whose centre a face of SET_A covers
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        for name in ('A', 'B', 'C', 'D', 'E', 'F', 'N'):
+            obj = bpy.data.objects[name]
+            ev = core.evaluated_triangles(obj, depsgraph, ['UVMap'])
+            slots = [sl.material.name if sl.material else '' for sl in obj.material_slots]
+            sel = np.array([slots[m] == 'SET_A' for m in ev['mat']])
+            faces |= core.rasterize_ids(ev['uv']['UVMap'][sel] * np.array([SIZE, SIZE]), SIZE, SIZE)[0] >= 0
+        mips, rest = nat.dither_model(np.ascontiguousarray(off[:, :, 0], np.uint16),
+                                      np.ascontiguousarray(on[:, :, 0], np.uint16), mask=faces)
+        assert rest['outside'] == 0 and mips[0]['most_moved'] <= 1, (rest, mips[0])
+        found['set'] = (f"SET_A: {d['band']} of {d['texels']} face px in bands, {d['levels']} moved a level, "
+                        f"{d['seconds']} s; " + ', '.join(
+                            f"mip {k} band {m['run_raw']:.0f}/{m['run_dither']:.0f} error {m['error_raw']:.4f}/"
+                            f"{m['error_dither']:.4f}" for k, m in enumerate(mips)))
+        s.apply_dither = True  # Default Settings on: the set's Default dithers, its Off does not
+        assert file_hash(apply_set('SET_A', file_name='dither_default.png')['path']) == h_on
+        assert file_hash(apply_set('SET_A', file_name='dither_off_default_on.png', dither='OFF')['path']) == h_off
+        # into the ORM slot texture: red dithered, green and blue byte for byte
+        s.apply_dither = False
+        p16 = str(WORK / 'orm16.png')
+        apply_set('SET_ORM', target='ORM')
+        o_off = np.ascontiguousarray(read(p16)[0], np.uint16)
+        rep_o = apply_set('SET_ORM', target='ORM', dither='ON')
+        o_on = np.ascontiguousarray(read(p16)[0], np.uint16)
+        mips, rest = nat.dither_model(o_off, o_on, mask=faces_mask('P'), channel=0)
+        assert rest == dict(other=0, outside=0) and mips[0]['most_moved'] <= 1, (rest, mips[0])
+        assert rep_o['dither']['band'] > 0, rep_o['dither']
+        found['orm'] = (f"ORM slot: {rep_o['dither']['band']} px in bands, {rep_o['dither']['levels']} moved a "
+                        f"level, green and blue byte for byte")
+    finally:
+        s.apply_dither = keep
+    print(f"PASS: test_apply_dither (Off, Default off and Off with Default on byte for byte the file without the "
+          f"setting; On and Default on the same file; {found['set']}; within one level, the rest of the file byte for "
+          f"byte, R = G = B; {found['orm']})")
+
+
 def test_rules_apply():
     """FL7: decal and glass faces not written; faces under 4 x counted."""
     refresh()
@@ -7159,6 +7222,7 @@ elif __name__ == '__main__':
     test_apply_orm()
     test_apply_per_object()
     test_apply_separate()
+    test_apply_dither()  # occlusion-dither journal decision 1
     test_rules_apply()
     test_apply_no_datablock()
     test_apply_object_gone()

@@ -1203,6 +1203,8 @@ def draw_from(layout, context, obj, layer):
             if s.apply_occlusion != 'AO':
                 for prop in ('preview_lo_level', 'preview_lo_contrast', 'preview_lo_pivot', 'preview_lo_base'):
                     col.prop(s, prop)
+        if g == 'ao':  # occlusion-dither journal decision 1
+            col.prop(a, 'dither')
         if a.target == 'FILE':
             col.prop(s, 'output_folder')
             if g == 'ao':
@@ -1419,6 +1421,7 @@ def draw_defaults(layout, context, layer):
         layout.prop(s, 'shared_combine', text='Shared Mesh Blending')
         layout.prop(s, 'occluders', text='Occluders')
         draw_default_source(layout, s, 'ao')  # hand-off 3b
+        layout.prop(s, 'apply_dither')  # occlusion-dither journal decision 1: From Master's Dither
         adv = section(layout, 'fss_bake_defaults_ao_adv', 'Advanced')
         if adv is None:
             return
