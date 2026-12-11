@@ -351,6 +351,9 @@ def stored(key, obj):
         return tuple((r.object.name if r.object else '', bool(r.ignore), bool(r.children)) for r in getattr(group, key))
     if key == 'lo_flatten':
         return group.lo_flatten
+    if key == 'occluders' and getattr(group, 'occluders', None) == 'CUSTOM':
+        # bake panel Session 15 item 5 (hand-off 8): Custom with its Scene as Occluders and its list, as drawn
+        return (_raw(group, key, OLD[key][1]), int(_raw(group, 'custom_scene', 0)), stored('custom', obj))
     return _raw(group, key, OLD[key][1])
 
 
@@ -407,11 +410,15 @@ def copy_value(key, src, dst):
     return True
 
 
+LINKED = {'occluders': ('custom_scene', 'custom')}  # the values a row's Set for All Selected copies with it
+
+
 class FSS_OT_BakeValueToSelected(bpy.types.Operator):
     bl_idname = 'fss.bake_value_to_selected'
     bl_label = 'Set for All Selected'
     bl_description = ("Set the shown object's value on every selected object (a value of the mesh on each selected "
-                      "object's mesh, so on every copy of a shared mesh)")
+                      "object's mesh, so on every copy of a shared mesh). Occluders: with Scene as Occluders and the "
+                      "Custom list")
     bl_options = {'REGISTER', 'UNDO', 'INTERNAL'}
 
     key: bpy.props.StringProperty(options={'SKIP_SAVE'})
@@ -421,7 +428,8 @@ class FSS_OT_BakeValueToSelected(bpy.types.Operator):
         src = bpy.data.objects.get(self.source)
         if src is None or (self.key not in SPEC and self.key not in OLD):
             return {'CANCELLED'}
-        keys = [self.key] + (['custom_scene'] if self.key == 'occluders' else [])
+        # Session 15 item 5: Occluders with its Scene as Occluders and its Custom list (hand-off 8)
+        keys = [self.key] + (list(LINKED[self.key]) if self.key in LINKED else [])
         n = 0
         for o in context.selected_objects:
             if o is src or o.type != 'MESH':
