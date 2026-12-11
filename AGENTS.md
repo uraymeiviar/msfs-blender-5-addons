@@ -103,6 +103,26 @@ What the maintainer has asked for across the work, beyond single decisions:
 - `tests/run_tests.py` diffs exports between two add-on sides; see [tests/README.md](tests/README.md).
 - **Unit suites of `fss_blender_tools`** (each a background-Blender script that purges the deployed copy and imports this repository's): listed with the command in [tests/README.md](tests/README.md#unit-suites-of-fss_blender_tools). Run every suite a change can touch before committing; one Blender at a time (`tasklist | grep -i blender`).
 
+## Cleaning Up Temporary Work
+
+Whoever makes a temporary file, copy or worktree removes it before the task ends. A leftover has no owner: nobody
+knows later whether it is still needed. On 20261211 the left-overs of earlier tasks were 65 GB in `tests/_work/`
+(production `.blend` copies of 130 MB each, one per experiment), 10 GB of Blender autosaves in the temp folder and
+8 GB of finished worktrees.
+
+- **Production copies** (`COCKPIT.blend` and its `.bake` folder): reuse a copy a test already names (for example
+  `tests/_work/ao_baker_cycles/COCKPIT.blend`) instead of making another. A task that needs its own copy deletes it
+  at the end of its session.
+- **`tests/_work/`:** a folder that no test, script or document in this repository names is temporary. Name it
+  after its task (`tests/_work/<journal topic>-s<session>/`), so its owner is known, and delete it at the end of the
+  session that made it. A test's own output folder (named in the test) may stay; the test rewrites it.
+- **Worktrees:** the reviewer removes a hand-off's worktree after merging it (`git worktree remove`; the branch
+  stays). A review copy is removed when the review ends.
+- **Blender autosaves:** background runs write none. A run with a window (screenshots) deletes its
+  `<name>_<pid>_autosave.blend` from the temp folder afterwards.
+- **Hand-off briefs** repeat this rule. The review checks `git worktree list` and `tests/_work/` for leftovers, and
+  reports what it removed.
+
 ## Deploying
 
 Targets are machine-specific, so they live in `deploy.local.json` (git-ignored). Copy
