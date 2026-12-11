@@ -820,7 +820,12 @@ def test_staleness():
         keep = getattr(s, prop)
         setattr(s, prop, value)
         g = grades()
-        assert g == {'lo': 'SETTINGS', 'gi': 'SETTINGS'}, (prop, g)
+        if prop == 'lo_density' and core.LAYER_LAYOUTS:  # bake panel decision 62: LO's own layout, Layout Changed
+            it = store._state['items'][store._state['by_object']['P']]
+            st = {k: sys.modules['fss_blender_tools.ao_bake_panel'].layer_state(it, k) for k in ('LO', 'GI')}
+            assert g == {'lo': 'UP_TO_DATE', 'gi': 'UP_TO_DATE'} and st == {'LO': 'LAYOUT', 'GI': 'LAYOUT'}, (g, st)
+        else:
+            assert g == {'lo': 'SETTINGS', 'gi': 'SETTINGS'}, (prop, g)
         setattr(s, prop, keep)
         assert grades() == {'lo': 'UP_TO_DATE', 'gi': 'UP_TO_DATE'}, prop
         seen.append(prop)
@@ -838,10 +843,15 @@ def test_staleness():
     assert grades() == {'lo': 'SETTINGS', 'gi': 'SETTINGS'}, ('Fallback Grey used', grades())
     s.lo_grey = 0.21
     seen.append('lo_grey (only once a surface without a colour is in the scene)')
+    stem_p = store._state['by_object']['P']
+    d_4 = store.read_index(store.bake_folder())['masters'][stem_p]['lo']['density']  # at LO Density 1/4
     s.lo_density = '1'  # decision 27: LO Density 1/1, the LO master at the AO's density
     bake(['P'])
-    lo = store.read_index(store.bake_folder())['masters'][store._state['by_object']['P']]['lo']
-    assert lo['fraction'] == 1 and abs(lo['density'] - lo['ao_density']) < 1e-9, lo
+    lo = store.read_index(store.bake_folder())['masters'][stem_p]['lo']
+    if core.LAYER_LAYOUTS:  # bake panel decision 62: LO's own layout, its density 4 x the one at 1/4 (the AO's)
+        assert abs(lo['density'] / d_4 - 4) < 1e-5, (lo['density'], d_4)
+    else:
+        assert lo['fraction'] == 1 and abs(lo['density'] - lo['ao_density']) < 1e-9, lo
     assert grades() == {'lo': 'UP_TO_DATE', 'gi': 'UP_TO_DATE'}, grades()
     s.lo_density = '4'
     seen.append('lo_density 1/1 baked at the AO density')
@@ -1946,6 +1956,17 @@ def test_lo_poses():
 
 @tb.old_mesh_rule  # bake decision 117: written for the rule before it
 def test_new_layout():
+    """Under the rule before bake panel decision 62 (core.LAYER_LAYOUTS off; tests/test_layer_layouts.py tests the
+    layout of each layer): its masters shared one layout."""
+    keep = core.LAYER_LAYOUTS
+    core.LAYER_LAYOUTS = False
+    try:
+        _test_new_layout()
+    finally:
+        core.LAYER_LAYOUTS = keep
+
+
+def _test_new_layout():
     """Decision 57: each layer keeps its own layout. A bake of Albedo alone for a changed mesh gives the albedo a new
     layout; the AO and curvature move with the old layout into <stem>.o1, graded Mesh Changed, and Apply finds them
     there (Apply's question lists them); baking them again brings them into the current layout and deletes o1."""

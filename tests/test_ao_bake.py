@@ -264,6 +264,10 @@ if __name__ == '__main__':  # this suite's own run (other suites import this mod
     # auto-bake decision 112: the bake reads the tags alone; the tests recorded before it (the scene rule reference,
     # FL7's decal and glass faces) run under the material rule, test_skip_sets_and_alpha under the tags
     store.MATERIAL_RULE = True
+    # bake panel decision 62 (hand-off 7): the recorded Refreshes (the curvature's Needs AO among their grades) were
+    # made with one layout shared by every layer: this suite runs under that rule; tests/test_layer_layouts.py tests a
+    # layout per layer (the suites importing this module run the new rule)
+    core.LAYER_LAYOUTS = False
 WORK = REPO_ROOT / 'tests' / '_work' / 'ao_bake_suite'
 BLEND = WORK / 'suite.blend'
 FOLDER = WORK / 'suite.bake'

@@ -782,9 +782,14 @@ def _test_source_grades():
     for k, v in keep.items():
         setattr(s, k, v)
     bpy.data.objects['C'].fss_ao_bake.lo_flatten = 'DEFAULT'
-    s.lo_density = '2'  # the LO master's layout: a new LO layout is wanted
-    density = grades()['C_lo']
-    assert density == dict(lo='SETTINGS', gi='SETTINGS'), density
+    # the LO master's layout: a new LO layout is wanted; bake panel decision 62 (hand-off 7): LO's own layout settings
+    # changed make it Layout Changed (not stale), as the AO's do
+    s.lo_density = '2'
+    lo_g = grades()['C_lo']
+    panel = sys.modules['fss_blender_tools.ao_bake_panel']
+    density = {k: panel.layer_state(item('C'), k) for k in ('LO', 'GI')}
+    assert lo_g == dict(lo='UP_TO_DATE', gi='UP_TO_DATE') and density == dict(LO='LAYOUT', GI='LAYOUT'), (lo_g,
+                                                                                                         density)
     s.lo_density = '1'
     me = bpy.data.objects['C'].data
     bm = bmesh.new()
@@ -794,11 +799,12 @@ def _test_source_grades():
     bm.to_mesh(me)
     bm.free()
     mesh = grades()
-    assert mesh['C_curv'] == 'NEEDS_AO' and set(mesh['C_lo'].values()) == {'MESH'}, mesh
+    # decision 62: the curvature in its own layout, graded by its own mesh (no AO master needed)
+    assert mesh['C_curv'] == 'MESH' and set(mesh['C_lo'].values()) == {'MESH'}, mesh
     RESULTS['source_grades'] = dict(before=before, changed=changed, density=density, mesh=mesh)
     print(f'PASS: test_source_grades (from a texture: curvature, LO, GI and AO up to date after Curvature Width, LO '
           f'Samples, Bounces, Flatten LO, Max Distance and Denoise changed; the baked curvature {changed["E_curv"]}; '
-          f'LO Density: {density["lo"]}; a face deleted: curvature {mesh["C_curv"]}, LO {mesh["C_lo"]["lo"]})')
+          f'LO Density: {density["LO"]}; a face deleted: curvature {mesh["C_curv"]}, LO {mesh["C_lo"]["lo"]})')
 
 
 WRITE_REFERENCE = HERE / 'data' / 'write_row_reference.json'  # 0.195.0's files (recorded from tests/_work/old_195)
