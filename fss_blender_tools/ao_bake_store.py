@@ -521,8 +521,8 @@ def lo_recorded(entry):
 
 
 def pose_combine(obj, scene):
-    """Decision 116: how the object's poses are combined, 'LIGHTEST' (Most Lit) or 'AVERAGE': its override, else the
-    scene's Pose Combine."""
+    """Decision 116: how the object's poses are combined, 'LIGHTEST' (Most Lit), 'AVERAGE' or (bake panel decision
+    18) 'DARKEST': its override, else the scene's Frame Blending."""
     mode = getattr(getattr(obj, 'fss_ao_bake', None), 'pose_combine', 'DEFAULT') or 'DEFAULT'
     return scene.fss_ao_bake.pose_combine if mode == 'DEFAULT' else mode
 
@@ -1660,8 +1660,9 @@ def refresh(context, relink=True, instances=None, blend_copies=None):
         if frames:
             key['poses'] = frames
             key['posed'] = posed
-            if pose_combine(obj, scene) == 'LIGHTEST':  # decision 116: a key only for Most Lit, so Average's stay
-                key['pose_combine'] = 'LIGHTEST'
+            pc = pose_combine(obj, scene)
+            if pc in ('LIGHTEST', 'DARKEST'):  # decision 116 (bake panel decision 18: Darkest): a key only for
+                key['pose_combine'] = pc  # Most Lit and Darkest, so Average's stay
             elif split:  # decision 49: the poses share the samples
                 key['samples_per_view'] = core.view_samples(samples, len(frames), True)
         return mode, occ, frames, pose_note, posed, key, against, rng

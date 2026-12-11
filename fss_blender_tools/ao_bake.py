@@ -324,7 +324,9 @@ POSE_COMBINES = [  # bake-panel redesign decision 12: Frame Blending
     ('LIGHTEST', 'Most Lit', "Each pixel takes its lightest frame, so a surface that one frame leaves open stays lit; "
      "every frame is baked with all the samples (as many times slower as there are frames)"),
     ('AVERAGE', 'Average', "The frames are averaged, so a shadow only some frames have shows faintly; with Split "
-     "Samples the frames share the samples")]
+     "Samples the frames share the samples"),
+    ('DARKEST', 'Darkest', "Each pixel takes its darkest frame, so a shadow any frame casts stays; every frame is "
+     "baked with all the samples (as many times slower as there are frames)")]  # bake panel decision 18
 POSE_COMBINE_NAMES = {k: n for k, n, _d in POSE_COMBINES}
 
 
@@ -760,7 +762,7 @@ class FSS_AOBakeSettings(bpy.types.PropertyGroup):
                                     "the most lit is kept. 1: the current frame only. Each frame is a whole LO bake of "
                                     "its own, so the bake takes about as many times longer. An object can have its own")
     pose_combine: bpy.props.EnumProperty(name="Frame Blending", default='LIGHTEST', items=POSE_COMBINES,
-                                         description="Decision 116: how the frames of an object with something "
+                                         description="How the frames of an object with something "
                                          "moving against it are combined; an object can have its own")
     # bake-panel redesign hand-off 3a (decision 6): Flatten LO's Default Settings value (Off, as before)
     lo_flatten: bpy.props.EnumProperty(
@@ -1168,7 +1170,7 @@ class FSS_AOObjectSettings(bpy.types.PropertyGroup):
                                          description="How many frames this object's LO is baked in (what moves and "
                                          "blocks light, itself included, placed at each frame)")
     pose_combine: bpy.props.EnumProperty(name="Frame Blending", items=object_pose_combine_items, default=0,
-                                         description="Decision 116: how this object's frames are combined")
+                                         description="How this object's frames are combined")
     # light-occlusion journal decision 35: named AO Occluders beside the Light Occluders
     occluders: bpy.props.EnumProperty(name="AO Occluders", items=object_occluder_items, default=0,
                                       description="What darkens this object's AO")
