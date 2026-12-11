@@ -232,12 +232,36 @@ def rule_unrecorded():
         _RULE_OFF[0] -= 1
 
 
+# The wheel's Refreshes (test_poses, test_move_together) were recorded on a second run of the suite: wheel.bake still
+# held the masters the first run had left (W last baked with Custom occluders, SEAT at one pose, BEND at its current
+# frame), so an object not yet baked in the run had those masters' grades. build_wheel_scene now starts from an empty
+# wheel.bake, so every run is a first run (bake panel journal Session 36): the object's grades are checked
+# to be a fresh folder's, and the recorded ones go into the digest in their place. Everything else of the Refresh (the
+# lists, hashes, gaps) is compared as recorded. {key: {object: ((grade, cm, dn) fresh, (grade, cm, dn) recorded)}}
+_FRESH = ('MISSING', 'NEEDS_AO', 'NEEDS_AO')
+RERUN_GRADES = {
+    'test_poses/01/refresh': {'W': (_FRESH, ('SURROUNDINGS', 'MISSING', 'UP_TO_DATE'))},
+    'test_poses/02/refresh': {'W': (_FRESH, ('SURROUNDINGS', 'MISSING', 'UP_TO_DATE'))},
+    'test_poses/03/refresh': {'W': (_FRESH, ('SURROUNDINGS', 'MISSING', 'UP_TO_DATE'))},
+    'test_poses/12/refresh': {'BEND': (_FRESH, ('UP_TO_DATE', 'MISSING', 'UP_TO_DATE'))},
+    'test_poses/13/refresh': {'BEND': (_FRESH, ('UP_TO_DATE', 'MISSING', 'UP_TO_DATE'))},
+    'test_move_together/01/refresh': {'SEAT': (_FRESH, ('SURROUNDINGS', 'MISSING', 'UP_TO_DATE'))},
+    'test_move_together/02/refresh': {'SEAT': (_FRESH, ('UP_TO_DATE', 'MISSING', 'UP_TO_DATE'))},
+    'test_move_together/03/refresh': {'SEAT': (_FRESH, ('UP_TO_DATE', 'MISSING', 'UP_TO_DATE'))},
+}
+
+
 def _checked_refresh(context, relink=True, instances=None):
     st = _store_refresh(context, relink, instances)
     if _RULE_OFF[0]:
         return st
     exact, gaps = state_values(st)
-    RULE.check(_rule_key('refresh'), rule_digest(exact), gaps, exact)
+    key = _rule_key('refresh')
+    for name, (fresh, recorded) in RERUN_GRADES.get(key, {}).items():
+        row = exact['items'][st['by_object'][name]]  # state_values' own list: the state is left as it is
+        assert tuple(row[2:5]) == fresh, (key, name, row[2:5], 'a fresh wheel.bake gives', fresh)
+        row[2:5] = list(recorded)
+    RULE.check(key, rule_digest(exact), gaps, exact)
     return st
 
 
@@ -2878,7 +2902,9 @@ def build_wheel_scene():
     """HUB (an empty) turns about X from 0 to 315 degrees over frames 0 to 100 (linear), so 8 poses are 45 degrees
     apart over a full turn; the wheel W (a cylinder about X, radius 3 cm) is its child, centred at the origin, half of
     it inside SLAB (a static box below z = 0); PEG, a small box also a child of HUB, sits on W's +X face at 90 degrees.
-    The current frame is 37."""
+    The current frame is 37. The bake folder wheel.bake starts empty: what an earlier run left there would grade the
+    objects before their first bake (see RERUN_GRADES)."""
+    shutil.rmtree(WORK / 'wheel.bake', ignore_errors=True)
     for obj in list(bpy.data.objects):
         bpy.data.objects.remove(obj)
     scene = bpy.context.scene
@@ -3087,6 +3113,7 @@ def test_poses():
           f"{rb['note']})")
 
 
+@old_mesh_rule  # bake decision 117: its fifth Refresh (BEND bent at another frame) was recorded as MESH
 def test_move_together():
     """Decision 59, in the wheel's file: SEAT (a plane) and FRAME (a cube on it) slide together, each keyed on its own
     (no shared parent: only the sampled frames tell), 5 cm above FLOOR (static). FRAME shades SEAT as placed (moves
@@ -5920,7 +5947,11 @@ def test_preview_stored():
         me.uv_layers['UVMap'].data.foreach_get('uv', uv)
         assert me.name_full in preview._print_cache
         uv[0::2] += 0.03
-        me.uv_layers['UVMap'].data.foreach_set('uv', uv)
+        # both maps: the Cycles bake below writes through the active map (UVMap) and, since light-occlusion journal
+        # decision 72, the preview is read through the render map (TexUV, ch_plane's copy of UVMap); moved in one map
+        # only, the two would show K1's texture 15 px apart
+        for name in ('UVMap', 'TexUV'):
+            me.uv_layers[name].data.foreach_set('uv', uv)
         me.update()
         bpy.context.view_layer.update()
         assert me.name_full not in preview._print_cache, 'the fingerprint kept after the mesh changed'
