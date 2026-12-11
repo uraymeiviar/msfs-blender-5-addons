@@ -3014,6 +3014,37 @@ def test_layers(rng, folder):
             nb = nat.normal_write(path, v, effort=effort, threads=12)
             assert nat.normal_read(path, threads=12).tobytes() == v.tobytes(), (W, H, kind, effort)
         written.append((W, H, kind, nb))
+    # the master's file written in tiles (review of hand-off 7: fss_ao_normal_write_tiles) from a mapped page file:
+    # streamed, the same pixels as fss_ao_normal_write; libjxl's chunked input alone, its bytes; every thread count
+    tiles_w = []
+    for H, W in ((257, 300), (7, 1030), (2100, 2300)):
+        page = os.path.join(folder, f't_{W}x{H}.page')
+        v = np.memmap(page, np.float32, 'w+', shape=(H, W, 3))
+        gy, gx = np.mgrid[0:H, 0:W] / 37.0
+        a_ = np.stack([0.4 * np.sin(gx), -0.3 * np.cos(1.3 * gy), np.ones_like(gx)], -1)
+        v[:] = a_ / np.linalg.norm(a_, axis=2, keepdims=True)
+        v[: max(1, H // 10)] = 0.0
+        ref = os.path.join(folder, f't_{W}x{H}.whole.jxl')
+        n_whole = nat.normal_write(ref, np.array(v), threads=12)
+        whole_bytes = open(ref, 'rb').read()
+        for t in threads_all:
+            got_st = {}
+            for stream in (True, False):
+                path = os.path.join(folder, f't_{W}x{H}.{int(stream)}.{t}.jxl')
+                st = got_st.setdefault(stream, {})
+                nb = nat.normal_write_tiles(path, v, threads=t, stats=st, stream=stream)
+                assert nb == os.path.getsize(path), (W, H, t, stream)
+                assert nat.normal_read(path, threads=12).tobytes() == np.asarray(v).tobytes(), (W, H, t, stream)
+                if not stream:
+                    assert open(path, 'rb').read() == whole_bytes, ('chunked input: the same bytes', W, H, t)
+                assert st['regions'] >= 1 and st['most_held'] <= W * H * 12, st
+                if stream:
+                    n_stream = nb
+                os.remove(path)
+            tiles_w.append((W, H, t, n_whole, n_stream, got_st[True]['regions'], got_st[True]['most_held']))
+        del v
+        os.remove(page)
+        os.remove(ref)
     # the Normal master paged
     sizes = []
     for H, W in ((257, 300), (7, 1030), (520, 600)):
@@ -3151,7 +3182,9 @@ def test_layers(rng, folder):
     diffs['whole'] = int((nat.source_blend(old, val, every, 'MULTIPLY', 0.0, False) != want).sum())
     assert all(v == 0 for v in diffs.values()), diffs
     print(f'PASS: test_layers (normal masters written and read back at efforts 1, 4, 7, 9: {written} (W, H, kind, '
-          f'bytes at 9); paged Normal masters {sizes} bit for bit the whole read at {threads_all} threads, '
+          f'bytes at 9); written in tiles from a page file {tiles_w} (W, H, threads, bytes whole, bytes streamed, '
+          f'regions, most bytes held): streamed the same pixels, chunked input alone the same bytes; '
+          f'paged Normal masters {sizes} bit for bit the whole read at {threads_all} threads, '
           f'From Master paged = whole in tangent and object space; resample {res}; Multiply byte for byte the numpy '
           f'rows on {old.size} texels x {len(diffs)} cases)')
 

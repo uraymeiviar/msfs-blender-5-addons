@@ -289,6 +289,8 @@ def load():
                                               i64]),
             'fss_ao_normal_read': (c_int32, [c_wchar_p, c_wchar_p, POINTER(c_int64), POINTER(c_int64), p, i64, i64,
                                              c_char_p, i64]),
+            'fss_ao_normal_write_tiles': (c_int32, [c_wchar_p, c_wchar_p, i64, i64, p, i64, i64, i64,
+                                                    POINTER(c_int64), POINTER(c_int64), c_char_p, i64]),  # iface 18
             'fss_ao_normal_apply': (c_int32, [POINTER(NormalTargetStruct), p, i64, i64, p]),
             'fss_ao_dither': (c_int32, [p, i64, i64, i64, p, i64, i64, p]),
             'fss_ao_dither_model': (c_int32, [p, p, i64, i64, i64, i64, p, i64, i64, p]),
@@ -1640,6 +1642,28 @@ def normal_write(path, rgb, effort=NORMAL_EFFORT, threads=None):
                                  byref(n), msg, MESSAGE_BYTES)
     if rc != 0:
         raise CopyError(f"normal_write: {msg.value.decode('utf-8', 'replace') or ERRORS.get(rc, rc)}")
+    return int(n.value)
+
+
+def normal_write_tiles(path, rgb, effort=NORMAL_EFFORT, threads=None, stats=None, stream=True):
+    """Interface 18 (bake panel journal Session 30): fss_ao_normal_write_tiles: rgb (H, W, 3) float32, row 0 the
+    bottom, any C-contiguous array (a numpy.memmap of a page file: it is read a rectangle at a time), written in
+    libjxl's groups with its output streamed to path. Returns the file's bytes; stats (a dict) gets regions and
+    most_held (bytes of the rectangles held at once)."""
+    dll = loaded()
+    if not (isinstance(rgb, np.ndarray) and rgb.dtype == np.float32 and rgb.ndim == 3 and rgb.shape[2] == 3
+            and rgb.flags['C_CONTIGUOUS']):
+        raise ValueError('normal_write_tiles: rgb (H, W, 3) float32, C-contiguous')
+    H, W = rgb.shape[:2]
+    msg = ctypes.create_string_buffer(MESSAGE_BYTES)
+    n = c_int64(0)
+    st = (c_int64 * 2)()
+    rc = dll.fss_ao_normal_write_tiles(_jxl().LIB_DIR, str(path), W, H, _addr(rgb), int(effort), threads_of(threads),
+                                       1 if stream else 0, byref(n), st, msg, MESSAGE_BYTES)
+    if rc != 0:
+        raise CopyError(f"normal_write_tiles: {msg.value.decode('utf-8', 'replace') or ERRORS.get(rc, rc)}")
+    if stats is not None:
+        stats.update(regions=int(st[0]), most_held=int(st[1]))
     return int(n.value)
 
 

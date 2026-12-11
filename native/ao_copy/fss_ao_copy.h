@@ -675,6 +675,17 @@ FSS_AO_COPY_API int32_t fss_ao_normal_write(const wchar_t *jxl_dir, const wchar_
                                             const float *rgb, int64_t effort, int64_t threads, int64_t *bytes,
                                             char *message, int64_t message_size);
 
+/* Interface 18: the master's file written in tiles: libjxl's chunked input asks for rectangles, each copied from
+ * rgb (H, W, 3) float32, row 0 the bottom, any memory (a mapped file), into a buffer of its own; the settings of
+ * fss_ao_normal_write. stream 1: libjxl's buffering 2 with its output written to path as it comes (seek-based):
+ * memory of a few groups, the same pixels as fss_ao_normal_write but not the same bytes (its groups' table differs);
+ * stream 0: the chunked input only, the same bytes as fss_ao_normal_write, libjxl holding the frame's channels whole.
+ * *bytes: the file's size; stats[0] the rectangles asked for, stats[1] the most bytes of them held at once. */
+FSS_AO_COPY_API int32_t fss_ao_normal_write_tiles(const wchar_t *jxl_dir, const wchar_t *path, int64_t W, int64_t H,
+                                                  const float *rgb, int64_t effort, int64_t threads, int64_t stream,
+                                                  int64_t *bytes, int64_t *stats, char *message,
+                                                  int64_t message_size);
+
 /* The master's file read: *W, *H its size; rgb (H, W, 3) float32, row 0 the bottom, when capacity (floats) holds it,
  * else FSS_AO_COPY_E_SPACE with *W and *H set (nothing decoded). FSS_AO_COPY_E_FORMAT: not a float32 RGB JPEG XL. */
 FSS_AO_COPY_API int32_t fss_ao_normal_read(const wchar_t *jxl_dir, const wchar_t *path, int64_t *W, int64_t *H,
