@@ -2987,7 +2987,8 @@ def _layout_master(muv, W, H, image=None):
 
 
 def test_layers(rng, folder):
-    """Bake panel journal hand-off 7 (interface version 18): fss_ao_normal_open (the Normal master decoded into a page
+    """Bake panel journal hand-off 7 (interface version 18): fss_ao_normal_write on normals its predictors refused
+    before (read back bit for bit at every effort); fss_ao_normal_open (the Normal master decoded into a page
     file of tiles: every texel the whole read's, bit for bit; From Master through the page file the same pixels as
     through the whole master, at 1, 12 and os.cpu_count() threads); fss_ao_resample (a master's values in another
     layout of the same triangles: the same layout gives the source's values at every filled texel, a layout scaled by
@@ -2995,6 +2996,24 @@ def test_layers(rng, folder):
     most; the same bytes at every thread count); the decision 89 Multiply of the runner through fss_ao_source_blend:
     byte for byte the numpy rows of 0.195.0 (the AO and its product, the colours in linear), on random rows."""
     threads_all = (1, 12, os.cpu_count() or 2)
+    # the normal master's file (interface 18): images libjxl's default predictors refused (encoder error 1; smooth and
+    # random normals of both signs, no texel 0), every effort, read back bit for bit
+    written = []
+    for H, W, kind in ((256, 256, 'smooth'), (520, 600, 'smooth'), (520, 600, 'random'), (1024, 1024, 'smooth'),
+                       (683, 97, 'signs')):
+        if kind == 'smooth':
+            gy, gx = np.mgrid[0:H, 0:W] / 37.0
+            v = np.stack([0.4 * np.sin(gx), 0.3 * np.cos(1.3 * gy), np.ones_like(gx)], -1)
+        elif kind == 'random':
+            v = rng.normal(size=(H, W, 3))
+        else:
+            v = np.sign(rng.normal(size=(H, W, 3)))
+        v = (v / np.linalg.norm(v, axis=2, keepdims=True)).astype(np.float32)
+        path = os.path.join(folder, f'w_{W}x{H}.normal.jxl')
+        for effort in (1, 4, 7, 9):
+            nb = nat.normal_write(path, v, effort=effort, threads=12)
+            assert nat.normal_read(path, threads=12).tobytes() == v.tobytes(), (W, H, kind, effort)
+        written.append((W, H, kind, nb))
     # the Normal master paged
     sizes = []
     for H, W in ((257, 300), (7, 1030), (520, 600)):
@@ -3029,12 +3048,9 @@ def test_layers(rng, folder):
     T = len(muv)
     cn = rng.normal(size=(T, 3, 3)) + (0, 0, 3)
     cn /= np.linalg.norm(cn, axis=2, keepdims=True)
-    # a smooth field with a tenth of its rows 0 (texels outside the map): fss_ao_normal_write (hand-off 6) refuses
-    # many float images without such rows (JxlEncoderProcessOutput, encoder error 1; Session 30 found it)
     gy, gx = np.mgrid[0:H, 0:W] / 37.0
     master = np.stack([0.4 * np.sin(gx), 0.3 * np.cos(1.3 * gy), np.ones_like(gx)], -1).astype(np.float32)
     master /= np.linalg.norm(master, axis=2, keepdims=True)
-    master[: H // 10] = 0.0
     path = os.path.join(folder, 'grid.normal.jxl')
     nat.normal_write(path, master, threads=12)
     uv = muv / [W, H] * 0.9 + 0.05
@@ -3134,7 +3150,8 @@ def test_layers(rng, folder):
     want = core.quantize16(old / 65535.0 * (val / 65535.0))
     diffs['whole'] = int((nat.source_blend(old, val, every, 'MULTIPLY', 0.0, False) != want).sum())
     assert all(v == 0 for v in diffs.values()), diffs
-    print(f'PASS: test_layers (paged Normal masters {sizes} bit for bit the whole read at {threads_all} threads, '
+    print(f'PASS: test_layers (normal masters written and read back at efforts 1, 4, 7, 9: {written} (W, H, kind, '
+          f'bytes at 9); paged Normal masters {sizes} bit for bit the whole read at {threads_all} threads, '
           f'From Master paged = whole in tangent and object space; resample {res}; Multiply byte for byte the numpy '
           f'rows on {old.size} texels x {len(diffs)} cases)')
 
@@ -3184,6 +3201,7 @@ if __name__ == '__main__':
         if only == ['normal']:  # bake panel journal hand-off 6 alone: -- only=normal
             test_normal(rng_of('normal'), folder)
             print(f'NORMAL TESTS PASSED ({time.time() - t0:.1f} s)')
+            sys.exit(0)
         if only == ['layers']:  # bake panel journal hand-off 7 alone: -- only=layers
             test_layers(rng_of('layers'), folder)
             print(f'LAYERS TESTS PASSED ({time.time() - t0:.1f} s)')

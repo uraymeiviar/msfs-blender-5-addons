@@ -224,7 +224,13 @@ const int JXL_ENC_SUCCESS = 0, JXL_ENC_NEED_MORE_OUTPUT = 2;
 const int JXL_DEC_SUCCESS = 0, JXL_DEC_ERROR = 1, JXL_DEC_NEED_MORE_INPUT = 2, JXL_DEC_NEED_IMAGE_OUT_BUFFER = 5;
 const int JXL_DEC_BASIC_INFO = 0x40, JXL_DEC_FULL_IMAGE = 0x1000;
 const int JXL_TYPE_FLOAT = 0, JXL_LITTLE_ENDIAN = 1;
-const int JXL_ENC_FRAME_SETTING_EFFORT = 0;
+const int JXL_ENC_FRAME_SETTING_EFFORT = 0, JXL_ENC_FRAME_SETTING_MODULAR_PREDICTOR = 27;
+// libjxl 0.12's lossless float32 encoder fails (JxlEncoderProcessOutput, encoder error 1) on many images of negative
+// and positive values: its default predictors (gradient, weighted: sums of three neighbours' bit patterns) overflow
+// int32 on float bits up to 0x3F800000. Select (4) predicts from one neighbour; effort 1 to 3 ignore the predictor
+// option and fail too, so the effort is at least 4 (bake panel journal Session 30: 0 failures of 100 images at efforts
+// 4 to 8, every effort-7 file of the default failing)
+const int NORMAL_PREDICTOR = 4, NORMAL_MIN_EFFORT = 4;
 
 struct JxlPixelFormat {
     uint32_t num_channels;
@@ -680,7 +686,11 @@ FSS_AO_COPY_API int32_t fss_ao_normal_write(const wchar_t *jxl_dir, const wchar_
             }
             void *fs = L.EncoderFrameSettingsCreate(enc, nullptr);
             if (!fs || L.EncoderSetFrameLossless(fs, 1) != JXL_ENC_SUCCESS ||
-                L.EncoderFrameSettingsSetOption(fs, JXL_ENC_FRAME_SETTING_EFFORT, effort) != JXL_ENC_SUCCESS) {
+                L.EncoderFrameSettingsSetOption(fs, JXL_ENC_FRAME_SETTING_EFFORT,
+                                                effort < NORMAL_MIN_EFFORT ? NORMAL_MIN_EFFORT : effort) !=
+                    JXL_ENC_SUCCESS ||
+                L.EncoderFrameSettingsSetOption(fs, JXL_ENC_FRAME_SETTING_MODULAR_PREDICTOR, NORMAL_PREDICTOR) !=
+                    JXL_ENC_SUCCESS) {
                 fail("the frame settings");
                 break;
             }

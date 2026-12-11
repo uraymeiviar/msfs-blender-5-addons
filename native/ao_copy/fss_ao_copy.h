@@ -668,7 +668,8 @@ FSS_AO_COPY_API int32_t fss_ao_normal_grow(const int32_t *codes, int64_t W, int6
                                            int64_t steps, int64_t threads, int64_t *counts);
 
 /* The master's file: rgb (H, W, 3) float32, row 0 the bottom, as a lossless JPEG XL (32-bit float samples, 3 colour
- * channels, linear, libjxl's effort 1 to 10, its thread runner with `threads` threads; 1: none), written to path
+ * channels, linear, libjxl's effort 1 to 10 (at least 4; interface 18: the Select predictor, as libjxl's default ones
+ * fail on many normals), its thread runner with `threads` threads; 1: none), written to path
  * (replaced). *bytes: the file's size. FSS_AO_COPY_E_LIBRARY: libjxl not loaded from jxl_dir. */
 FSS_AO_COPY_API int32_t fss_ao_normal_write(const wchar_t *jxl_dir, const wchar_t *path, int64_t W, int64_t H,
                                             const float *rgb, int64_t effort, int64_t threads, int64_t *bytes,
