@@ -7140,6 +7140,8 @@ def test_touch_apply():
 
 if __name__ == '__main__' and '--' in sys.argv and any(a.startswith('only=') for a in sys.argv):
     # a quicker run of single tests that build their own scene: -- only=test_poses
+    # test_pose_combine bakes a mover in 8 poses: not in the full run (bake panel journal decision 56), run by
+    # tests/multi_pose_bakes.py
     t0 = time.time()
     for name in next(a for a in sys.argv if a.startswith('only='))[5:].split(','):
         globals()[name]()
@@ -7197,7 +7199,6 @@ elif __name__ == '__main__':
     test_poses()  # last: it replaces the scene with the wheel's
     test_move_together()  # in the wheel's scene
     test_muted_animation()  # light-occlusion journal decision 17, in the wheel's scene
-    test_pose_combine()  # decision 116, in a new wheel scene
     test_material_channels()  # decisions 79 to 83, in a scene of its own
     test_layout_kept()  # decision 114, in the channel scene built again
     test_cycles_output()  # a second Material Output for Cycles, in the channel scene built again

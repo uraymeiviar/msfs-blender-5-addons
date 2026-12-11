@@ -2161,8 +2161,10 @@ def test_blend_run():
     print(f"PASS: test_blend_run ({time.time() - t0:.1f} s; {FOUND['19']})")
 
 
-TESTS = ('test_calibration', 'test_box', 'test_colour', 'test_left_out', 'test_own_blockers', 'test_copies_poses',
-         'test_staleness', 'test_preview', 'test_flatten', 'test_loss_scale', 'test_preview_kept', 'test_fallback',
+# test_copies_poses bakes a mover in 5 frames: not in the full run (bake panel journal decision 56), run by
+# tests/multi_pose_bakes.py (-- only=test_copies_poses)
+TESTS = ('test_calibration', 'test_box', 'test_colour', 'test_left_out', 'test_own_blockers', 'test_staleness',
+         'test_preview', 'test_flatten', 'test_loss_scale', 'test_preview_kept', 'test_fallback',
          'test_apply_occlusion', 'test_bake_keeps_copies', 'test_preview_memory', 'test_lo_poses', 'test_new_layout',
          'test_blend_run')
 
