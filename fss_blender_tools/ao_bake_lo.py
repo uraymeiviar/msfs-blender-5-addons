@@ -42,7 +42,7 @@ REC709 = np.array([0.2126, 0.7152, 0.0722], np.float64)
 GREY_NODE = 'FSS_LO_GREY'  # the Value node that switches a surface to the grey (Bounce Surfaces Grey)
 NO_DENOISE = bool(os.environ.get('FSS_LO_BAKE_NO_DENOISE'))  # tests: the raw light split without the denoise
 KEEP_RAW = bool(os.environ.get('FSS_LO_BAKE_KEEP_RAW'))  # tests: the raw light kept beside the images
-DUMP = os.environ.get('FSS_LO_BAKE_DUMP') or ''  # tests: each view's tile values saved into this folder (.npz)
+DUMP = os.environ.get('FSS_LO_BAKE_DUMP') or ''  # tests: each view's tile values and inputs saved here (dump_inputs)
 KILL_BAKER = bool(os.environ.get('FSS_LO_BAKE_TEST_KILL_BAKER'))  # tests: FSS OptiX ends once a master's target is in
 # measurements: a portal emits on its front only, black behind (the prototype's portal, not P15)
 PORTAL_FRONT = bool(os.environ.get('FSS_LO_BAKE_PORTAL_FRONT'))
@@ -549,6 +549,26 @@ def bake_rgb(piece, img, px, seed, source, samples):
     return px.reshape(h, w, 4)[:, :, :3].copy()
 
 
+def dump_inputs(name, pcs, view):
+    """FSS_LO_BAKE_DUMP (tests, review of hand-off 7): what a view's Cycles calls are given, saved beside its values:
+    each piece's arrays and placement (<name>.pc<part>.npz) and every object of the LO scene (<name>.scene.json: its
+    name, whether it renders, its matrix and a hash of its vertices), so two bakes' inputs compare bit for bit."""
+    import hashlib
+    import json
+    for part, pc in enumerate(pcs):
+        if pc is not None:
+            np.savez(os.path.join(DUMP, f"{name}.pc{part}.npz"), *[np.asarray(a) for a in pc],
+                     mat=np.array(view['mat']))
+    objs = []
+    for o in S['scene'].objects:
+        co = np.empty(len(o.data.vertices) * 3, np.float32)
+        o.data.vertices.foreach_get('co', co)
+        objs.append(dict(name=o.name, render=not o.hide_render, matrix=[list(r) for r in o.matrix_world],
+                         vertices=hashlib.sha256(co.tobytes()).hexdigest()))
+    with open(os.path.join(DUMP, f"{name}.scene.json"), 'w', encoding='utf-8') as f:
+        json.dump(objs, f)
+
+
 def make_piece(name, positions, normals, uv, matrix):
     n = len(positions)
     me = R.build_mesh(name, positions.reshape(-1, 3), np.arange(n * 3).reshape(-1, 3), normals, uv)
@@ -922,6 +942,7 @@ def lo_item(item):
                     if g_:
                         np.savez(os.path.join(DUMP, f"{key}.t{i}.v{v}.p{part}.npz"),
                                  **{k_: v_ for k_, v_ in g_.items()})
+                dump_inputs(f"{key}.t{i}.v{v}", pcs, view)
             for part, g_ in enumerate(got):
                 if not g_:
                     continue

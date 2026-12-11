@@ -25,6 +25,12 @@ Finish lines of the hand-off checked here:
    writing; General draws no layout setting;
 Session 29: test_normal_paged: From Master of a Normal master larger than one tile (256 px) gives the same file paged
    as read whole; the paged read's peak memory against the whole read's (measured, reported).
+Review of hand-off 7 (Session 30): test_normal_write_paged: To Master of a Normal master larger than one tile, paged
+   and written in libjxl's groups, against the whole path before it: the same pixels bit for bit (the same bytes with
+   libjxl's chunked input alone); each one's peak private bytes measured in the second Blender, reported;
+   test_same_results (finish lines 2 and 6): every master and output byte for byte under both rules, and the LO
+   bake's inputs (its pieces and its scene, ao_bake_lo.dump_inputs) byte for byte; the LO and GI values within the
+   spread Cycles gives this scene bake to bake (0.197.0 too).
 
     C:\\Users\\uray\\.claude\\tools\\cpucap\\cpucap.exe 50 G:\\e-jets-e2\\tools\\blender\\blender.exe -b
         --factory-startup --python tests\\test_layer_layouts.py [-- only=test_independent] [-- keep_going=1]
@@ -32,6 +38,7 @@ Session 29: test_normal_paged: From Master of a Normal master larger than one ti
 import hashlib
 import json
 import math
+import os
 import shutil
 import sys
 import time
@@ -451,6 +458,60 @@ def test_normal_paged():
     print(f'PASS: test_normal_paged ({time.time() - t0:.1f} s)')
 
 
+NORMAL_WRITES = ('WHOLE', 'CHUNKED', 'TILES')  # ao_bake_normal: the path before it, paged with libjxl's chunked
+# input alone, paged and streamed (the default)
+
+
+def test_normal_write_paged():
+    """Review of hand-off 7: To Master of a Normal master larger than one tile (tiles of 1024 px), paged (its map, its
+    values and its file in page files; written in libjxl's groups) against the whole path before it: the same image
+    bit for bit; the same bytes with libjxl's chunked input alone; the private bytes each held at its peak (measured
+    in the second Blender, reported)."""
+    t0 = time.time()
+    if 'independent' not in RESULTS:
+        test_independent()
+    sh = bpy.data.objects['LA'].data.fss_ao_shared
+    sh.v_normal_density_px_cm_mode = 'MANUAL'
+    sh.v_normal_density_px_cm = 240.0
+    tb.refresh()
+    sa = stem_of('LA')
+    path = Path(core.normal_path(str(FOLDER), sa))
+    runs = {}
+    try:
+        store.TEST_JOB.update(tile_px=1024, test_normal_write='TILES')
+        run_tab(['LA'], 'NORMAL', 'TO')  # the layout made first: every measured run keeps it
+        for how in NORMAL_WRITES:
+            store.TEST_JOB['test_normal_write'] = how
+            run_tab(['LA'], 'NORMAL', 'TO')
+            keep = WORK / f'normal_write_{how}.jxl'
+            shutil.copyfile(path, keep)
+            e = entry('LA')['normal']
+            runs[how] = dict(bytes=keep.stat().st_size, sha=hashlib.sha256(keep.read_bytes()).hexdigest()[:16],
+                             memory=e['memory'])
+    finally:
+        store.TEST_JOB.clear()
+        sh.v_normal_density_px_cm_mode = 'DEFAULT'
+    nat = core.native_copy()
+    whole = nat.normal_read(str(WORK / 'normal_write_WHOLE.jxl'), threads=12)
+    same = {}
+    for how in NORMAL_WRITES[1:]:
+        got = nat.normal_read(str(WORK / f'normal_write_{how}.jxl'), threads=12)
+        same[how] = dict(pixels=got.shape == whole.shape and got.tobytes() == whole.tobytes(),
+                         bytes=runs[how]['sha'] == runs['WHOLE']['sha'])
+    pages = sorted(p.name for p in FOLDER.glob('*.page'))
+    e = entry('LA')['normal']
+    res = dict(size=(e['W'], e['H']), master_mb=round(e['W'] * e['H'] * 12 / 2 ** 20, 1),
+               tiles=runs['TILES']['memory'].get('tiles'), runs=runs, same=same, pages_left=pages)
+    print(f'  {res}')
+    for p in WORK.glob('normal_write_*.jxl'):
+        p.unlink()
+    assert res['tiles'] and res['tiles'] > 1, res
+    assert all(v['pixels'] for v in same.values()) and same['CHUNKED']['bytes'] and not pages, res
+    assert runs['TILES']['memory']['paged'] and not runs['WHOLE']['memory']['paged'], res
+    RESULTS['normal_write_paged'] = res
+    print(f'PASS: test_normal_write_paged ({time.time() - t0:.1f} s)')
+
+
 # ---------------------------------------------------------------------------------------------------------------------
 # Finish line 3: migration
 # ---------------------------------------------------------------------------------------------------------------------
@@ -613,14 +674,33 @@ def _vc_run():
 
 def _lo_run(rule):
     """The AO and LO and GI of the suite's scene at Default Settings (LO at the density 0.197.0 gives it: the AO's
-    over LO Density 4), then From Master of the AO: {file: sha256} of the AO masters, the LO layouts' arrays and the
-    AO's From Master; the bake folder copied to same_lo_<rule> (the LO values compared there: an LO bake is not the
-    same bytes twice, Session 30)."""
+    over LO Density 4), then From Master of the AO: {file: sha256} of the AO masters, the LO layouts' arrays, what the
+    LO bake's Cycles calls are given (ao_bake_lo.dump_inputs: every piece's arrays and the LO scene's objects) and the
+    AO's From Master; the bake folder copied to same_lo_<rule> (the LO values compared there: Cycles does not bake
+    this scene to the same bytes twice, 0.197.0 neither; Session 30, review fixes)."""
+    out = {}
     build(layouts=False, name='same_lo')
     run_tab(['LA', 'LB'], 'AO', 'BAKE')
-    run_tab(['LA', 'LB'], 'LO', 'BAKE')
-    out = {f'master/{p.name}': hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(FOLDER.iterdir())
-           if p.is_file() and p.suffix == '.jxl' and '.ao.' in p.name}
+    dump = WORK / f'lo_dump_{int(rule)}'
+    if dump.exists():
+        shutil.rmtree(dump)
+    os.environ['FSS_LO_BAKE_DUMP'] = str(dump)  # the queue's second Blender inherits it
+    try:
+        run_tab(['LA', 'LB'], 'LO', 'BAKE')
+    finally:
+        os.environ.pop('FSS_LO_BAKE_DUMP', None)
+    inputs = sorted(p for p in dump.iterdir() if '.pc' in p.name or p.name.endswith('.scene.json'))
+    assert inputs, 'the LO bake\'s inputs dumped'
+    for p in inputs:
+        if p.suffix == '.npz':
+            with np.load(p) as z:
+                for k in z.files:
+                    out[f'lo_input/{p.name}/{k}'] = hashlib.sha256(np.ascontiguousarray(z[k]).tobytes()).hexdigest()
+        else:
+            out[f'lo_input/{p.name}'] = hashlib.sha256(p.read_bytes()).hexdigest()
+    shutil.rmtree(dump)
+    out.update({f'master/{p.name}': hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(FOLDER.iterdir())
+                if p.is_file() and p.suffix == '.jxl' and '.ao.' in p.name})
     for name in ('LA', 'LB'):
         mp, npz = core.layout_paths(str(FOLDER), stem_of(name), 'lo')
         with np.load(npz) as z:
@@ -669,20 +749,24 @@ def test_same_results():
     lo_values = _lo_values()
     res = dict(files=len(new), guide_only=guide_only, masters=sum(k.startswith('master/') for k in old),
                outputs=sum(k.split('/')[0] in ('AO', 'ALBEDO', 'ROUGH', 'lo:AO') for k in old),
-               lo_scene=sum(k.startswith('lo:') for k in old), differ=differ, missing=missing,
+               lo_scene=sum(k.startswith('lo:') for k in old),
+               lo_inputs=sum(k.startswith('lo:lo_input/') for k in old), differ=differ, missing=missing,
                multiply=sorted(k for k in old if k.startswith('master/') and ('_vc' in k or 'albedo' in k
                                                                                or 'rough' in k)),
                lo_values=lo_values)
     print(f'  {res}')
-    assert old and not differ and not any(missing.values()), res
-    # an LO bake twice under one rule differed by up to 9 steps on 2.5 % of the texels (Session 30): the values
-    # within that noise, the layouts above byte for byte
+    assert old and not differ and not any(missing.values()) and res['lo_inputs'], res
+    # the LO bake's inputs above byte for byte under both rules; its LO and GI masters not: Cycles bakes this scene
+    # to one of several results (raw values 1 or 2 float steps apart, at about 3 % of the texels, on 1 thread too),
+    # 0.197.0 as well, 3 different results in 7 bakes, up to 9 steps apart after the denoise (Session 30, review
+    # fixes): the values within that spread
     assert all(v[0] <= 16 for v in lo_values.values()), lo_values
     RESULTS['same'] = res
     print(f'PASS: test_same_results ({time.time() - t0:.1f} s)')
 
 
-TESTS = (test_independent, test_guide, test_normal_paged, test_draw, test_migration, test_same_results)
+TESTS = (test_independent, test_guide, test_normal_paged, test_normal_write_paged, test_draw, test_migration,
+         test_same_results)
 
 
 def main():
