@@ -32,6 +32,12 @@ not loaded): the AO Bake panel shows it, its operators refuse, and the bake's ru
   target's AO and LO per texel by one of the Preview's two formulas (B x AO + (1 - B) x LO*M, AO x (B + (1 - B) x
   LO*M), M = min(1, Level x (LO / Pivot) ^ Contrast)), the Preview nodes' arithmetic in float64 on the 16-bit values,
   rows split over the threads; texels without an LO value keep the AO.
+- To Master from a source (interface version 15, bake panel journal hand-off 3c): Texture() holds a texture file's
+  stored values (the PNG reader's uint16 or Blender's float32 pixels), Source() a layer's source (a Custom value, a
+  vertex colour's or a UV map's corners, its textures); source_window() writes a window's texels of a master from its
+  sources (the barycentric weights, the skirt's through its source triangle, the corners interpolated, the bilinear
+  read with Repeat, the component picked, the sRGB encode of a vertex colour, quantized); source_blend() is Blend with
+  Master's four methods (decision 19) on rows of 16-bit values.
 
 Each part gives the same result at any thread count; the tests compare them with the values recorded from the Python
 code they replaced (tests/data/ao_native_reference.json), so the masters already baked stay valid.
@@ -47,7 +53,7 @@ import numpy as np
 
 LIB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'lib', 'ao_copy', 'windows-x64')
 DLL = 'fss_ao_copy.dll'
-VERSION = 14  # the interface this module expects (fss_ao_copy_version)
+VERSION = 15  # the interface this module expects (fss_ao_copy_version)
 CPUS = os.cpu_count() or 2  # the PC's logical processors
 THREADS = max(2, CPUS // 2)  # Threads 0, Auto (apply-native-copy decision 5): half the logical processors, at least 2
 MAX_LEVEL = 64  # sub-samples per pixel axis the DLL takes at most (copy_master's kmax is 16)
@@ -115,6 +121,19 @@ class ComposeLayout(Structure):
                 ('core_uv', c_void_p), ('core_face', c_void_p), ('n_core', c_int64), ('skirt_uv', c_void_p),
                 ('skirt_face', c_void_p), ('n_skirt', c_int64), ('corner', c_void_p), ('n_corner', c_int64),
                 ('runs', c_void_p), ('n_runs', c_int64), ('skirt_island', c_void_p)]
+
+
+class TextureStruct(Structure):
+    """fss_ao_texture: a texture file's stored values, every field 8 bytes."""
+    _fields_ = [('pixels', c_void_p), ('type', c_int64), ('W', c_int64), ('H', c_int64), ('stride', c_int64),
+                ('C', c_int64), ('map', c_int64 * 4), ('divisor', c_double)]
+
+
+class SourceStruct(Structure):
+    """fss_ao_source: a layer's source, every field 8 bytes."""
+    _fields_ = [('kind', c_int64), ('n_out', c_int64), ('comp', c_int64), ('srgb', c_int64), ('value', c_void_p),
+                ('corners', c_void_p), ('D', c_int64), ('n_tris', c_int64), ('tex', c_void_p), ('n_tex', c_int64),
+                ('tex_of', c_void_p)]
 
 
 class MapStats(Structure):
@@ -230,6 +249,10 @@ def load():
             'fss_ao_preview_rgba': (c_int32, [p, i64, p, i64, p]),
             'fss_ao_preview_grey3': (c_int32, [p, i64, i64, p]),
             'fss_ao_preview_owner': (c_int32, [p, i64, c_uint16, c_uint16, c_uint16, i64, p, p, p]),
+            'fss_ao_source_window': (c_int32, [p, i64, i64, i64, i64, i64, p, p, p, p, i64, p, p, p, p, p, i64, p, p,
+                                               p, i64, i64, p]),
+            'fss_ao_source_blend': (c_int32, [p, p, p, i64, i64, c_double, i64, i64, p]),
+            'fss_ao_source_srgb': (c_int32, [p, i64, i64, p]),
         }
         for name, (res, args) in sig.items():
             fn = getattr(dll, name)
@@ -1264,4 +1287,176 @@ def occlusion(ao, lo, no_lo, formula, level, contrast, pivot, base, threads=None
     _check(dll.fss_ao_occlusion(_addr(a), _addr(lo_), None if m is None else _addr(m), W, H,
                                 OCCLUSION_FORMULAS[formula], float(level), float(contrast), float(pivot), float(base),
                                 threads_of(threads), _addr(out)), 'occlusion')
+    return out
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# To Master from a source (interface version 15, bake panel journal hand-off 3c)
+# ---------------------------------------------------------------------------------------------------------------------
+
+BLEND_MODES = {'LIGHTEST': 0, 'DARKEST': 1, 'MULTIPLY': 2, 'AVERAGE': 3}
+
+
+class Texture:
+    """A texture file's stored values for fss_ao_source_window, row 0 the bottom (v = 0): pixels (H, W) or (H, W, C)
+    uint16 as the C++ PNG reader gives them (bits 8 or 16: a value is pixels / 255 or / 65535), or float32 (H, W, S)
+    as Blender gives another format (Non-Color), its components `channels` of the S per texel."""
+
+    def __init__(self, pixels, bits=None, channels=None):
+        px = np.ascontiguousarray(pixels)
+        if px.ndim == 2:
+            px = px[:, :, None]
+        if px.ndim != 3:
+            raise ValueError('Texture: pixels (H, W) or (H, W, C)')
+        H, W, S = px.shape
+        if px.dtype == np.uint16:
+            if bits not in (8, 16):
+                raise ValueError('Texture: uint16 pixels of 8 or 16 bits')
+            kind, div = 0, 65535.0 if bits == 16 else 255.0
+        elif px.dtype == np.float32:
+            kind, div = 1, 1.0
+        else:
+            raise ValueError('Texture: uint16 or float32 pixels')
+        ch = list(range(S)) if channels is None else [int(c) for c in channels]
+        if not 1 <= len(ch) <= 4 or any(c < 0 or c >= S for c in ch):
+            raise ValueError('Texture: 1 to 4 components of the texel')
+        self.pixels, self.C = px, len(ch)
+        self.struct = TextureStruct(_addr(px), kind, W, H, S, len(ch), (c_int64 * 4)(*(ch + [0] * (4 - len(ch)))),
+                                    div)
+
+
+class Source:
+    """A layer's source for fss_ao_source_window (ao_bake_source.Plan): kind 'CONSTANT' (value: n_out values as
+    stored), 'COLOR' (corners (T, 3, D) linear colours; srgb: the RGB sRGB-encoded) or 'TEXTURE' (corners (T, 3, 2)
+    UVs, textures [Texture], tex_of (T,) each triangle's); n_out 1 (comp: 0 to 3, a grey layer's component) or 3
+    (RGB)."""
+
+    KINDS = {'CONSTANT': 0, 'COLOR': 1, 'TEXTURE': 2}
+
+    def __init__(self, kind, n_out, comp=0, srgb=False, value=None, corners=None, textures=(), tex_of=None):
+        self.n_out = int(n_out)
+        self._keep = []
+        val = cor = tof = tex = None
+        D = T = 0
+        if kind == 'CONSTANT':
+            val = np.ascontiguousarray(np.resize(np.asarray(value, np.float64), self.n_out), np.float64)
+        else:
+            cor = np.ascontiguousarray(corners, np.float64)
+            if cor.ndim != 3 or cor.shape[1] != 3:
+                raise ValueError('Source: corners (T, 3, D)')
+            T, D = cor.shape[0], cor.shape[2]
+        if kind == 'TEXTURE':
+            textures = list(textures)
+            tex = (TextureStruct * len(textures))(*[t.struct for t in textures])
+            tof = np.ascontiguousarray(tex_of, np.int64)
+            if tof.shape != (T,):
+                raise ValueError('Source: a texture per triangle')
+            self._keep += textures
+        self._keep += [val, cor, tof, tex]
+        self.struct = SourceStruct(self.KINDS[kind], self.n_out, -1 if self.n_out == 3 else int(comp), int(bool(srgb)),
+                                   None if val is None else _addr(val), None if cor is None else _addr(cor), D, T,
+                                   None if tex is None else ctypes.addressof(tex), len(textures) if tex else 0,
+                                   None if tof is None else _addr(tof))
+
+
+def _rows_view(a, dtype, h, w):
+    """A window's view of a band (h, w) with C-ordered rows (a row stride, columns contiguous): its address and the
+    row stride in values."""
+    if a.dtype != dtype or a.shape != (h, w) or a.strides[1] != a.itemsize or a.strides[0] % a.itemsize:
+        raise ValueError(f'source_window: a ({h}, {w}) {np.dtype(dtype).name} view with contiguous columns')
+    return a.ctypes.data, a.strides[0] // a.itemsize
+
+
+def source_window(sources, x0, y0, w, h, values, baked, core=None, skirt=None, threads=None):
+    """fss_ao_source_window: the texels of a w x h window at x0, y0 of a master from their sources (Source, in the
+    order of the images in values and baked: (h, w) uint16 and bool views of the bands, one row stride). core: (own
+    (h, w) int64 from raster_window, sel (n,) the indices it gives into uv and tri, uv (T, 3, 2) master px, tri (T,)
+    the master triangles) or None; skirt: (own, sel, uv (S, 3, 2), src (S,), weights (S, 3, 3) of its corners in its
+    source triangle, ok (h, w) bool) or None. Returns (core texels, skirt texels) written."""
+    dll = loaded()
+    w, h = int(w), int(h)
+    srcs = list(sources)
+    arr = (SourceStruct * len(srcs))(*[s.struct for s in srcs])
+    n_out = sum(s.n_out for s in srcs)
+    if len(values) != n_out or len(baked) != n_out:
+        raise ValueError('source_window: an image per output of the sources')
+    v_addr, b_addr, strides = [], [], set()
+    for v, b in zip(values, baked):
+        a, st = _rows_view(v, np.uint16, h, w)
+        v_addr.append(a)
+        strides.add(st)
+        a, st = _rows_view(b, np.bool_, h, w)
+        b_addr.append(a)
+        strides.add(st)
+    if len(strides) != 1:
+        raise ValueError('source_window: the images of one row stride')
+    keep = []
+
+    def i64(a):
+        a = np.ascontiguousarray(a, np.int64)
+        keep.append(a)
+        return a
+
+    def f64(a):
+        a = np.ascontiguousarray(a, np.float64)
+        keep.append(a)
+        return a
+
+    c_own = c_sel = c_uv = c_tri = None
+    n_core = 0
+    if core is not None:
+        own, sel, uv, tri = core
+        c_own, c_sel, c_uv, c_tri = i64(own), i64(sel), f64(uv), i64(tri)
+        if c_own.shape != (h, w):
+            raise ValueError('source_window: the core owners of the window')
+        n_core = len(c_uv)
+    s_own = s_sel = s_uv = s_src = s_w = s_ok = None
+    n_skirt = 0
+    if skirt is not None:
+        own, sel, uv, src, wts, ok = skirt
+        s_own, s_sel, s_uv, s_src, s_w = i64(own), i64(sel), f64(uv), i64(src), f64(wts)
+        s_ok = np.ascontiguousarray(ok, np.bool_)
+        keep.append(s_ok)
+        if s_own.shape != (h, w) or s_ok.shape != (h, w):
+            raise ValueError('source_window: the skirt owners of the window')
+        n_skirt = len(s_uv)
+    cnt = np.zeros(2, np.int64)
+    pv = (c_void_p * n_out)(*v_addr)
+    pb = (c_void_p * n_out)(*b_addr)
+
+    def ad(a):
+        return None if a is None or not a.size else _addr(a)
+
+    _check(dll.fss_ao_source_window(ctypes.addressof(arr), len(srcs), int(x0), int(y0), w, h,
+                                    None if c_own is None else _addr(c_own), ad(c_sel), ad(c_uv), ad(c_tri), n_core,
+                                    None if s_own is None else _addr(s_own), ad(s_sel), ad(s_uv), ad(s_src), ad(s_w),
+                                    n_skirt, None if s_ok is None else _addr(s_ok), ctypes.addressof(pv),
+                                    ctypes.addressof(pb), strides.pop(), threads_of(threads), _addr(cnt)),
+           'source_window')
+    return int(cnt[0]), int(cnt[1])
+
+
+def source_blend(old, src, codes, mode, weight, srgb, threads=None):
+    """fss_ao_source_blend: Blend with Master (decision 19) of rows of 16-bit values: where the code's filled bit is
+    set, the method's value of old (the master's) and src (the source's), in linear for srgb's Multiply and Average;
+    elsewhere old. Returns a new uint16 array of old's shape."""
+    dll = loaded()
+    o = np.ascontiguousarray(old, np.uint16)
+    s = np.ascontiguousarray(src, np.uint16)
+    c = np.ascontiguousarray(codes, np.int32)
+    if s.shape != o.shape or c.shape != o.shape:
+        raise ValueError('source_blend: old, src and codes of one shape')
+    out = np.empty(o.shape, np.uint16)
+    _check(dll.fss_ao_source_blend(_addr(o), _addr(s), _addr(c), int(o.size), BLEND_MODES[mode], float(weight),
+                                   int(bool(srgb)), threads_of(threads), _addr(out)), 'source_blend')
+    return out
+
+
+def source_srgb(values, decode=False):
+    """fss_ao_source_srgb (tests): the sRGB curve of the C++ blend and window (ao_bake_core.srgb_encode and
+    srgb_decode)."""
+    dll = loaded()
+    v = np.ascontiguousarray(values, np.float64)
+    out = np.empty(v.shape, np.float64)
+    _check(dll.fss_ao_source_srgb(_addr(v), int(v.size), int(bool(decode)), _addr(out)), 'source_srgb')
     return out

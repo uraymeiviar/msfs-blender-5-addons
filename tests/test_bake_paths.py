@@ -18,9 +18,15 @@ Checked (the hand-off's finish lines):
 The masters use the layout rule test_ao_bake.py sets (LAYOUT_RULE and MASTER_PACKER off); the sources do not depend on
 it.
 
+Hand-off 3c (the texel work of the sources in C++): after every To Master job each written master image of its
+objects is compared with the values 0.192.0's Python gave (tests/data/bake_paths_reference.json: per job, per object
+and image, its size and the SHA-256 of its 16-bit texels, row 0 the bottom); `record=1` writes that file instead (and
+keeps the images in tests/_work/bake_paths_reference/ to say how far a later run is off).
+
     C:\\Users\\uray\\.claude\\tools\\cpucap\\cpucap.exe 50 G:\\e-jets-e2\\tools\\blender\\blender.exe -b
-        --factory-startup --python tests\\test_bake_paths.py [-- only=test_sources] [-- keep_going=1]
+        --factory-startup --python tests\\test_bake_paths.py [-- only=test_sources] [-- keep_going=1] [-- record=1]
 """
+import hashlib
 import json
 import shutil
 import sys
@@ -50,6 +56,58 @@ TAB_GROUPS = {'AO': ('ao',), 'CURV': ('curv',), 'LO': ('lo', 'gi'), 'ALBEDO': ('
 TEX = {}  # name: (H, W, 4) float64 as Blender loads the file (row 0 the bottom, v = 0)
 PATHS = {}
 RESULTS = {}
+REFERENCE = HERE / 'data' / 'bake_paths_reference.json'
+REF_ARRAYS = tb.REPO_ROOT / 'tests' / '_work' / 'bake_paths_reference'
+# hand-off 3c: the masters of every To Master job against 0.192.0's (mode 'record' or 'compare'; test: the test
+# running; seq: its jobs counted; cases: {job: {object.image: [W, H, sha256]}}; got: this run's)
+REF = dict(mode=None, test='', seq={}, cases={}, got={}, bad=[])
+
+
+def snapshot(names, layer):
+    """Hand-off 3c: the images of the layer's masters of these objects after a To Master job, recorded or compared
+    with the reference (every texel: the SHA-256 of the 16-bit values)."""
+    if REF['mode'] is None:
+        return
+    test = REF['test']
+    REF['seq'][test] = REF['seq'].get(test, 0) + 1
+    job = f"{test}/{REF['seq'][test]:03d} {layer} {''.join(names)}"
+    rec = {}
+    for name in names:
+        st = stem_of(name)
+        for g in TAB_GROUPS[layer]:
+            for k in KINDS[g]:
+                p = core.image_paths(str(FOLDER), st, k)[0]
+                if not Path(p).is_file():
+                    continue
+                img = np.ascontiguousarray(core.read_image(p), np.uint16)
+                key = f'{name}.{k}'
+                rec[key] = [int(img.shape[1]), int(img.shape[0]), hashlib.sha256(img.tobytes()).hexdigest()]
+                arr = REF_ARRAYS / job.replace('/', '_').replace(' ', '_') / f'{key}.npy'
+                if REF['mode'] == 'record':
+                    arr.parent.mkdir(parents=True, exist_ok=True)
+                    np.save(arr, img)
+                else:
+                    want = (REF['cases'].get(job) or {}).get(key)
+                    if want != rec[key]:
+                        off = None
+                        if want is not None and arr.is_file():
+                            old = np.load(arr)
+                            if old.shape == img.shape:
+                                d = np.abs(old.astype(np.int64) - img)
+                                off = dict(texels=int((d > 0).sum()), max_step=int(d.max()))
+                        REF['bad'].append((job, key, want, rec[key], off))
+    REF['got'][job] = rec
+
+
+def reference_summary():
+    """Hand-off 3c, finish line 1: the jobs, images and texels compared with the reference, and those that differ."""
+    jobs = [j for j in REF['got'] if j in REF['cases']]
+    missing = [j for j in REF['got'] if j not in REF['cases']]
+    images = sum(len(REF['got'][j]) for j in jobs)
+    texels = sum(v[0] * v[1] for j in jobs for v in REF['got'][j].values())
+    extra = [(j, k) for j in jobs for k in REF['cases'][j] if k not in REF['got'][j]]
+    return dict(jobs=len(jobs), images=images, texels=texels, jobs_not_recorded=missing,
+                images_not_written=extra, differ=REF['bad'])
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -154,6 +212,8 @@ def run_tab(names, layer, tab='TO'):
     queue.run(wait=True)
     assert job['state'] == queue.DONE, (queue.label(job), job['state'], job['lines'])
     tb.refresh()
+    if tab == 'TO':
+        snapshot(names, layer)
     return job
 
 
@@ -680,11 +740,19 @@ def main():
     args = sys.argv[sys.argv.index('--') + 1:] if '--' in sys.argv else []
     only = next((a[5:].split(',') for a in args if a.startswith('only=')), None)
     keep_going = any(a == 'keep_going=1' for a in args)
+    if any(a == 'record=1' for a in args):
+        REF['mode'] = 'record'
+        if REF_ARRAYS.exists():
+            shutil.rmtree(REF_ARRAYS)
+    elif REFERENCE.is_file():
+        REF['mode'] = 'compare'
+        REF['cases'] = json.loads(REFERENCE.read_text(encoding='utf-8'))['jobs']
     t0 = time.time()
     failed = []
     for fn in TESTS:
         if only and fn.__name__ not in only:
             continue
+        REF['test'] = fn.__name__
         try:
             fn()
         except Exception:
@@ -693,6 +761,22 @@ def main():
             failed.append(fn.__name__)
             if not keep_going:
                 break
+    if REF['mode'] == 'record':
+        REFERENCE.write_text(json.dumps(dict(
+            about='Hand-off 3c of the bake panel journal: the masters of every To Master job of test_bake_paths.py as '
+                  "0.192.0's Python wrote them (job: object.image: [W, H, SHA-256 of the 16-bit texels, row 0 the "
+                  'bottom])', jobs=REF['got']), indent=1, sort_keys=True) + '\n', encoding='utf-8')
+        print(f"RECORDED: {len(REF['got'])} jobs, {sum(len(v) for v in REF['got'].values())} images into {REFERENCE}")
+    elif REF['mode'] == 'compare':
+        summ = reference_summary()
+        RESULTS['reference'] = summ
+        print(f"REFERENCE: {summ['jobs']} jobs, {summ['images']} images, {summ['texels']} texels compared; "
+              f"{len(summ['differ'])} images differ; jobs not recorded {summ['jobs_not_recorded']}; recorded images "
+              f"not written {summ['images_not_written']}")
+        for row in summ['differ'][:40]:
+            print('  DIFFERS:', row)
+        if summ['differ'] or summ['jobs_not_recorded'] or summ['images_not_written']:
+            failed.append('reference')
     print('RESULTS: ' + json.dumps(RESULTS, default=str))
     if failed:
         print(f'FAILED: {failed}')
