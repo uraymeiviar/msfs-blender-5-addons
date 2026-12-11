@@ -55,13 +55,15 @@ PREVIEW_OF = {'AO': 'AO', 'LO': 'LO', 'CURV': 'CURV', 'ALBEDO': 'ALBEDO', 'ROUGH
 PREVIEW_CHOICES = {'AO': ('AO', 'AO_LO_MIX', 'AO_BASE_LOM'), 'LO': ('LO', 'GI', 'ALBEDO_GI')}
 
 # the masters' states (decision 28): their names, and their rank for a Layer filter of All (the worst counts)
+# (hand-off 8: no Needs an AO Master: under decision 62 no layer needs another's master; the store's NEEDS_AO grade
+# is the rule before it, kept for the tests' recorded values)
 STATE_NAMES = dict(UP_TO_DATE='Up to Date', SURROUNDINGS='Surroundings Changed', SETTINGS='Settings Changed',
-                   SHAPE='Shape Changed', MESH='Mesh Changed', MISSING='Missing', NEEDS_AO='Needs an AO Master',
+                   SHAPE='Shape Changed', MESH='Mesh Changed', MISSING='Missing',
                    WIDTH='Curvature Other Width', DENOISE='AO Denoise to Re-run', LAYOUT='Layout Changed',
                    FLATTEN='Flatten LO Changed', WHITE='Flatten LO White', EXCLUDED='Excluded')
-STATE_ORDER = ('UP_TO_DATE', 'SURROUNDINGS', 'SETTINGS', 'SHAPE', 'MESH', 'MISSING', 'NEEDS_AO', 'WIDTH', 'DENOISE',
+STATE_ORDER = ('UP_TO_DATE', 'SURROUNDINGS', 'SETTINGS', 'SHAPE', 'MESH', 'MISSING', 'WIDTH', 'DENOISE',
                'LAYOUT', 'FLATTEN', 'WHITE')
-RANK = dict(MISSING=9, MESH=8, NEEDS_AO=7, SHAPE=6, SURROUNDINGS=5, SETTINGS=5, WIDTH=4, FLATTEN=3, LAYOUT=2,
+RANK = dict(MISSING=9, MESH=8, SHAPE=6, SURROUNDINGS=5, SETTINGS=5, WIDTH=4, FLATTEN=3, LAYOUT=2,
             DENOISE=2, WHITE=0, UP_TO_DATE=0)
 FILTERS = (('ALL', 'All', 'Every layer: an object counts under its worst layer (of the layers its master has)'),
            ('AO', 'Ambient Occlusion', ''), ('CURV', 'Curvature', ''), ('LO', 'Lights Occlusion', ''),
@@ -694,10 +696,6 @@ def enqueue_problem(context, layer, tab):
                 probs = ao_bake.target_problems(context, mat, gs)
                 if probs:
                     return f'{name}: {probs[0]}'
-    if layer == 'CURV' and tab == 'BAKE' and store._state['refreshed'] is not None:
-        items = [item_of(o) for o in sel]
-        if items and all(it is not None and it.get('cm_grade') == 'NEEDS_AO' for it in items):
-            return 'Needs an AO master first (its layout)'
     return ''
 
 
@@ -970,8 +968,6 @@ def draw_layer(layout, context, layer):
     elif layer == 'CURV':
         if tab == 'BAKE':
             value_row(layout, 'curv_width', obj, sel)
-            if store._state['refreshed'] is not None and (item or {}).get('cm_grade') == 'NEEDS_AO':  # old rule
-                layout.label(text='Bakes into the AO master\'s layout: an AO master first', icon='INFO')
         elif tab == 'TO' and context.mode != 'EDIT_MESH':  # Edit Mode paints; the curvature is not painted
             draw_source(layout, context, obj, sel, 'curv')
         else:

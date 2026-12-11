@@ -451,7 +451,8 @@ class FSS_AOBakeSettings(bpy.types.PropertyGroup):
     dn_curv_mode: bpy.props.EnumProperty(
         name="Curvature Guide", default='SIMILAR', items=[
             ('SIMILAR', 'Similar', "A pixel counts less the more its curvature differs (by Threshold): a sharp edge's "
-             "band is smoothed along the edge, not across it. Needs the curvature master (written with the AO)"),
+             "band is smoothed along the edge, not across it. Uses the object's Curvature master when it is up to "
+             "date (a layer of its own, baked in the Curvature panel); without one the filter runs without it"),
             ('SHRINK', 'Shrink', "The radius shrinks with the curvature: no filtering at Threshold from flat and "
              "beyond, so edge bands and tight bends stay as baked (and keep their noise)"),
             ('OFF', 'Off', "The curvature is not used: the sharp angle and the AO difference only")])

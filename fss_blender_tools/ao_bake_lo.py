@@ -13,8 +13,11 @@ Ray: the bake's own shading point) every surface is a white Diffuse BSDF, so the
 the light E arriving there, whatever the surface's own colour (a black surface included).
 
 The bake (P16): Cycles DIFFUSE, direct and indirect, colour off, selected to active from the object's temporary
-object onto the core and skirt pieces of the LO layout (the AO master's islands at LO Density), per tile and view as
-the AO bake. LO = lum(E) (Rec. 709); with Bounce Surfaces Grey, LO from a second bake with every surface the grey.
+object onto the core and skirt pieces of the LO layout, per tile and view as the AO bake. The LO layout is LO's own
+(bake panel decision 62, lo_layout_of): built from the geometry by LO's own Master UV Layout method (Object UV laid out
+by Fold Unwrap) at LO's own Master Density, kept while the mesh and those settings stay; it needs no AO master (the
+rule before decision 62, kept for the tests' recorded values: the AO master's islands at the AO's density divided by
+LO Density). LO = lum(E) (Rec. 709); with Bounce Surfaces Grey, LO from a second bake with every surface the grey.
 GI tint = E / its largest channel, neutral where lum(E) < LIT. The LO Poses (decisions 47 and 68: any object, at
 each pose's frame every object where it stands then): Most Lit (the highest LO, its colour taken along); a shared mesh's copies combined as its AO's setting says. The raw E is written sRGB-encoded (.lo_raw_*.jxl),
 denoised by OIDN (as a colour, hdr), then split into the LO and GI images (ao_bake_core.LO_KINDS) and removed.
