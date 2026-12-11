@@ -1834,6 +1834,17 @@ def test_apply_occlusion():
         changed = [int(np.count_nonzero(reds[i][both] != reds[j][both])) for i, j in ((0, 1), (0, 2), (1, 3))]
         assert all(c > 100 for c in changed), changed
         found['changed'] = f'texels changed between the sets: {changed}'
+        # occlusion-dither journal hand-off 2 (decision 1): the Dither after the Occlusion, the first set's values
+        s.preview_lo_level, s.preview_lo_contrast, s.preview_lo_pivot, s.preview_lo_base = sets[0][1]
+        red_d, rep_d, _h = applied('AO_LO_MIX', 'occ_dither.png', dither='ON')
+        cover = tb.faces_mask('OC', RES, RES) | on_ao
+        mips_d, rest_d = core.native_copy().dither_model(reds[0].astype(np.uint16), red_d.astype(np.uint16),
+                                                          mask=cover)
+        dd = rep_d['dither']
+        assert dd['band'] > 0 and rest_d['outside'] == 0 and mips_d[0]['most_moved'] <= 1, (dd, rest_d, mips_d[0])
+        assert rep_d['occlusion']['px'] == int(both.sum()), rep_d['occlusion']
+        found['dither'] = (f"Dither after AO with LO: {dd['band']} px in bands, {dd['levels']} moved a level, within "
+                           f"one level of the undithered file, the rest byte for byte")
         red, rep_, hash1 = applied('AO', 'occ_ao.png')
         assert hash1 == hash0 and np.array_equal(red, ao0) and 'occlusion' not in rep_, 'Occlusion AO again'
         found['again'] = 'Occlusion AO again: the AO file byte for byte'

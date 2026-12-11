@@ -454,6 +454,13 @@ class FSS_AOBakeSettings(bpy.types.PropertyGroup):
         description="What Apply AO writes where the AO goes: the AO, or the AO combined with the LO by the formula "
         "the Preview shows under the same name, with the Preview's M Level, Contrast, Pivot and B. Texels without "
         "an LO master keep the AO. Copies the LO too, so Apply takes longer")
+    # occlusion-dither journal decision 1: Default Settings' Dither of Apply AO (a texture set's Default)
+    apply_dither: bpy.props.BoolProperty(
+        name="Dither", default=False,
+        description="Apply AO dithers the occlusion it writes where a soft gradient would show bands in the "
+        "simulator, which stores the occlusion in 8 bits: each such texel moves to the 8-bit level just below or "
+        "above, so the levels average to the gradient (no texel further than one level, flat areas and the padding "
+        "unchanged). A texture set's Dither: Default takes this")
     apply_cm: bpy.props.BoolProperty(
         name="Apply CM to Texture", default=False,
         description="Run writes the selected objects' curvature masters into their texture sets' curvature file "
@@ -911,6 +918,22 @@ FLATTEN_ITEMS = [('OFF', "Off", "As baked; a moving object's LO Frames keep the 
                  ('WHITE', "White", "LO 1: the AO alone decides the occlusion. A bake records it without tracing; no "
                   "LO or GI is baked for it", 1),
                  ('ON', "Mean", "One value, the mean of its baked LO, on every texel", 2)]
+_dither_items = []  # Blender keeps no reference to a dynamic enum's strings: kept here
+
+
+def dither_items(self, context):
+    """Occlusion-dither journal decision 1: a texture set's Dither, Default first (naming Default Settings' Dither),
+    then On and Off (bake panel decision 17)."""
+    scene = getattr(context, 'scene', None) if context is not None else None
+    on = bool(scene.fss_ao_bake.apply_dither) if scene is not None else False
+    items = [('DEFAULT', f"Default ({'On' if on else 'Off'})", "Default Settings' Dither", 0),
+             ('ON', 'On', "Dither the occlusion Apply writes into this texture set where it would show bands in the "
+              "simulator's 8-bit textures", 1),
+             ('OFF', 'Off', 'The occlusion as computed', 2)]
+    _dither_items[:] = items
+    return items
+
+
 FLATTEN_NAMES = {'OFF': 'Off', 'WHITE': 'White', 'ON': 'Mean'}
 _flatten_items = []  # Blender keeps no reference to a dynamic enum's strings: kept here
 
@@ -1318,6 +1341,14 @@ class FSS_AOApplySettings(bpy.types.PropertyGroup):
     orm_metal: bpy.props.FloatProperty(name="Metal", default=0.0, min=0.0, max=1.0, subtype='FACTOR',
                                        description="Blue of a new ORM-layout file with Green and Blue Custom: MSFS "
                                        "multiplies the material's metallic factor by it (0.0: not metallic)")
+    # occlusion-dither journal decision 1: the occlusion dithered, here or as Default Settings say (Off)
+    dither: bpy.props.EnumProperty(
+        name="Dither", default=0, items=dither_items,
+        description="Soft gradients of the occlusion (AO, or AO with LO) show bands in the simulator, which stores "
+        "the occlusion in 8 bits. Dither moves the texels of such a band to the 8-bit level just below or above, so "
+        "the levels average to the gradient, also in the texture's smaller mip levels; no texel goes further than "
+        "one level, flat areas and the padding stay. For the occlusion Apply writes into the ORM texture or the AO "
+        "file")
     sampling: bpy.props.EnumProperty(name="Sampling", default='AUTOMATIC', items=[
         ('AUTOMATIC', 'Automatic', 'The mean of the covered pixels when smaller, bilinear when larger'),
         ('NEAREST', 'Nearest', 'No in-between values: hard metallic edges stay hard'),

@@ -43,6 +43,10 @@ not loaded): the AO Bake panel shows it, its operators refuse, and the bake's ru
   tangent frames); normal_master() writes every texel of a master's map from it, normal_grow() grows a Cycles bake's
   texels into the rest of the map; normal_write() and normal_read() are the master's float32 RGB lossless JPEG XL;
   normal_apply() writes a texture set's target from its objects' masters in tangent or object space.
+- The occlusion dither (interface version 17, occlusion-dither journal hand-off 2): dither() is Apply's Dither of the
+  occlusion (the texels of a band of the model of MSFS's conversion moved to the level below or above, an error
+  diffusion coarse to fine over the model's mips 0 to 2); dither_model() compares a dithered texture with its raw one
+  in that model (tests, the test package).
 
 Each part gives the same result at any thread count; the tests compare them with the values recorded from the Python
 code they replaced (tests/data/ao_native_reference.json), so the masters already baked stay valid.
@@ -58,7 +62,7 @@ import numpy as np
 
 LIB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'lib', 'ao_copy', 'windows-x64')
 DLL = 'fss_ao_copy.dll'
-VERSION = 16  # the interface this module expects (fss_ao_copy_version)
+VERSION = 17  # the interface this module expects (fss_ao_copy_version)
 CPUS = os.cpu_count() or 2  # the PC's logical processors
 THREADS = max(2, CPUS // 2)  # Threads 0, Auto (apply-native-copy decision 5): half the logical processors, at least 2
 MAX_LEVEL = 64  # sub-samples per pixel axis the DLL takes at most (copy_master's kmax is 16)
@@ -286,6 +290,8 @@ def load():
             'fss_ao_normal_read': (c_int32, [c_wchar_p, c_wchar_p, POINTER(c_int64), POINTER(c_int64), p, i64, i64,
                                              c_char_p, i64]),
             'fss_ao_normal_apply': (c_int32, [POINTER(NormalTargetStruct), p, i64, i64, p]),
+            'fss_ao_dither': (c_int32, [p, i64, i64, i64, p, i64, i64, p]),
+            'fss_ao_dither_model': (c_int32, [p, p, i64, i64, i64, i64, p, i64, i64, p]),
         }
         for name, (res, args) in sig.items():
             fn = getattr(dll, name)
@@ -1693,3 +1699,52 @@ def normal_apply(pixels, parts, maxv, padding, space, written=None, missing=None
     _check(dll.fss_ao_normal_apply(byref(tgt), ctypes.addressof(arr), len(parts), threads_of(threads), _addr(cnt)),
            'normal_apply')
     return dict(inside=int(cnt[0]), padding=int(cnt[1]), missing=int(cnt[2]), kept=int(cnt[3]))
+# The occlusion dither (interface version 17, occlusion-dither journal hand-off 2)
+# ---------------------------------------------------------------------------------------------------------------------
+
+DITHER_MIPS = 2  # FSS_AO_DITHER_MIPS: the model's mips dithered and compared
+DITHER_STATS = ('valid', 'run_raw', 'run_dither', 'error_raw', 'error_dither', 'error_raw_max', 'error_dither_max',
+                'most_moved', 'windows', 'moved')  # fss_ao_dither_model's figures per mip, in order
+
+
+def _dither_args(values, mask, channel, what):
+    if (not isinstance(values, np.ndarray) or values.dtype != np.uint16 or values.ndim not in (2, 3)
+            or not values.flags['C_CONTIGUOUS']):
+        raise ValueError(f'{what}: a C-contiguous uint16 array (H, W) or (H, W, C)')
+    H, W = values.shape[:2]
+    C = 1 if values.ndim == 2 else int(values.shape[2])
+    if not 0 <= int(channel) < C:
+        raise ValueError(f'{what}: channel {channel} of {C}')
+    m = None if mask is None else np.ascontiguousarray(np.broadcast_to(mask, (H, W)), np.uint8)
+    return H, W, C, m
+
+
+def dither(values, mask=None, channel=0, bottom_up=True, threads=None):
+    """fss_ao_dither, in place: the occlusion of values (uint16 (H, W) or (H, W, C), C-contiguous; the occlusion its
+    component `channel`) dithered where the mask (bool (H, W), None: every texel) has a value and the model of MSFS's
+    conversion shows a band. bottom_up: row 0 is the bottom (Apply's rows). Returns dict(texels in the mask, band
+    texels, values changed, levels changed)."""
+    dll = loaded()
+    H, W, C, m = _dither_args(values, mask, channel, 'dither')
+    counts = np.zeros(4, np.int64)
+    _check(dll.fss_ao_dither(values.ctypes.data + 2 * int(channel), W, H, C, None if m is None else _addr(m),
+                             int(bool(bottom_up)), threads_of(threads), _addr(counts)), 'dither')
+    return dict(texels=int(counts[0]), band=int(counts[1]), changed=int(counts[2]), levels=int(counts[3]))
+
+
+def dither_model(raw, dithered, mask=None, channel=0, bottom_up=True, threads=None):
+    """fss_ao_dither_model (tests, the test package): raw and dithered (the same layout as dither's values) compared in
+    the model's mips 0 to DITHER_MIPS. Returns (a dict of DITHER_STATS per mip, dict(other channels' values that
+    differ, texels outside the mask whose value differs))."""
+    dll = loaded()
+    H, W, C, m = _dither_args(raw, mask, channel, 'dither_model')
+    if not isinstance(dithered, np.ndarray) or dithered.dtype != np.uint16 or dithered.shape != raw.shape or \
+            not dithered.flags['C_CONTIGUOUS']:
+        raise ValueError("dither_model: dithered a C-contiguous uint16 array of the raw one's shape")
+    out = np.zeros((DITHER_MIPS + 1) * len(DITHER_STATS) + 2, np.float64)
+    _check(dll.fss_ao_dither_model(_addr(raw), _addr(dithered), W, H, C, int(channel),
+                                   None if m is None else _addr(m), int(bool(bottom_up)), threads_of(threads),
+                                   _addr(out)), 'dither_model')
+    n = len(DITHER_STATS)
+    mips = [{k: float(out[i * n + j]) for j, k in enumerate(DITHER_STATS)} for i in range(DITHER_MIPS + 1)]
+    return mips, dict(other=int(out[-2]), outside=int(out[-1]))

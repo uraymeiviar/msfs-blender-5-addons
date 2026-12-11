@@ -53,11 +53,18 @@ bits:
   0.192.0's numpy bake_tile (kept here as the oracle) on random windows for every kind of source, fss_ao_source_blend
   against its blend for every method, the sRGB curve against ao_bake_core's, bit for bit, at 1, 12 and
   os.cpu_count() threads (test_source_window); the masters themselves against 0.192.0's recorded values in
-  tests/test_bake_paths.py.
+  tests/test_bake_paths.py;
+- the occlusion dither (occlusion-dither journal hand-off 2, interface version 17; test_dither, only=dither): on ramps
+  of the occlusion at 4, 7 and 64 texels per 8-bit step and random values, with and without a mask, both row orders:
+  the same bytes at 1, 12 and os.cpu_count() threads and again; through the model (fss_ao_dither_model) no texel more
+  than one level from its undithered level, nothing outside the mask or in another channel moved, the 7 and 64 px
+  ramps' error of the local mean lower at mips 0 to 2; flat and whole-level images unchanged; the row order mirrored;
+  the time on 4096 x 4096 (a measurement).
 
 To run (the DLL's threads under the CPU cap; the argument only=pixels stops after the Session 11 tests, only=compose
 runs the bake-post-native composition tests alone, only=scene_rule the scene rule's, only=occlusion Apply's
-Occlusion's, only=touch decision 118's, only=source hand-off 3c's, only=normal hand-off 6's):
+Occlusion's, only=touch decision 118's, only=source hand-off 3c's, only=normal hand-off 6's, only=dither the occlusion
+dither's):
 C:\\Users\\uray\\.claude\\tools\\cpucap\\cpucap.exe 50 G:\\e-jets-e2\\tools\\blender\\5.2\\python\\bin\\python.exe
     tests/test_ao_copy_native.py
 """
@@ -892,6 +899,80 @@ def test_occlusion(rng):
           f'{differ} texels changed by the formula: byte for byte as numpy at 1, 12 and {os.cpu_count()} threads, '
           f'in place too; 4096 x 4096: ' + ', '.join(f'{t:.3f} s at {k} thread(s)' for k, t in times.items())
           + f', numpy {t_np:.3f} s)')
+
+
+def level_values(c):
+    """The 16-bit values of continuous levels c under the model's curve (the inputs of test_dither)."""
+    c = np.clip(np.asarray(c, np.float64), 0.0, 255.0) / 255.0
+    return np.rint(65535.0 * c * c).astype(np.uint16)
+
+
+def test_dither(rng):
+    """Occlusion-dither journal hand-off 2 (interface version 17), finish lines 2 to 5 on the DLL's functions: the
+    dither of fss_ao_dither and the model's comparison of fss_ao_dither_model."""
+    H, W = 128, 512
+    x = np.arange(W, dtype=np.float64)[None, :] + np.zeros((H, 1))
+    cases = {f'ramp {s} px/step': level_values(120.0 + x / s) for s in (4, 7, 64)}
+    cases['random'] = rng.integers(0, 65536, (H, W), dtype=np.uint16)
+    others = rng.integers(0, 65536, (H, W, 3), dtype=np.uint16)
+    lines, n = [], 0
+    for name, occ in cases.items():
+        for masked in (False, True):
+            for bottom_up in (True, False):
+                img = others.copy()
+                img[:, :, 1] = occ
+                mask = None
+                if masked:  # texels without a value: a random half of the 8 x 8 blocks
+                    mask = np.kron(rng.random((H // 8, W // 8)) < 0.5, np.ones((8, 8), bool))
+                runs = []
+                for threads in (1, 12, os.cpu_count() or 2, 12):
+                    d = img.copy()
+                    got = nat.dither(d, mask, channel=1, bottom_up=bottom_up, threads=threads)
+                    runs.append((d, got))
+                d, got = runs[0]
+                assert all(np.array_equal(r[0], d) and r[1] == got for r in runs[1:]), (name, 'threads')
+                mips, rest = nat.dither_model(img, d, mask, channel=1, bottom_up=bottom_up, threads=12)
+                assert rest == dict(other=0, outside=0), (name, masked, rest)
+                assert mips[0]['most_moved'] <= 1, (name, mips[0])
+                assert got['band'] > 0 and got['levels'] > 0, (name, got)
+                if name in ('ramp 7 px/step', 'ramp 64 px/step') and not masked:
+                    for k, m in enumerate(mips):
+                        assert m['error_dither'] < m['error_raw'], (name, k, m)
+                if not masked:
+                    lines.append(f"{name}{'' if bottom_up else ' (top first)'}: " + ', '.join(
+                        f"mip {k} band {m['run_raw']:.0f}/{m['run_dither']:.0f} error {m['error_raw']:.4f}/"
+                        f"{m['error_dither']:.4f}" for k, m in enumerate(mips)))
+                n += 1
+    # the row order: an image dithered bottom-up equals its mirror dithered top-first, mirrored back
+    occ = cases['ramp 7 px/step'].copy()
+    occ[:] = level_values(180.0 + x / 7 + np.arange(H)[:, None] / 13.0)
+    a, b = occ.copy(), np.ascontiguousarray(occ[::-1])
+    nat.dither(a, bottom_up=True)
+    nat.dither(b, bottom_up=False)
+    assert np.array_equal(a, b[::-1]), 'row order'
+    # flat values, and values at whole levels: not moved
+    for flat in (np.full((H, W), 40000, np.uint16), level_values(np.floor(180.0 + x / 7))):
+        f = flat.copy()
+        got = nat.dither(f)
+        assert np.array_equal(f, flat) and got['changed'] == 0, got
+    for bad in (np.zeros((4, 4), np.float32), np.zeros((4, 4, 2), np.uint16)[:, :, :1]):
+        try:
+            nat.dither(bad)
+        except ValueError:
+            continue
+        raise AssertionError('dither accepted a bad array')
+    # the time on a texture of 4096 x 4096 (a measurement)
+    big = level_values(150.0 + np.arange(4096, dtype=np.float64)[None, :] / 37.0
+                       + np.arange(4096, dtype=np.float64)[:, None] / 53.0)
+    times = {}
+    for threads in (1, 12):
+        t_ = time.perf_counter()
+        nat.dither(big.copy(), threads=threads)
+        times[threads] = time.perf_counter() - t_
+    print(f'PASS: test_dither ({n} cases at 1, 12, {os.cpu_count()} threads and again byte for byte; within one '
+          f'level; nothing outside the mask or in another channel moved; ' + '; '.join(lines)
+          + '; the row order mirrored; flat and whole-level images unchanged; 4096 x 4096: '
+          + ', '.join(f'{t:.2f} s at {k} thread(s)' for k, t in times.items()) + ')')
 
 
 def test_open(rng, folder):
@@ -2923,6 +3004,9 @@ if __name__ == '__main__':
         if only == ['normal']:  # bake panel journal hand-off 6 alone: -- only=normal
             test_normal(rng_of('normal'), folder)
             print(f'NORMAL TESTS PASSED ({time.time() - t0:.1f} s)')
+        if only == ['dither']:  # occlusion-dither journal hand-off 2 alone: -- only=dither
+            test_dither(rng_of('dither'))
+            print(f'DITHER TESTS PASSED ({time.time() - t0:.1f} s)')
             sys.exit(0)
         if only == ['source']:  # bake panel journal hand-off 3c alone: -- only=source
             test_source_window(rng_of('source_window'))
@@ -2950,6 +3034,7 @@ if __name__ == '__main__':
         test_master_cpp(folder)  # light-occlusion journal decision 46: the copy of a master in C++
         test_source_window(rng_of('source_window'))  # bake panel journal hand-off 3c: To Master from a source
         test_normal(rng_of('normal'), folder)  # bake panel journal hand-off 6: the Normal layer
+        test_dither(rng_of('dither'))  # occlusion-dither journal hand-off 2: the occlusion dither
         if only == ['pixels']:  # a quicker run of the tests above: -- only=pixels
             print(f'PIXELS TESTS PASSED ({time.time() - t0:.1f} s)')
             sys.exit(0)

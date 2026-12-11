@@ -38,7 +38,9 @@ picked, a vertex colour's sRGB encode, quantized) and Blend with Master's four m
 object-space normals from a source (a normal map in tangent space, MikkTSpace frames handed in, or object space; the
 mesh's normals), a Cycles tile's normals placed and grown, the float32 RGB master as a lossless JPEG XL written and
 read, and From Master's copy into a texture (the owner of each texel, the padding, the master read bilinearly, tangent
-or object space, DirectX, quantized to the file's depth). Each part up to interface 15 was bit-identical to
+or object space, DirectX, quantized to the file's depth). Since interface version 17
+(occlusion-dither journal, hand-off 2) it also does Apply's optional Dither of the occlusion (`fss_ao_dither.cpp`,
+below). Each part up to interface 15 was bit-identical to
 the Python code it replaced
 (byte-identical files); decision 6 removed that code: the DLL and libjxl are required (without them the AO Bake panel
 says why, its operators and Apply refuse, a job fails with the reason), and the tests compare the DLL with the values
@@ -50,9 +52,9 @@ the Python code gave, recorded before it was removed (`tests/data/ao_native_refe
 
 ## Build
 
-MSVC x64 (Visual Studio 18), nine source files (`fss_ao_copy.cpp`, `fss_ao_open.cpp`, `fss_ao_png.cpp`,
+MSVC x64 (Visual Studio 18), ten source files (`fss_ao_copy.cpp`, `fss_ao_open.cpp`, `fss_ao_png.cpp`,
 `fss_ao_pixels.cpp`, `fss_ao_compose.cpp`, `fss_ao_scene.cpp`, `fss_ao_master.cpp`, `fss_ao_source.cpp`,
-`fss_ao_normal.cpp`) and zlib's inflate and deflate (`native/third_party/zlib`, zlib 1.3.2 with its LICENSE, compiled
+`fss_ao_normal.cpp`, `fss_ao_dither.cpp`) and zlib's inflate and deflate (`native/third_party/zlib`, zlib 1.3.2 with its LICENSE, compiled
 first at `/W3`, linked in statically), the static C runtime (`/MT`), no dependency but `KERNEL32.dll` (libjxl is loaded
 at run time from the folder Python passes; Soften loads `pow` from the system's `ucrtbase.dll`, see Rules):
 
@@ -104,7 +106,7 @@ Output: `fss_blender_tools/lib/ao_copy/windows-x64/fss_ao_copy.dll` (committed);
 
 | Function | Does |
 | :--- | :--- |
-| `fss_ao_copy_version` | the interface version (16) |
+| `fss_ao_copy_version` | the interface version (17) |
 | `fss_ao_copy_window` | `copy_master`'s body for one window and the components of one layout: the raster, the inside pixels' levels and blocks, their reads, Soften's points, the dilation, the padding's sources (its own triangle, or the neighbour hinged across the nearest edge, decision 78's folds), its reads; the hinge by a caller's function (the Python fit) or in C++; bit-identical to the numpy code with the Python fit; with the rule's `touch` (decision 118) the texels a face overlaps whose centre no face covers are step 1, each the touching face nearest its centre (its distance out in `dist`), read flat on it, and the padding grows from them too |
 | `fss_ao_copy_run`, `fss_ao_copy_result_take`, `fss_ao_copy_result_free` | one master of `apply_set_steps`: its crop's bands, each copied with its halo by the window's code, LO's mean, AO Strength, the values quantized; out the inside texels (mask and values) and the padding texels (target index, step, values); a flag stops it at the next band or stage of a band (`-9`), its progress written per band, a band's threads from the workers copying now |
 | `fss_ao_soften_build`, `fss_ao_soften_take`, `fss_ao_soften_free` | `soften_context`: the folds in `edge_groups`' order (their edges, directions, heights, convexity) and each triangle's width, bit-identical to the numpy code; with `kd` 1 the candidate edges of each triangle (a kd-tree of the edges' points, a range search in float64; mathutils' tree is float32) |
@@ -133,12 +135,39 @@ Output: `fss_blender_tools/lib/ao_copy/windows-x64/fss_ao_copy.dll` (committed);
 | `fss_ao_normal_master`, `fss_ao_normal_tile`, `fss_ao_normal_grow` | the Normal layer's To Master (hand-off 6): every filled texel of the master's map without a value takes the source's object-space normal at its centre on its face (barycentric weights clamped to the face; Mesh: the corner normals interpolated; a normal map read bilinearly with Repeat, tangent space through the corners' MikkTSpace frames as Cycles' Normal Map node, DirectX); a Cycles object-space tile's normals placed (core, else skirt); filled texels without a value grown from their neighbours' mean; threads take rows |
 | `fss_ao_normal_write`, `fss_ao_normal_read` | the normal master's file: float32 RGB, lossless JPEG XL (libjxl, its thread runner), rows bottom first in memory |
 | `fss_ao_normal_apply` | From Master of the normal: each texel's owner the last triangle covering its centre, the padding grown ring by ring, the master read bilinearly at the texel's master point, tangent space (the inverse of the corner frames, DirectX) or object space, 0.5 + 0.5 n quantized to the file's depth, the alpha kept; written, missing and owner masks |
+| `fss_ao_dither` | Apply's Dither of the occlusion (below): the texels of the mask in a band of the model at mip 0, 1 or 2 moved to floor or ceil of their continuous level, coarse to fine by an error diffusion, as their level's middle value; in place, one channel of a texel's values; deterministic (the diffusion on one thread, the band search on the threads); out the texels in the mask, in bands, the values and the levels changed |
+| `fss_ao_dither_model` | test and measuring entry point: a dithered texture against its raw one in the model's mips 0 to 2: the longest band, the error of the 8 x 8 local mean, the largest level moved; the values of other channels and outside the mask that differ |
 | `fss_ao_copy_read`, `fss_ao_copy_raster`, `fss_ao_copy_sum`, `fss_ao_png_test_limit`, `fss_ao_source_srgb` | test entry points: `read()`, `rasterize_ids`' owners, `np.add.reduce`; a writer that fails as on a full disk after a number of bytes; the sRGB curve of the source functions |
 
 The master (`fss_ao_master`) is the AO (uint16) and the map codes (int32, `(face + 1) * 2 + filled`) either as
 open_master's page files (tiles of 256 px, memory-mapped read-only by `PagedArray.address`) or as row-major arrays
 (`load_master`), plus the layout's corners, islands and rectangles (or, since interface version 14, the islands'
 territories as runs by island, `run_start` where each island's start) and the mesh's triangle normals.
+
+## The Occlusion Dither (Interface Version 17)
+
+Apply's optional Dither ([occlusion-dither journal](../../docs/journal/20261210.occlusion-dither.md), decisions 1 to
+5, hand-off 2) answers the soft bands MSFS 2024 shows on the occlusion's gentle gradients. It is driven by the model
+of MSFS's conversion that hand-off 1 measured: an occlusion value v becomes the 8-bit level round(255 x sqrt(v /
+65535)); mip k is the 2 x 2 box of the 16-bit values, then the same curve. `fss_ao_dither.cpp`:
+
+- **Where:** the texels Apply wrote whose centre a face covers (the padding and texels without a value stay), and
+  only those in a band of the model at mip 0, 1 or 2: a run along a row or column of texels at one level whose raw
+  values (means at a mip) change. Flat areas and steep gradients stay.
+- **How:** such a texel takes floor(c) or ceil(c) of its continuous level c (never more than one level from its
+  undithered level), written as its level's middle 16-bit value; a texel already at a level's middle value keeps it.
+  The choice runs coarse to fine: the free texels of mip 2 by a serpentine Floyd-Steinberg error diffusion, then each
+  2 x 2 group of mip 1 and of mip 0 taking the combination whose mean has the level chosen above it (the least
+  squared distance to the wanted levels among those), its error carried to the next groups. So the local mean of the
+  levels follows the raw values at mips 0, 1 and 2 (the model has no BC7: what MSFS's BC7 does to it is measured on
+  the test package).
+- **Deterministic:** no random state; the diffusion runs in one order on one thread, the band search and the passes
+  over the texels on the threads in rows or columns: the same bytes at any thread count. 4096 x 4096 texels: 1.2 s on
+  one thread, 0.8 s on 12.
+
+The test package for MSFS and the dither measured in the model: `tools/fss_dither_package.cpp`,
+`tools/make_dither_package.cmd` (into `tests/_work/dither_package/`, its README from
+`tools/dither_package_README.md`) and `tools/measure_package.cmd` (`fss_tex_measure` on the KTX2 files MSFS builds).
 
 ## Texture Tools (Not in the DLL)
 
@@ -151,6 +180,8 @@ hand-off 1): a KTX2 reader (`fss_ao_ktx2.cpp`) and a BC7 decoder (`fss_ao_bc7.cp
 - `fss_tex_measure.exe <out folder> <curve csv> <name> <ORM|ALBEDO> <png> <ktx2> ...`: MSFS 2024's conversion of a
   16-bit PNG measured from the KTX2 its package build made of it: the curve per channel, what BC7 adds, the mip
   filter, the occlusion's bands. Writes `report.txt`, per-pair `<name>_levels.csv` and the curve table.
+- `fss_dither_package.exe <out folder> <overhead ORM png>` (hand-off 2): the dither's test package and its
+  measurement in the model, with `fss_ao_dither.cpp` and the PNG writer compiled in (see above).
 
 ```bat
 C:\Users\uray\.claude\tools\cpucap\cpucap.exe 50 cmd /c native\ao_copy\tools\build.cmd

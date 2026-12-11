@@ -28,7 +28,7 @@
 extern "C" {
 #endif
 
-#define FSS_AO_COPY_VERSION 16
+#define FSS_AO_COPY_VERSION 17
 
 #define FSS_AO_COPY_OK 0
 #define FSS_AO_COPY_E_ARGS (-1)     /* a null pointer, a size or a level out of range */
@@ -716,6 +716,42 @@ typedef struct fss_ao_normal_part {
  * maxv. counts[4]: texels written inside, in the padding, marked missing, kept (owned by a part not written). */
 FSS_AO_COPY_API int32_t fss_ao_normal_apply(const fss_ao_normal_target *target, const fss_ao_normal_part *parts,
                                             int64_t n_parts, int64_t threads, int64_t *counts);
+/* The occlusion dither (interface version 17, occlusion-dither journal hand-off 2; source in fss_ao_dither.cpp).
+ * The model of MSFS 2024's conversion of the occlusion (journal decision 5): level = round(255 x sqrt(v / 65535)) of
+ * a 16-bit value v; mip k the 2 x 2 box of mip k - 1 (k >= 1, the values' exact means; an odd last row or column
+ * repeated), then the same curve. Mips 0 to FSS_AO_DITHER_MIPS are modelled and dithered. */
+#define FSS_AO_DITHER_MIPS 2
+#define FSS_AO_DITHER_STATS 10 /* doubles per mip in fss_ao_dither_model's stats */
+
+/* Apply's Dither: the occlusion of W x H texels, value [0] of each texel of `step` values (values points at the
+ * channel; a row is W x step values), changed in place. A texel is dithered when the mask (H x W, 1: a value Apply
+ * wrote; null: every texel) has it and it is in a band of the model at mip 0, 1 or 2: a run along a row or a column of
+ * valid texels at one level whose raw values (means) are not all equal (a mip texel is valid when every texel it
+ * averages is). Such a texel takes floor(c) or ceil(c) of its continuous level c = 255 x sqrt(v / 65535), never more
+ * than one level from its undithered level, as the middle 16-bit value of that level (a texel already at a level's
+ * middle value keeps it). The choice runs coarse to fine on the free texels (mip k: those whose texels of mip k - 1 are
+ * all free): mip 2 by an error diffusion (Floyd-Steinberg, serpentine), then each 2 x 2 group of mip 1 and then of mip
+ * 0 so that the model's level of its mean is the level chosen for the texel above it (the least squared distance to the
+ * wanted levels among those), its error carried to the groups after it: the local mean of the levels follows the raw
+ * values at mips 0, 1 and 2. Other texels, other values of a texel, unchanged. bottom_up 1: row 0 is the image's bottom
+ * (Apply's rows), 0: its top; the groups are anchored at the file's top-left. Deterministic (the diffusion runs on one
+ * thread); threads (1 to 1024) take rows of the other passes. counts (may be null): [0] texels in the mask, [1] texels
+ * in a band, [2] values changed, [3] levels changed. */
+FSS_AO_COPY_API int32_t fss_ao_dither(uint16_t *values, int64_t W, int64_t H, int64_t step, const uint8_t *mask,
+                                      int64_t bottom_up, int64_t threads, int64_t *counts);
+
+/* Test and measuring entry point: the model's mips 0 to FSS_AO_DITHER_MIPS of raw and dith (each W x H texels of C
+ * values, channel `channel` the occlusion, the same layout and bottom_up as fss_ao_dither) compared. Per mip k,
+ * FSS_AO_DITHER_STATS doubles at stats[k x FSS_AO_DITHER_STATS]: [0] valid texels (mip 0: the mask's; mip k: every
+ * texel averaged valid), [1] raw's longest band (a run along a row or column of valid texels at one level whose raw
+ * means are not all equal), [2] dith's longest band (its levels, raw's means), [3] raw's mean and [4] dith's mean
+ * error of the local mean: |the mean of the levels - the mean of raw's continuous levels| over every 8 x 8 window of
+ * valid texels, in levels, [5] and [6] the largest of those errors, [7] the largest |dith's level - raw's level|, [8]
+ * the windows, [9] the texels whose level differs. After the mips: [0] values of other channels that differ, [1]
+ * texels outside the mask whose value differs. stats: (FSS_AO_DITHER_MIPS + 1) x FSS_AO_DITHER_STATS + 2 doubles. */
+FSS_AO_COPY_API int32_t fss_ao_dither_model(const uint16_t *raw, const uint16_t *dith, int64_t W, int64_t H,
+                                            int64_t C, int64_t channel, const uint8_t *mask, int64_t bottom_up,
+                                            int64_t threads, double *stats);
 
 #ifdef __cplusplus
 }
