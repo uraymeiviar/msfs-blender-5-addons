@@ -20,7 +20,7 @@ The **Bake** panel (sidebar `N` > **FSS MSFS Tools** > **Bake**) makes **masters
 
 - **Baked:** every visible mesh object of `_LOD00` with faces and a UV map, and its faces that have a material (a texture set). An object hidden in the viewport or from rendering, or marked **Visible from** a later LOD in [Object LOD](lod.md#object-lod), gets no master.
 - **Local view does not matter:** a bake started in local view (numpad /) bakes, and darkens with, the same objects as outside it. To leave occluders out, use the object's **Custom** occluders.
-- **Left out by tags** (see [Tags](#tags)): objects with a tag that has **No Texture**, **Invisible**, **Light Portal** or **Decal** on get no master. Objects with **Skip-AO-Bake** get a master of the material channels only: no AO, Curvature, LO or GI.
+- **Left out by tags** (see [Tags](#tags)): objects with a tag that has **No Texture**, **Invisible**, **Light Portal** or **Decal** on get no master. Objects with **Skip-AO-Bake** get no AO, LO or GI: their master holds the material channels, the Curvature and the Normal.
 - **Excluded** in **Masters** counts the visible meshes that get no master; its button selects them. The reason of each is in the bake's console report: the tag, **no UV map**, or **no face with a texture set (material)**.
 
 ## The Panel
@@ -68,7 +68,7 @@ The panel of the selected objects, shown one at a time. Without a selected mesh 
 - **`[<] 2/43 [name] [>]`:** the arrows make the previous or next selected mesh the active one; the selection stays. The name button selects that object alone and makes it active. The panel shows the active object when it is a selected mesh, else the first selected mesh by name.
 - **`n Copies`** (a shared mesh only): selects every copy of the mesh.
 - **The motion,** from the last Refresh: **Static**, **Move Alongside Parent** (a parent moves it), or **Moving Object** (it is animated itself, or its mesh is bent by an animated armature or shape keys); before a Refresh, **Refresh to see the motion**. When something moves against it, a second line says so, for example **Moves against 3 objects, frames 0 to 100** or **Moving nearby: 3 objects, frames 0 to 100**.
-- **One row per layer** with its state (see [The States](#the-states)). Where the object has no master of a layer, the row says **Assigned (No Master)** when its material has a texture for that layer, else **Not Assigned (No Master)**. An object with **Skip-AO-Bake** shows **Not baked (material channels only)** for AO and Curvature, and **No LO (material channels only)**.
+- **One row per layer** with its state (see [The States](#the-states)). Where the object has no master of a layer, the row says **Assigned (No Master)** when its material has a texture for that layer, else **Not Assigned (No Master)**. An object with **Skip-AO-Bake** shows **Not baked (material channels only)** for AO and **No LO (material channels only)**; its Curvature is graded as any object's. Before the first Refresh every row says **Refresh to see the state**.
 
 ### The Layers
 
@@ -130,7 +130,7 @@ The **Add Job** section of each tab (open at first):
   - **Average:** the two mixed by **Weight** (0 keeps the master, 1 takes the new value).
   - Without a master of the layer, or after a mesh change, a blend replaces it, and the job's report says so. Albedo and Emissive are blended in linear colour.
   - In **Bake Master**, Blend exists for the AO and LO and GI: it bakes the current frame as one frame (**In frame 12, as one frame**) and mixes it into the master; of a shared mesh, only the selected copies. Curvature's Bake Master and the Normal's To Master have no Blend.
-  - A finished blend job shows **Undo Blend** in the Jobs Queue: it takes back the last blend of the selected objects' masters (one step; not once that layer was made again).
+  - A finished blend job shows **Undo Blend** in the Jobs Queue: it takes back the last blend of that job's objects' masters, whatever is selected (one step; not once that layer was made again). It is greyed when none of them has a blend to take back.
 - **Enqueue:** its text names what the job does, for example **Enqueue: AO Bake Master on 3 Objects (Replace)**. It adds the job for the selected objects with their values as they are now. When it cannot, it is greyed and the line under it says why, for example **Select the objects**, **Refresh first**, **Tick LO, GI or both**, a source the selected objects lack, or a texture set's problem.
 
 ### Preview
@@ -149,7 +149,7 @@ The **Preview** section of each tab (closed at first) shows the layer on the mod
 The AO traced from the geometry around the object.
 
 - **Frames:** **Default (5)** or **Manual** with a count. An object with something moving against it (it moves, or a part near it does) is baked in this many frames spread over that animation, and the frames are combined. 1 bakes the current frame only. Each frame is a bake of its own.
-- **Frame Blending** (shown when the object bakes in 2 or more frames): **Most Lit** (default: each pixel takes its lightest frame, so a surface one frame leaves open stays lit) or **Average** (the frames averaged, so a shadow only some frames have shows faintly).
+- **Frame Blending** (shown when the object bakes in 2 or more frames): **Most Lit** (default: each pixel takes its lightest frame, so a surface one frame leaves open stays lit), **Average** (the frames averaged, so a shadow only some frames have shows faintly) or **Darkest** (each pixel takes its darkest frame, so a shadow any frame casts stays). Most Lit and Darkest bake every frame with all the samples.
 - **Shared Mesh Blending**, **Bake Copy** and the One Instance lines: see [Shared Meshes](#shared-meshes).
 - **Occluders:** what darkens the object: **Default (Scene Rule)**, **Scene Rule** (every visible mesh near the object, within its distance, except objects tagged **Non-AO-Occluder**, **Invisible**, **Light Portal** or **Decal**), **Self Only** (only the object itself) or **Custom** (see [Custom Occluders](#custom-occluders)).
 - **The motion line,** after a Refresh: **Moves against 3 objects, frames 0 to 100** (the object moves) or **Moving nearby: 3 objects, frames 0 to 100** (something near it moves).
@@ -188,7 +188,7 @@ With **Occluders** set to **Custom**:
 - **Scene as Occluders:** on, the scene rule darkens the object, minus the list's excluded objects, plus its included ones; off, only the list's included objects.
 - **Each row of the list:** **X** removes the row; **+** includes the object (it darkens this object); **-** excludes it (it never darkens this object; the name turns red); the children icon makes the row also cover the object's children at every depth (a row on a child wins).
 - **Pick** (eyedropper field): pick an object to add it to the list without changing the selection. **Clear** empties the list. Rows also come from the Detected list's **+** and **-**.
-- The list belongs to the object the panel shows. With several selected, **Set for All Selected** on the **Occluders** row copies the Occluders choice and **Scene as Occluders**; each object keeps its own list.
+- The list belongs to the object the panel shows. With several selected, the **Occluders** row is marked **(mixed)** when the choice, **Scene as Occluders** or the list differ, and its **Set for All Selected** copies all three, the list with each row's buttons.
 
 ### The Detected List
 
@@ -228,12 +228,12 @@ The AO written from a source instead of traced:
 
 Where the AO goes (see [From Master](#from-master) for the rows every layer shares):
 
-- **Target:** **Separate File** (a file of its own in the **Output Folder**) or **ORM Texture** (the texture in the material's ORM slot, in place: the AO into its red; green, blue and alpha stay). **Roughness** and **Metal** follow the same Target: one Target per texture set for the three.
+- **Target:** **Separate File** (a file of its own in the **Output Folder**) or **Texture Set** (the texture set's ORM texture, the material's ORM slot, in place: the AO into its red; green, blue and alpha stay). **Roughness** and **Metal** share the Target: one ORM texture per texture set, so a line under the row says **Shared with Roughness and Metal**.
 - **Occlusion** (shown when an object of the set has an LO master): **AO**, or the AO combined with the LO by one of the Preview's two mixes, with the **M Level**, **M Contrast**, **M Pivot** and **B (Base)** below it. Texels without an LO keep the AO. GI is never written into the occlusion.
-- **With Separate File:** **Output Folder** (empty: a folder `<blend name>_ao` beside the `.blend`) and **File** (default `<material>_COMP_RGB16.png`; clear it to go back to the default).
+- **With Separate File:** **Output Folder** (empty: a folder `<blend name>_ao` beside the `.blend`; shared with Roughness, Metal, LO, GI and Normal, said under it) and **File** (default `<material>_COMP_RGB16.png`; clear it to go back to the default).
 - **Advanced:**
-  - With ORM Texture, the texture's name. With Separate File, **Resolution** (the size of a new file: the ORM texture's size, or 256 to 8192 pixels per side; an existing file keeps its own, shown as **Resolution: 4096 x 4096 (the file's size)**), **Channels** (**Greyscale**: the AO in red, green and blue; **Red (ORM)**: the AO in red) and, with Red (ORM), **Green and Blue**: **White** (MSFS then uses the material's roughness and metallic factors), **From ORM Texture** (the ORM texture's roughness and metallic; at another size, **Another size: roughness and metallic are resampled** and **Sampling**: **Automatic**, **Nearest** or **Bicubic**) or **Custom** (**Roughness**, default 1.0, and **Metal**, default 0.0, which MSFS multiplies the material's factors by). They fill a new file only, and only what a Roughness or Metal From Master does not write.
-  - **Padding** (default 8 px): the pixels written around each island; the AO's, the roughness's and the metal's.
+  - With Texture Set, the ORM texture's name. With Separate File, **Resolution** (the size of a new file: the ORM texture's size, or 256 to 8192 pixels per side; an existing file keeps its own, shown as **Resolution: 4096 x 4096 (the file's size)**), **Channels** (**Greyscale**: the AO in red, green and blue; **Red (ORM)**: the AO in red) and, with Red (ORM), **Green and Blue**: **White** (MSFS then uses the material's roughness and metallic factors), **From ORM Texture** (the ORM texture's roughness and metallic; at another size, **Another size: roughness and metallic are resampled** and **Sampling**: **Automatic**, **Nearest** or **Bicubic**) or **Custom** (**Roughness**, default 1.0, and **Metal**, default 0.0, which MSFS multiplies the material's factors by). They fill a new file only, and only what a Roughness or Metal From Master does not write.
+  - **Padding** (default 8 px): the pixels written around each island; shared with Roughness, Metal, LO and GI (said under it).
   - **Soften Sharp Edges** and **Width:** convex sharp edges (a lip, a rim) are written as slightly rounded: the darker side brightens toward the brighter side at the edge. Inside corners keep their contact shadow.
   - **Strength** (default 1.0): how much of the AO's darkening is written. 0.5 writes half (black becomes 50 % grey), 0.0 white. To fade only the shading from farther parts, use the **Falloff Curve** instead.
   - **Edge Filter:** how a texture pixel that spans several faces (a fold, a hole's rim, a bevel) blends them, in every layer: **Box** (default: each face by its share of the pixel), **Adaptive** (the pixel's centre counts more, the more so the sharper the fold: crisp edges at folds), or **Wide** (each pixel also takes half a pixel of its neighbours: thin contact shadows and rims as smooth lines, the whole texture slightly softer). Object UV layers always average their 16 master pixels evenly.
@@ -241,7 +241,7 @@ Where the AO goes (see [From Master](#from-master) for the rows every layer shar
 
 ## Curvature
 
-The curvature is a layer of its own: it is computed from the edges of the mesh alone, in its own layout. It needs no AO master and does not change the AO.
+The curvature is a layer of its own: it is computed from the edges of the mesh alone, in its own layout. It needs no AO master and does not change the AO; an object tagged **Skip-AO-Bake** has its curvature as any other.
 
 - **Bake Master: Curvature Width** (a value of the mesh): how far from a sharp edge its curvature band reaches, the same on every island. A changed width makes the layer **Curvature Other Width**. The bake takes seconds per object (no rays).
 - **To Master: Source:** **Texture File** (default: a curvature map, 0.5 flat, **File**, **UV Map** and **Component**), **Vertex Color** (**Read** and **Component**) or **Custom** (the object's own **Curvature** value, 0.5 flat). Use it for a curvature map made elsewhere: it is graded by its mesh alone.
@@ -267,7 +267,7 @@ The curvature is a layer of its own: it is computed from the edges of the mesh a
 ### LO To Master and From Master
 
 - **To Master:** **Write: LO GI** chooses which; each has its own **Source**: **Texture File** (default: **File** and **UV Map**, the LO's **Component**) or **Vertex Color** (**Read**, the LO's **Component**). Such a layer is graded by its mesh alone; Flatten LO set later takes effect at its next To Master or bake.
-- **From Master, Texture Set:** separate files of the texture set in the AO's **Output Folder**: `<material>.lo.png` (grey) and `<material>.gi.png` (colour), white where nothing is written; **Advanced: Padding** (the AO's). LO goes into the texture's occlusion only through the AO's **Occlusion** (see [AO From Master](#ao-from-master)).
+- **From Master, Texture Set:** separate files of the texture set in the AO's **Output Folder**: `<material>.lo.png` (grey) and `<material>.gi.png` (colour), white where nothing is written; **Advanced: Padding** (the AO's). A line under the Output Folder and the Padding names the layers sharing them. LO goes into the texture's occlusion only through the AO's **Occlusion** (see [AO From Master](#ao-from-master)).
 - **From Master, Vertex Color:** the LO into its **LO Component** of the colour attribute **Read** names, or the GI into its colour: one at a time (**Tick LO or GI: they go into the same colour attribute**).
 
 ## Albedo, Roughness, Metal and Emissive
@@ -323,9 +323,9 @@ To paint a mask over a baked layer, write it **To Master** from the vertex colou
 
 ### Channels From Master
 
-- **Albedo:** **Target** **Separate File** (default: **Output Folder**, empty the AO's, and **File**, default `<material>_ALBD_RGB16.png`) or **Base Color Texture** (the texture in the material's base colour slot, in place: red, green and blue; the alpha only with **Alpha** on). **Advanced:** **Alpha** (the set's albedo has an alpha channel: it is written, and a new file is `<material>_ALBD_RGBA16.png`), the slot's texture or the new file's **Resolution**, **Padding**.
-- **Emissive:** **Target** **Separate File** (default: **Output Folder** and **File**, default `<material>.emissive.png`) or **Emissive Texture** (the emissive slot's texture, in place: red, green and blue, alpha stays). **Advanced:** the texture or **Resolution**, **Padding**.
-- **Roughness** and **Metal:** the AO's **Target** (one setting for the three): **ORM Texture** writes the ORM texture's green or blue (**Into the ORM texture's green**); **Separate File** writes `<material>.roughness.png` or `<material>.metal.png` beside the AO's file (16-bit grey). **Advanced: Padding** (the AO's).
+- **Albedo:** **Target** **Separate File** (default: **Output Folder**, empty the AO's, and **File**, default `<material>_ALBD_RGB16.png`) or **Texture Set** (the texture set's Base Color texture, the material's base colour slot, in place: red, green and blue; the alpha only with **Alpha** on). **Advanced:** **Alpha** (the set's albedo has an alpha channel: it is written, and a new file is `<material>_ALBD_RGBA16.png`), the slot's texture or the new file's **Resolution**, **Padding**.
+- **Emissive:** **Target** **Separate File** (default: **Output Folder** and **File**, default `<material>.emissive.png`) or **Texture Set** (the texture set's Emissive texture, the emissive slot's, in place: red, green and blue, alpha stays). **Advanced:** the texture or **Resolution**, **Padding**.
+- **Roughness** and **Metal:** the AO's **Target** (one setting for the three, **Shared with AO and Metal** under it in the Roughness tab): **Texture Set** writes the ORM texture's green or blue (**Into the ORM texture's green**); **Separate File** writes `<material>.roughness.png` or `<material>.metal.png` beside the AO's file (16-bit grey, at the AO file's Resolution). **Advanced: Padding** (the AO's, shared).
 - With the slot texture as target, an 8-bit file is written as 16-bit (**8-bit file: written as 16-bit**), its values kept.
 
 ## Normal
@@ -337,7 +337,7 @@ The Normal layer holds the surface direction, kept in the object's space, so it 
 - **The DirectX convention:** tangent-space maps are read and written as MSFS wants them, DirectX (green down). There is no OpenGL choice.
 - **Replace only:** a normal is not blended, and it is not painted in Edit Mode (**The normal is not painted: Object Mode**).
 - Its **Master Layout** section is inside the To Master tab. A normal from any source is graded by its mesh alone.
-- **From Master:** **Target** **Separate File** (default: `<material>.normal.png` in the AO's **Output Folder**, 16-bit RGB, flat where nothing is written) or **Texture Set** (the texture in the material's Normal slot, in place, at its own size and bit depth; alpha stays; a copy of the file is kept in the bake folder before the first write). **Space:** **Tangent** (default: the tangent space of the texture set's UV map, DirectX) or **Object**. **Advanced:** **Resolution** of a new file (the AO's setting) and **Padding** (default 8 px).
+- **From Master:** **Target** **Separate File** (default: `<material>.normal.png` in the AO's **Output Folder**, 16-bit RGB, flat where nothing is written) or **Texture Set** (the texture in the material's Normal slot, in place, at its own size and bit depth; alpha stays; a copy of the file is kept in the bake folder before the first write). **Space:** **Tangent** (default: the tangent space of the texture set's UV map, DirectX) or **Object**. **Advanced:** the Normal's own **Resolution** of a new file (per texture set; it started at the AO's when the file was first opened with this version) and **Padding** (default 8 px). The Output Folder is the AO's, shared (said under it).
 
 ## From Master
 
@@ -345,7 +345,7 @@ Every layer's **From Master** tab writes its master into the texture set, or int
 
 - **Write Into** (AO, Albedo, Roughness, Metal, Emissive, LO and GI): **Texture Set** or **Vertex Color** (see [Fetch](#fetch-masters-into-the-vertex-colour)). Curvature and Normal write into the texture set only.
 - **Texture Set** (after a Refresh): a drop-down of the shown object's texture sets, to see and change each one's settings. Below it, the set's tick and **NAME: 12 objects write it**: unticked, From Master leaves the set as it is.
-- **Write** (a setting of each texture set; **Default** follows Default Settings' **Write**, named beside it):
+- **Write** (a setting of each texture set; **Default** follows Default Settings' **Write** and names it, for example **Default (Selected Objects Only)**):
   - **Selected Objects Only** (the default): the texels of the selected objects (where they lie over another object of the set, the one written on top) and their padding; every other texel of the file stays as it was.
   - **All Objects Sharing the Material:** every object of the texture set.
 - **Target:** **Separate File** or the texture set's own texture, in place (see each layer). A layer without a slot in the MSFS material (Curvature, LO, GI) has Separate File only.
@@ -355,11 +355,11 @@ Every layer's **From Master** tab writes its master into the texture set, or int
 
 | Layer | In place (Target) | Separate File |
 | :--- | :--- | :--- |
-| AO | red of the ORM slot's texture (**ORM Texture**) | `<material>_COMP_RGB16.png` (or its **File**) in the AO's folder |
+| AO | red of the ORM slot's texture (**Texture Set**) | `<material>_COMP_RGB16.png` (or its **File**) in the AO's folder |
 | Roughness | green of the ORM slot's texture (the AO's Target) | `<material>.roughness.png` in the AO's folder |
 | Metal | blue of the ORM slot's texture (the AO's Target) | `<material>.metal.png` in the AO's folder |
-| Albedo | the base colour slot's texture (**Base Color Texture**) | `<material>_ALBD_RGB16.png` (or its **File**) in its folder |
-| Emissive | the emissive slot's texture (**Emissive Texture**) | `<material>.emissive.png` (or its **File**) in its folder |
+| Albedo | the base colour slot's texture (**Texture Set**) | `<material>_ALBD_RGB16.png` (or its **File**) in its folder |
+| Emissive | the emissive slot's texture (**Texture Set**) | `<material>.emissive.png` (or its **File**) in its folder |
 | Normal | the Normal slot's texture (**Texture Set**) | `<material>.normal.png` in the AO's folder |
 | Curvature | (always a separate file) | `<material>_curvature.png` (or its **File**) in its folder |
 | LO, GI | (always separate files) | `<material>.lo.png`, `<material>.gi.png` in the AO's folder |
@@ -412,7 +412,7 @@ What the panel shows:
 - **The overall bar:** **1 Done, 4 Pending, spent 11:23, left 3:10**.
 - **One box per job,** for example **AO Bake Master [4 Objects]** or **Albedo From Master [2 Objects]**, with its state icon and, when it is finished, its time. **X** removes a pending, paused, failed or cancelled job; finished jobs stay until **Clear**. The fold arrow shows its objects, each with its result; a pending job's objects each have an **X** too.
 - **The running job:** its bar, the object, and **Tile 2 of 8** and **Frame 3 of 5** where they apply.
-- **A finished job:** its last report lines. A finished blend job has **Undo Blend**.
+- **A finished job:** its last report lines. A finished blend job has **Undo Blend** (the last blend of that job's objects, whatever is selected).
 
 **A job keeps what it was given:** the selected objects (by name), their meshes, the frame and every value as they were at its click. Changing a value afterwards does not change a queued job.
 
@@ -446,7 +446,7 @@ The toggles of each tag in the [Tags](fss-tools.md#tags) panel act in the bake o
 
 - **Non-AO-Occluder:** the object never darkens other objects in the AO, and blocks no light in LO and GI. It still gets a master of its own.
 - **Non-Light-Occluder:** the object blocks no light in LO and GI, for moving parts whose shadow would stay where they stood, such as a yoke. The AO still sees it.
-- **Skip-AO-Bake:** the object gets a master of the material channels only (no AO, Curvature, LO or GI). It still darkens other objects.
+- **Skip-AO-Bake:** the object gets no AO, LO or GI; its master holds the material channels, the Curvature (**Bake Master** and **To Master** as for any object) and the Normal. It still darkens other objects.
 - With **Non-AO-Occluder** and **Skip-AO-Bake** both on, the object neither darkens nor gets an AO: suits collision meshes, clickspots and helpers.
 - **Light Portal:** the openings the light of LO and GI comes in by (the windows): they shine white from both sides, get no master and darken nothing.
 - **Decal:** the object gets no master of any layer and casts no AO. In LO and GI its front shows its colour and alpha, its back lets all light through.
