@@ -221,6 +221,12 @@ def available_layers():
     return [key for key, *_r in LAYERS if key in have]
 
 
+def no_ao_kinds():
+    """The layers a set of the material channels alone has none of (auto-bake decision 110): AO, LO and GI; its
+    curvature it has (bake panel decision 25), except under the rule before decision 62 (the AO's layout)."""
+    return ('ao', 'lo', 'gi') if store.core.LAYER_LAYOUTS else ('ao', 'curv', 'lo', 'gi')
+
+
 def sets_with_layer(layer):
     """Decision 56 (Preview All): the texture sets of the last Refresh with a master of the layer (of a combination:
     of its LO or GI), sorted."""
@@ -229,7 +235,7 @@ def sets_with_layer(layer):
     items = store._state.get('items') or {}
     out = []
     for name, row in (store._state.get('sets') or {}).items():
-        if row.get('channels_only') and KINDS[key] in ('ao', 'curv', 'lo', 'gi'):
+        if row.get('channels_only') and KINDS[key] in no_ao_kinds():
             continue
         if any(key in _item_layers(items.get(s) or {}) for s in row.get('items', ())):
             out.append(name)
@@ -239,9 +245,10 @@ def sets_with_layer(layer):
 def sets_for_all(layer):
     """Preview All (light-occlusion journal decision 58): every texture set of the last Refresh (the Texture Target
     list) the layer applies to, with or without masters of it: a set without one shows magenta on all its faces. A set
-    whose objects skip the AO bake (auto-bake decision 110) has no AO, curvature, LO or GI: left out of those."""
+    whose objects skip the AO bake (auto-bake decision 110) has no AO, LO or GI: left out of those (its curvature it
+    has, bake panel decision 25)."""
     parts = COMPOSITES.get(layer, (layer,))
-    no_ao = any(KINDS[p] in ('ao', 'curv', 'lo', 'gi') for p in parts)
+    no_ao = any(KINDS[p] in no_ao_kinds() for p in parts)
     return sorted(name for name, row in (store._state.get('sets') or {}).items()
                   if not (no_ao and row.get('channels_only')))
 
@@ -1017,8 +1024,8 @@ def build_steps(context, material, layer, size, ctx_cache=None, on_step=None, po
     row = store._state['sets'].get(material.name)
     if row is None:
         return dict(error='not in the last Refresh (press Refresh)')
-    if any(KINDS[p] in ('ao', 'curv', 'lo', 'gi') for p in parts) and row.get('channels_only'):
-        return dict(error='its objects skip the AO bake: no AO or curvature')  # auto-bake decision 110: no AO
+    if any(KINDS[p] in no_ao_kinds() for p in parts) and row.get('channels_only'):
+        return dict(error='its objects skip the AO bake: no AO')  # auto-bake decision 110: no AO
     stems = list(row.get('items', ()))
     if (need is None or set(need) >= set(stems)) and not _any_master(stems, parts):  # decision 67
         uv, note = set_uv(material)

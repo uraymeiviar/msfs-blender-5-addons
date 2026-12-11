@@ -2151,8 +2151,9 @@ class FSS_OT_AOBakeStart(bpy.types.Operator):
 
     def _plan_to_master(self, context, s):
         """Bake-panel redesign hand-off 3b: a To Master job writes the chosen layers of each selected master from
-        their sources, whatever their grades (the source replaces the master's layer or blends into it); the AO,
-        the curvature, LO and GI not for a master of the material channels alone (decision 110)."""
+        their sources, whatever their grades (the source replaces the master's layer or blends into it); the AO, LO
+        and GI not for a master of the material channels alone (decision 110), its curvature as any master's (bake
+        panel decision 25, in the curvature's own layout)."""
         items = store._state['items']
         groups = bake_groups(s) + (['normal'] if getattr(s, 'bake_normal', False) else [])  # hand-off 6
         lo_groups = store.lo_layers_wanted(s)
@@ -2160,8 +2161,9 @@ class FSS_OT_AOBakeStart(bpy.types.Operator):
         for stem in store.items_for_objects(context.selected_objects):
             it = items[stem]
             co = bool(it.get('channels_only'))
-            ao, cm = bool(s.bake_ao) and not co, bool(s.curvature) and not co
-            if co and (s.bake_ao or s.curvature or lo_groups):
+            ao = bool(s.bake_ao) and not co
+            cm = bool(s.curvature) and (not co or store.core.LAYER_LAYOUTS)  # decision 25
+            if co and (s.bake_ao or lo_groups or (s.curvature and not cm)):
                 only.append(it['name'])
             if groups:
                 channels[stem] = list(groups)
@@ -2170,8 +2172,8 @@ class FSS_OT_AOBakeStart(bpy.types.Operator):
             if ao or cm or channels.get(stem):
                 what[stem] = (ao, cm, False)
         if only:
-            self.report({'WARNING'}, f"To Master: {len(only)} object(s) bake the material channels only (Skip AO "
-                        f"Bake): {', '.join(only[:5])}")
+            self.report({'WARNING'}, f"To Master: {len(only)} object(s) get no AO, LO or GI (Skip AO Bake): "
+                        f"{', '.join(only[:5])}")
         if not what and not lo:
             self.report({'INFO'}, 'To Master: nothing to write')
             return {'CANCELLED'}
@@ -3250,7 +3252,7 @@ def target_problems(context, material, groups=None):
         s = SimpleNamespace(apply_ao='ao' in groups, apply_cm='curv' in groups, apply_normal='normal' in groups,
                             **{f'apply_{g}': g in groups for g in store.core.CHANNEL_GROUPS + store.core.LO_GROUPS})
     out = []
-    no_ao = set_channels_only(material)  # decision 110: no AO or curvature applied to it
+    no_ao = set_channels_only(material)  # decision 110: no AO applied to it (bake panel decision 25: its curvature)
     orm_users = (s.apply_ao and not no_ao) or s.apply_rough or s.apply_metal
     if orm_users and a.target == 'ORM':
         orm = apply_mod.orm_image(material)
@@ -3274,7 +3276,8 @@ def target_problems(context, material, groups=None):
             out.append('No texture in the normal slot')
         elif not path or not os.path.isfile(path):
             out.append(f'Normal texture file not found: {path or image.name}')
-    for kind, on in (('ao', orm_users and a.target == 'FILE'), ('curv', s.apply_cm and not no_ao),
+    for kind, on in (('ao', orm_users and a.target == 'FILE'),
+                     ('curv', s.apply_cm and (not no_ao or store.core.LAYER_LAYOUTS)),
                      ('albedo', s.apply_albedo and a.albedo_target == 'FILE'),
                      ('emis', s.apply_emis and a.emis_target == 'FILE'),
                      ('ao', getattr(s, 'apply_normal', False) and getattr(a, 'normal_target', 'FILE') == 'FILE'),

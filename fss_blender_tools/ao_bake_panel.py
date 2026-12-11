@@ -97,8 +97,10 @@ def layer_state(item, layer):
 
     def own(g, grade):
         return 'LAYOUT' if grade == 'UP_TO_DATE' and lay.get(g) else grade
-    if layer == 'CURV':
-        return None if item.get('channels_only') else own('curv', item.get('cm_grade', 'MISSING'))
+    if layer == 'CURV':  # decision 25: a master of the material channels alone has its curvature too
+        if item.get('channels_only') and not store.core.LAYER_LAYOUTS:
+            return None
+        return own('curv', item.get('cm_grade', 'MISSING'))
     if layer in ('LO', 'GI'):
         if item.get('channels_only'):
             return None
