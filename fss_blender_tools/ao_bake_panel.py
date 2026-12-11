@@ -307,6 +307,8 @@ def assigned(obj, layer):
 
 
 def state_line(obj, item, layer):
+    if item is None:  # before a Refresh, every layer (the LO's too, hand-off 8)
+        return 'Refresh to see the state', 'BLANK1'
     st = layer_state(item, layer)
     if layer == 'LO':
         a, b = layer_state(item, 'LO'), layer_state(item, 'GI')
@@ -315,8 +317,6 @@ def state_line(obj, item, layer):
         if a == b:
             return STATE_NAMES.get(a, a), 'CHECKMARK' if a in ('UP_TO_DATE', 'WHITE') else 'ERROR'
         return f'LO {STATE_NAMES.get(a, a)}, GI {STATE_NAMES.get(b, b)}', 'ERROR'
-    if item is None:
-        return 'Refresh to see the state', 'BLANK1'
     if st is None:
         return 'Not baked (material channels only)', 'BLANK1'
     if st == 'MISSING' and layer != 'CURV':
