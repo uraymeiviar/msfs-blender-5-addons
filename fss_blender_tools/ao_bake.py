@@ -2235,8 +2235,9 @@ class FSS_OT_AOBakeCancel(bpy.types.Operator):
         return {'FINISHED'}
 
 
-def blend_undo_stems(context):
-    """Light-occlusion journal decision 70: the selected objects' masters whose last blend can be undone."""
+def blend_undo_stems(context, objects=None):
+    """Light-occlusion journal decision 70: the masters of these objects (None: the selected objects) whose last blend
+    can be undone."""
     folder = store.bake_folder()
     if not folder or store._state.get('refreshed') is None:
         return []
@@ -2245,26 +2246,46 @@ def blend_undo_stems(context):
     except OSError:
         return []
     masters = store.read_index(folder).get('masters', {})
-    return [stem for stem in store.items_for_objects(context.selected_objects) if stem + '.json' in have
+    objs = context.selected_objects if objects is None else objects
+    return [stem for stem in store.items_for_objects(objs) if stem + '.json' in have
             and blend_mod.undo_problem(folder, stem, masters.get(stem), blend_mod.undo_record(folder, stem)) is None]
+
+
+def job_undo_objects(job_id):
+    """Bake panel hand-off 8: the objects of a queue job (its entry's Undo Blend), None when the job is gone."""
+    job = queue.job_of(job_id)
+    return None if job is None else queue.job_objects(job)[0]
 
 
 class FSS_OT_AOBlendUndo(bpy.types.Operator):
     bl_idname = 'fss.ao_blend_undo'
     bl_label = 'Undo Blend'
-    bl_description = ("Take back the last Blend Run of the selected objects' masters: their AO, LO and GI as before "
-                      "it (one step; not once that layer was baked again)")
+    bl_description = ("Take back the last blend of this job's objects' masters, whatever is selected: every layer it "
+                      "blended (Bake Master of AO, LO and GI; To Master of AO, Curvature, LO, GI, Albedo, Roughness, "
+                      "Metal and Emissive) as before it. One step; not once that layer was baked or written again")
     bl_options = {'REGISTER'}
+
+    job: bpy.props.IntProperty(default=0, options={'HIDDEN', 'SKIP_SAVE'})  # the queue entry's job; 0: the selection
 
     @classmethod
     def poll(cls, context):
         return (_available(cls) and context.mode == 'OBJECT' and not store.running() and _apply_run['gen'] is None
-                and bool(blend_undo_stems(context)))
+                and not queue.active())
 
     def execute(self, context):
         folder = store.bake_folder()
+        objs = None
+        if self.job:  # hand-off 8: the job's objects, not the selection
+            objs = job_undo_objects(self.job)
+            if objs is None:
+                self.report({'WARNING'}, 'Undo Blend: the job is no longer in the queue')
+                return {'CANCELLED'}
+        stems = blend_undo_stems(context, objs)
+        if not stems:
+            self.report({'WARNING'}, 'Undo Blend: nothing to undo')
+            return {'CANCELLED'}
         preview.cancel_copy('a blend undone')
-        rep = blend_mod.undo(folder, blend_undo_stems(context))
+        rep = blend_mod.undo(folder, stems)
         for line in rep['lines']:
             print('AO Run:', line)
         _state(context).report = '\n'.join(['Undo Blend'] + rep['lines'])
