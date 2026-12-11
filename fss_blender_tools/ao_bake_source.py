@@ -344,12 +344,17 @@ def to_master_item(item, coll):
     if item.get('layer') == 'LO':
         groups = [g for g in core.LO_GROUPS if g in (item.get('lo') or ())]
         return (yield from direct_item(item, groups, 'lo'))
+    normal = 'normal' in (item.get('channels') or ())  # bake panel hand-off 6: the Normal layer's own module
+    if normal:
+        item = dict(item, channels=[g for g in item['channels'] if g != 'normal'])
     legacy, vc_ao, direct = routes(item)
     results = []
     if legacy or vc_ao:
         results.append((yield from R.channel_item(dict(item, channels=legacy, cm=False), coll, ao=vc_ao)))
     if direct:
         results.append((yield from direct_item(item, direct, 'ao')))
+    if normal:
+        results.append((yield from R.normal_module().normal_item(item, coll)))
     if not results:
         return dict(status='skipped', reason='nothing to write')
     baked = [r for r in results if r.get('status') == 'baked']

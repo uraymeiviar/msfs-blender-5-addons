@@ -273,6 +273,23 @@ CURV_SOURCES = [
 LO_SOURCES = [
     ('TEXTURE_FILE', 'Texture File', "A texture file of the object's, read as it is through the UV map chosen", 0),
     ('VERTEX_COLOR', 'Vertex Color', "A colour attribute of the mesh (Read)", 1)]
+# bake panel hand-off 6 (decisions 11, 42, 43, 61; P-6a, P-6b): the Normal layer's To Master sources and the space
+# a normal map is read in; From Master's space and Write (decision 60)
+NORMAL_SOURCES = [
+    ('TEXTURE_SLOT', 'Texture Slot', "The texture in the Normal slot of the object's texture set, read through its "
+     "UV map", 0),
+    ('TEXTURE_FILE', 'Texture File', "A normal map of the object's, read through the UV map chosen", 1),
+    ('MATERIAL', 'Material', "The normal the object's material gives (its normal map, bump and the mesh), baked by "
+     "Cycles in object space; costs a Cycles bake of every tile", 2),
+    ('MESH', 'Mesh', "The mesh's own smooth normals: a flat normal map", 3)]
+NORMAL_SPACES = [
+    ('TANGENT', 'Tangent', "A tangent-space normal map (the MSFS kind): DirectX, green down, in the tangent space of "
+     "its UV map", 0),
+    ('OBJECT', 'Object', "An object-space normal map: each texel the normal's X, Y, Z in the object's space", 1)]
+WRITE_ITEMS = [
+    ('SELECTED', 'Selected Objects Only', "Writes the texels of the selected objects (where they lie over another "
+     "object of the texture set, the one Apply puts on top) and their padding; every other texel stays", 1),
+    ('ALL', 'All Objects Sharing the Material', "Writes every object of the texture set", 2)]
 COMPONENT_ITEMS = [('R', 'Red', 'The red component'), ('G', 'Green', 'The green component'),
                    ('B', 'Blue', 'The blue component'), ('A', 'Alpha', 'The alpha (a file without one: 1)')]
 
@@ -558,6 +575,25 @@ class FSS_AOBakeSettings(bpy.types.PropertyGroup):
     apply_emis: bpy.props.BoolProperty(name="Emissive", default=False,
                                        description="Run writes the emissive masters where Texture Target's Emissive "
                                        "says: the emissive texture, or <material>.emissive.png")
+    # bake panel hand-off 6: the Normal layer
+    bake_normal: bpy.props.BoolProperty(name="Normal", default=False,
+                                        description="To Master writes the selected objects' normal masters from "
+                                        "their Normal source")
+    apply_normal: bpy.props.BoolProperty(name="Normal", default=False,
+                                         description="From Master writes the normal masters where the texture set's "
+                                         "Normal Target says: the normal texture, or <material>.normal.png")
+    normal_source: bpy.props.EnumProperty(name="Normal", items=NORMAL_SOURCES, default='TEXTURE_SLOT',
+                                          description="Where To Master takes the normal from")
+    normal_map_space: bpy.props.EnumProperty(name="Space", items=NORMAL_SPACES, default='TANGENT',
+                                             description="The space the normal map of Texture Slot or Texture File "
+                                             "is in")
+    normal_padding: bpy.props.IntProperty(name="Padding", default=8, min=0, max=64, subtype='PIXEL',
+                                          update=preview.on_copy_setting,
+                                          description="Pixels written around each island by From Master, in the "
+                                          "normal map")
+    apply_write: bpy.props.EnumProperty(name="Write", items=WRITE_ITEMS, default='SELECTED',
+                                        description="Decision 60: what From Master writes into a texture set whose "
+                                        "Write is Default")
     # light-occlusion journal decision 16 (P15 to P18): the LO and GI bakes, Cycles only, the light coming in through
     # the Light Portals
     bake_lo: bpy.props.BoolProperty(name="LO", default=False,
@@ -1145,7 +1181,8 @@ class FSS_AOObjectSettings(bpy.types.PropertyGroup):
 
 
 for _g, _what in (('ao', 'AO'), ('curv', 'curvature'), ('lo', 'LO'), ('gi', 'GI tint'), ('albedo', 'albedo'),
-                  ('rough', 'roughness'), ('metal', 'metal'), ('emis', 'emissive colour')):
+                  ('rough', 'roughness'), ('metal', 'metal'), ('emis', 'emissive colour'),
+                  ('normal', 'normal map')):
     FSS_AOObjectSettings.__annotations__[f'tex_file_{_g}'] = bpy.props.StringProperty(
         name="File", subtype='FILE_PATH',
         description=f"To Master's Texture File of the {_what}: read as it is, through the UV map below")
@@ -1153,6 +1190,14 @@ for _g, _what in (('ao', 'AO'), ('curv', 'curvature'), ('lo', 'LO'), ('gi', 'GI 
         name="UV Map", description="The UV map the texture file is read through (empty: the texture set's, the one "
         "the master is laid out from)")
 
+
+# bake panel redesign decision 62 (hand-off 6): the Normal master's own layout settings, Default Settings' copies of the
+# master layout's (the same defaults, limits and tooltips), per mesh with Default
+NORMAL_LAYOUT_KEYS = ('master_layout', 'fold_angle', 'shape_cut', 'split_seams', 'density_mode', 'density_px_cm',
+                      'density_factor')
+for _k in NORMAL_LAYOUT_KEYS:
+    _a = FSS_AOBakeSettings.__annotations__[_k]
+    FSS_AOBakeSettings.__annotations__[f'normal_{_k}'] = _a.function(**_a.keywords)
 
 # bake-panel redesign hand-off 3a (decisions 6, 48, 52): the per-mesh and per-object values with Default
 FSS_AOMeshSettings.__annotations__.update(values.annotations(FSS_AOBakeSettings, 'MESH'))
@@ -1205,6 +1250,16 @@ def _set_file_name(self, value):
 class FSS_AOApplySettings(bpy.types.PropertyGroup):
     use: bpy.props.BoolProperty(name="Apply", default=True,
                                 description="From Master writes this texture set (unticked: it is left as it is)")
+    write: bpy.props.EnumProperty(name="Write", default='DEFAULT', items=[  # decision 60
+        ('DEFAULT', 'Default', "As Default Settings' Write (Selected Objects Only unless changed)", 0)] + WRITE_ITEMS,
+        description="What From Master writes into this texture set")
+    normal_target: bpy.props.EnumProperty(name="Target", default='FILE', items=[  # bake panel hand-off 6
+        ('FILE', 'Separate File', "<material>.normal.png in the Output Folder, 16-bit RGB"),
+        ('SLOT', 'Texture Set', "The texture in the material's Normal slot, in place, at its own size and bit depth; "
+         "alpha stays")], description="Where From Master writes the normal")
+    normal_space: bpy.props.EnumProperty(name="Space", items=NORMAL_SPACES, default='TANGENT',
+                                         description="The space From Master writes the normal in: tangent space of "
+                                         "the texture set's UV map (DirectX, the MSFS kind) or object space")
     target: bpy.props.EnumProperty(name="Target", default='FILE', items=[
         ('FILE', 'Separate File', 'A file of its own in the output folder (Roughness and Metal: '
          '<material>.roughness.png and <material>.metal.png beside it)'),
@@ -2051,7 +2106,7 @@ class FSS_OT_AOBakeStart(bpy.types.Operator):
         their sources, whatever their grades (the source replaces the master's layer or blends into it); the AO,
         the curvature, LO and GI not for a master of the material channels alone (decision 110)."""
         items = store._state['items']
-        groups = bake_groups(s)
+        groups = bake_groups(s) + (['normal'] if getattr(s, 'bake_normal', False) else [])  # hand-off 6
         lo_groups = store.lo_layers_wanted(s)
         what, channels, lo, only = {}, {}, {}, []
         for stem in store.items_for_objects(context.selected_objects):
@@ -3144,7 +3199,7 @@ def target_problems(context, material, groups=None):
     s = context.scene.fss_ao_bake
     if groups is not None:
         from types import SimpleNamespace
-        s = SimpleNamespace(apply_ao='ao' in groups, apply_cm='curv' in groups,
+        s = SimpleNamespace(apply_ao='ao' in groups, apply_cm='curv' in groups, apply_normal='normal' in groups,
                             **{f'apply_{g}': g in groups for g in store.core.CHANNEL_GROUPS + store.core.LO_GROUPS})
     out = []
     no_ao = set_channels_only(material)  # decision 110: no AO or curvature applied to it
@@ -3164,9 +3219,17 @@ def target_problems(context, material, groups=None):
                 out.append(f'No texture in the {slot} slot')
             elif not path or not os.path.isfile(path):
                 out.append(f'{label} file not found: {path or image.name}')
+    if getattr(s, 'apply_normal', False) and getattr(a, 'normal_target', 'FILE') == 'SLOT':  # hand-off 6
+        image = getattr(material, 'msfs_normal_texture', None)
+        path = apply_mod.image_path(image) if isinstance(image, bpy.types.Image) else ''
+        if not isinstance(image, bpy.types.Image):
+            out.append('No texture in the normal slot')
+        elif not path or not os.path.isfile(path):
+            out.append(f'Normal texture file not found: {path or image.name}')
     for kind, on in (('ao', orm_users and a.target == 'FILE'), ('curv', s.apply_cm and not no_ao),
                      ('albedo', s.apply_albedo and a.albedo_target == 'FILE'),
                      ('emis', s.apply_emis and a.emis_target == 'FILE'),
+                     ('ao', getattr(s, 'apply_normal', False) and getattr(a, 'normal_target', 'FILE') == 'FILE'),
                      ('ao', getattr(s, 'apply_lo', False) or getattr(s, 'apply_gi', False))):  # hand-off 3b
         if on:
             folder = apply_mod.output_folder(context.scene, kind)

@@ -38,6 +38,11 @@ not loaded): the AO Bake panel shows it, its operators refuse, and the bake's ru
   sources (the barycentric weights, the skirt's through its source triangle, the corners interpolated, the bilinear
   read with Repeat, the component picked, the sRGB encode of a vertex colour, quantized); source_blend() is Blend with
   Master's four methods (decision 19) on rows of 16-bit values.
+- The Normal layer (interface version 16, bake panel journal hand-off 6, decisions 42, 43 and 61): NormalSource() is
+  a normal layer's source (the corner normals, or a normal map with its UVs and, in tangent space, the corners'
+  tangent frames); normal_master() writes every texel of a master's map from it, normal_grow() grows a Cycles bake's
+  texels into the rest of the map; normal_write() and normal_read() are the master's float32 RGB lossless JPEG XL;
+  normal_apply() writes a texture set's target from its objects' masters in tangent or object space.
 
 Each part gives the same result at any thread count; the tests compare them with the values recorded from the Python
 code they replaced (tests/data/ao_native_reference.json), so the masters already baked stay valid.
@@ -53,7 +58,7 @@ import numpy as np
 
 LIB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'lib', 'ao_copy', 'windows-x64')
 DLL = 'fss_ao_copy.dll'
-VERSION = 15  # the interface this module expects (fss_ao_copy_version)
+VERSION = 16  # the interface this module expects (fss_ao_copy_version)
 CPUS = os.cpu_count() or 2  # the PC's logical processors
 THREADS = max(2, CPUS // 2)  # Threads 0, Auto (apply-native-copy decision 5): half the logical processors, at least 2
 MAX_LEVEL = 64  # sub-samples per pixel axis the DLL takes at most (copy_master's kmax is 16)
@@ -134,6 +139,26 @@ class SourceStruct(Structure):
     _fields_ = [('kind', c_int64), ('n_out', c_int64), ('comp', c_int64), ('srgb', c_int64), ('value', c_void_p),
                 ('corners', c_void_p), ('D', c_int64), ('n_tris', c_int64), ('tex', c_void_p), ('n_tex', c_int64),
                 ('tex_of', c_void_p)]
+
+
+class NormalSourceStruct(Structure):
+    """fss_ao_normal_source: a normal layer's source, every field 8 bytes."""
+    _fields_ = [('kind', c_int64), ('space', c_int64), ('n_tris', c_int64), ('normal', c_void_p), ('tangent', c_void_p),
+                ('sign', c_void_p), ('uv', c_void_p), ('tex', c_void_p), ('n_tex', c_int64), ('tex_of', c_void_p)]
+
+
+class NormalTargetStruct(Structure):
+    """fss_ao_normal_target: From Master's target of the normal, every field 8 bytes."""
+    _fields_ = [('W', c_int64), ('H', c_int64), ('C', c_int64), ('pixels', c_void_p), ('maxv', c_int64),
+                ('padding', c_int64), ('space', c_int64), ('written', c_void_p), ('missing', c_void_p),
+                ('owner', c_void_p)]
+
+
+class NormalPartStruct(Structure):
+    """fss_ao_normal_part: one object's triangles of a texture set, every field 8 bytes."""
+    _fields_ = [('n_tris', c_int64), ('uv', c_void_p), ('normal', c_void_p), ('tangent', c_void_p), ('sign', c_void_p),
+                ('muv', c_void_p), ('master', c_void_p), ('mW', c_int64), ('mH', c_int64), ('write', c_int64),
+                ('label', c_int64)]
 
 
 class MapStats(Structure):
@@ -253,6 +278,14 @@ def load():
                                                p, i64, i64, p]),
             'fss_ao_source_blend': (c_int32, [p, p, p, i64, i64, c_double, i64, i64, p]),
             'fss_ao_source_srgb': (c_int32, [p, i64, i64, p]),
+            'fss_ao_normal_master': (c_int32, [POINTER(NormalSourceStruct), p, p, i64, i64, p, i64, p, p]),
+            'fss_ao_normal_grow': (c_int32, [p, i64, i64, p, p, i64, i64, p]),
+            'fss_ao_normal_tile': (c_int32, [p, p, p, i64, i64, i64, i64, i64, i64, p, p, p, i64, i64, p]),
+            'fss_ao_normal_write': (c_int32, [c_wchar_p, c_wchar_p, i64, i64, p, i64, i64, POINTER(c_int64), c_char_p,
+                                              i64]),
+            'fss_ao_normal_read': (c_int32, [c_wchar_p, c_wchar_p, POINTER(c_int64), POINTER(c_int64), p, i64, i64,
+                                             c_char_p, i64]),
+            'fss_ao_normal_apply': (c_int32, [POINTER(NormalTargetStruct), p, i64, i64, p]),
         }
         for name, (res, args) in sig.items():
             fn = getattr(dll, name)
@@ -1460,3 +1493,203 @@ def source_srgb(values, decode=False):
     out = np.empty(v.shape, np.float64)
     _check(dll.fss_ao_source_srgb(_addr(v), int(v.size), int(bool(decode)), _addr(out)), 'source_srgb')
     return out
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# The Normal layer (interface version 16, bake panel journal hand-off 6)
+# ---------------------------------------------------------------------------------------------------------------------
+
+NORMAL_SPACES = {'TANGENT': 0, 'OBJECT': 1}
+
+
+class NormalSource:
+    """A normal layer's source for normal_master: kind 'MESH' (normal: the corner normals (T, 3, 3), object space) or
+    'MAP' (also uv (T, 3, 2), textures [Texture] of 3 or 4 components and tex_of (T,); space 'TANGENT' with tangent
+    (T, 3, 3) and sign (T, 3), the corners' MikkTSpace frame of that UV map; or 'OBJECT')."""
+
+    def __init__(self, kind, normal, space='TANGENT', uv=None, tangent=None, sign=None, textures=(), tex_of=None):
+        nm = np.ascontiguousarray(normal, np.float64)
+        if nm.ndim != 3 or nm.shape[1:] != (3, 3):
+            raise ValueError('NormalSource: corner normals (T, 3, 3)')
+        T = nm.shape[0]
+        self._keep = [nm]
+        uv_ = tg = sg = tof = tex = None
+        n_tex = 0
+        if kind == 'MAP':
+            uv_ = np.ascontiguousarray(uv, np.float64)
+            if uv_.shape != (T, 3, 2):
+                raise ValueError('NormalSource: corner UVs (T, 3, 2)')
+            if space == 'TANGENT':
+                tg = np.ascontiguousarray(tangent, np.float64)
+                sg = np.ascontiguousarray(sign, np.float64)
+                if tg.shape != (T, 3, 3) or sg.shape != (T, 3):
+                    raise ValueError('NormalSource: corner tangents (T, 3, 3) and signs (T, 3)')
+            textures = list(textures)
+            if not textures or any(t.C < 3 for t in textures):
+                raise ValueError('NormalSource: textures of 3 or 4 components')
+            tex = (TextureStruct * len(textures))(*[t.struct for t in textures])
+            n_tex = len(textures)
+            tof = np.ascontiguousarray(tex_of, np.int64)
+            if tof.shape != (T,):
+                raise ValueError('NormalSource: a texture per triangle')
+            self._keep += textures
+        elif kind != 'MESH':
+            raise ValueError(f'NormalSource: no kind {kind}')
+        self._keep += [uv_, tg, sg, tof, tex]
+        self.struct = NormalSourceStruct(0 if kind == 'MESH' else 1, NORMAL_SPACES[space], T, _addr(nm),
+                                         None if tg is None else _addr(tg), None if sg is None else _addr(sg),
+                                         None if uv_ is None else _addr(uv_),
+                                         None if tex is None else ctypes.addressof(tex), n_tex,
+                                         None if tof is None else _addr(tof))
+
+
+def normal_master(source, muv, codes, out=None, have=None, threads=None):
+    """fss_ao_normal_master: every filled texel of the map (codes (H, W) int32, row 0 the bottom) without a value
+    (have None, or have 0) takes the source's normal at its centre on its face (muv (T, 3, 2) master px); out (H, W, 3)
+    float32 (made when None), texels the map does not fill 0. Returns (out, counts dict)."""
+    dll = loaded()
+    c = np.ascontiguousarray(codes, np.int32)
+    H, W = c.shape
+    mu = np.ascontiguousarray(muv, np.float64)
+    if mu.ndim != 3 or mu.shape[1:] != (3, 2) or mu.shape[0] < source.struct.n_tris:
+        raise ValueError('normal_master: the master px of every triangle of the source')
+    if out is None:
+        out = np.zeros((H, W, 3), np.float32)
+    if out.dtype != np.float32 or out.shape != (H, W, 3) or not out.flags.c_contiguous:
+        raise ValueError('normal_master: out (H, W, 3) float32, contiguous')
+    if have is not None and (have.dtype != np.uint8 or have.shape != (H, W) or not have.flags.c_contiguous):
+        raise ValueError('normal_master: have (H, W) uint8, contiguous')
+    cnt = np.zeros(3, np.int64)
+    _check(dll.fss_ao_normal_master(byref(source.struct), _addr(mu), _addr(c), W, H,
+                                    None if have is None else _addr(have), threads_of(threads), _addr(out),
+                                    _addr(cnt)), 'normal_master')
+    return out, dict(filled=int(cnt[0]), written=int(cnt[1]), no_face=int(cnt[2]))
+
+
+def normal_tile(core, skirt, skirt_ok, x0, y0, vals, have, baked=None, threads=None):
+    """fss_ao_normal_tile: a Cycles Normal bake's tile (core and skirt (h, w, 4) float32 RGBA, row 0 the bottom, R < 0
+    where nothing was baked; either None) into vals (H, W, 3) float32 and have (H, W) uint8 at x0, y0 (the core's
+    texels, else the skirt's where skirt_ok); baked: the tile's (h, w) bool view of a band, set where written.
+    Returns (core texels, skirt texels)."""
+    dll = loaded()
+    a = core if core is not None else skirt
+    h, w = a.shape[:2]
+    H, W = have.shape
+    keep = []
+
+    def f32(x):
+        if x is None:
+            return None
+        x = np.ascontiguousarray(x, np.float32)
+        if x.shape != (h, w, 4):
+            raise ValueError('normal_tile: core and skirt (h, w, 4) float32')
+        keep.append(x)
+        return _addr(x)
+    ok = None
+    if skirt is not None:
+        ok = np.ascontiguousarray(skirt_ok)
+        ok = ok.view(np.uint8) if ok.dtype == np.bool_ else np.ascontiguousarray(ok, np.uint8)
+        keep.append(ok)
+    b_addr, b_stride = (None, w) if baked is None else _rows_view(baked, np.bool_, h, w)
+    cnt = np.zeros(2, np.int64)
+    _check(dll.fss_ao_normal_tile(f32(core), f32(skirt), None if ok is None else _addr(ok), w, h, int(x0), int(y0), W,
+                                  H, _addr(vals), _addr(have), b_addr, b_stride, threads_of(threads), _addr(cnt)),
+           'normal_tile')
+    return int(cnt[0]), int(cnt[1])
+
+
+def normal_grow(codes, vals, have, steps, threads=None):
+    """fss_ao_normal_grow: the map's filled texels without a value (have 0) take their neighbours' normalized mean,
+    step by step up to `steps`; vals (H, W, 3) float32 and have (H, W) uint8 in place. Returns (grown, left)."""
+    dll = loaded()
+    c = np.ascontiguousarray(codes, np.int32)
+    H, W = c.shape
+    for a, dt, sh in ((vals, np.float32, (H, W, 3)), (have, np.uint8, (H, W))):
+        if a.dtype != dt or a.shape != sh or not a.flags.c_contiguous:
+            raise ValueError('normal_grow: vals (H, W, 3) float32 and have (H, W) uint8, contiguous')
+    cnt = np.zeros(2, np.int64)
+    _check(dll.fss_ao_normal_grow(_addr(c), W, H, _addr(vals), _addr(have), int(steps), threads_of(threads),
+                                  _addr(cnt)), 'normal_grow')
+    return int(cnt[0]), int(cnt[1])
+
+
+NORMAL_EFFORT = 7  # libjxl's effort for the normal master (as ao_bake_jxl.EFFORT)
+
+
+def normal_write(path, rgb, effort=NORMAL_EFFORT, threads=None):
+    """fss_ao_normal_write: rgb (H, W, 3) float32, row 0 the bottom, as a lossless float32 JPEG XL at path. Returns the
+    file's bytes."""
+    dll = loaded()
+    a = np.ascontiguousarray(rgb, np.float32)
+    if a.ndim != 3 or a.shape[2] != 3:
+        raise ValueError('normal_write: rgb (H, W, 3)')
+    H, W = a.shape[:2]
+    msg = ctypes.create_string_buffer(MESSAGE_BYTES)
+    n = c_int64(0)
+    rc = dll.fss_ao_normal_write(_jxl().LIB_DIR, str(path), W, H, _addr(a), int(effort), threads_of(threads),
+                                 byref(n), msg, MESSAGE_BYTES)
+    if rc != 0:
+        raise CopyError(f"normal_write: {msg.value.decode('utf-8', 'replace') or ERRORS.get(rc, rc)}")
+    return int(n.value)
+
+
+def normal_read(path, threads=None):
+    """fss_ao_normal_read: a normal master's file as (H, W, 3) float32, row 0 the bottom."""
+    dll = loaded()
+    msg = ctypes.create_string_buffer(MESSAGE_BYTES)
+    W, H = c_int64(0), c_int64(0)
+    rc = dll.fss_ao_normal_read(_jxl().LIB_DIR, str(path), byref(W), byref(H), None, 0, threads_of(threads), msg,
+                                MESSAGE_BYTES)
+    if rc != E_SPACE:
+        raise CopyError(f"normal_read: {msg.value.decode('utf-8', 'replace') or ERRORS.get(rc, rc)}")
+    out = np.empty((H.value, W.value, 3), np.float32)
+    rc = dll.fss_ao_normal_read(_jxl().LIB_DIR, str(path), byref(W), byref(H), _addr(out), int(out.size),
+                                threads_of(threads), msg, MESSAGE_BYTES)
+    if rc != 0:
+        raise CopyError(f"normal_read: {msg.value.decode('utf-8', 'replace') or ERRORS.get(rc, rc)}")
+    return out
+
+
+class NormalPart:
+    """One object's triangles of a texture set for normal_apply: uv (T, 3, 2) the target's UV map, normal (T, 3, 3)
+    corner normals, tangent (T, 3, 3) and sign (T, 3) of the target's UV map (tangent space), muv (T, 3, 2) master px
+    (NaN rows: a face without a master), master (mH, mW, 3) float32 or None; write: its texels written; label: the
+    owner value it writes."""
+
+    def __init__(self, uv, normal, tangent=None, sign=None, muv=None, master=None, write=True, label=0):
+        uv_ = np.ascontiguousarray(uv, np.float64)
+        T = uv_.shape[0]
+        nm = np.ascontiguousarray(normal, np.float64)
+        if uv_.shape != (T, 3, 2) or nm.shape != (T, 3, 3):
+            raise ValueError('NormalPart: uv (T, 3, 2) and normal (T, 3, 3)')
+        tg = None if tangent is None else np.ascontiguousarray(tangent, np.float64)
+        sg = None if sign is None else np.ascontiguousarray(sign, np.float64)
+        mu = None if muv is None else np.ascontiguousarray(muv, np.float64)
+        ms = None if master is None else np.ascontiguousarray(master, np.float32)
+        self._keep = [uv_, nm, tg, sg, mu, ms]
+        mH, mW = (ms.shape[0], ms.shape[1]) if ms is not None else (0, 0)
+        self.struct = NormalPartStruct(T, _addr(uv_), _addr(nm), None if tg is None else _addr(tg),
+                                       None if sg is None else _addr(sg), None if mu is None else _addr(mu),
+                                       None if ms is None else _addr(ms), mW, mH, int(bool(write)), int(label))
+
+
+def normal_apply(pixels, parts, maxv, padding, space, written=None, missing=None, owner=None, threads=None):
+    """fss_ao_normal_apply: the parts' masters into pixels ((H, W, 3 or 4) uint16, row 0 the bottom, in place) in the
+    tangent space of each part's UV map ('TANGENT', DirectX) or object space ('OBJECT'); written, missing (H, W) uint8
+    and owner (H, W) uint16 filled when given. Returns the counts (inside, padding, missing, kept)."""
+    dll = loaded()
+    if pixels.dtype != np.uint16 or pixels.ndim != 3 or pixels.shape[2] not in (3, 4) or not pixels.flags.c_contiguous:
+        raise ValueError('normal_apply: pixels (H, W, 3 or 4) uint16, contiguous')
+    H, W, C = pixels.shape
+    for a, dt in ((written, np.uint8), (missing, np.uint8), (owner, np.uint16)):
+        if a is not None and (a.dtype != dt or a.shape != (H, W) or not a.flags.c_contiguous):
+            raise ValueError('normal_apply: written, missing (H, W) uint8 and owner (H, W) uint16, contiguous')
+    tgt = NormalTargetStruct(W, H, C, _addr(pixels), int(maxv), int(padding), NORMAL_SPACES[space],
+                             None if written is None else _addr(written), None if missing is None else _addr(missing),
+                             None if owner is None else _addr(owner))
+    parts = list(parts)
+    arr = (NormalPartStruct * max(1, len(parts)))(*[q.struct for q in parts])
+    cnt = np.zeros(4, np.int64)
+    _check(dll.fss_ao_normal_apply(byref(tgt), ctypes.addressof(arr), len(parts), threads_of(threads), _addr(cnt)),
+           'normal_apply')
+    return dict(inside=int(cnt[0]), padding=int(cnt[1]), missing=int(cnt[2]), kept=int(cnt[3]))

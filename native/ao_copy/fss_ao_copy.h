@@ -28,7 +28,7 @@
 extern "C" {
 #endif
 
-#define FSS_AO_COPY_VERSION 15
+#define FSS_AO_COPY_VERSION 16
 
 #define FSS_AO_COPY_OK 0
 #define FSS_AO_COPY_E_ARGS (-1)     /* a null pointer, a size or a level out of range */
@@ -618,6 +618,104 @@ FSS_AO_COPY_API int32_t fss_ao_source_blend(const uint16_t *old, const uint16_t 
 /* Test entry point: the sRGB curve of n values (direction 0: linear to encoded, ao_bake_core.srgb_encode; 1: encoded
  * to linear, srgb_decode), as the two functions above compute it. */
 FSS_AO_COPY_API int32_t fss_ao_source_srgb(const double *in, int64_t n, int64_t direction, double *out);
+
+
+/* The Normal layer (interface version 16, bake panel journal hand-off 6, decisions 42, 43 and 61; source in
+ * fss_ao_normal.cpp): the master's object-space normals (float32 RGB, lossless JPEG XL), To Master's texels from a
+ * source and From Master's copy into a texture in tangent or object space. Normal maps are in the DirectX convention
+ * (green down, the MSFS rule). */
+
+/* A normal layer's source of the master's triangles. Every field 8 bytes. */
+typedef struct fss_ao_normal_source {
+    int64_t kind;              /* 0 Mesh: the corner normals interpolated; 1 a normal map read through corner UVs */
+    int64_t space;             /* kind 1: 0 tangent space (DirectX), turned into object space with the corners'
+                                  tangent frame: n = normalize(x T + y B + z N), B = sign x cross(N, T) (Cycles' Normal
+                                  Map node), T and N interpolated, sign that of the interpolated signs; 1 object
+                                  space (the map's direction as it is) */
+    int64_t n_tris;
+    const double *normal;      /* (n_tris, 3, 3) corner normals, object space */
+    const double *tangent;     /* (n_tris, 3, 3) corner tangents (kind 1, space 0) */
+    const double *sign;        /* (n_tris, 3) corner bitangent signs (kind 1, space 0) */
+    const double *uv;          /* (n_tris, 3, 2) corner UVs of the map (kind 1) */
+    const fss_ao_texture *tex; /* kind 1: n_tex textures of 3 or 4 components (RGB the first three) */
+    int64_t n_tex;
+    const int64_t *tex_of;     /* (n_tris) each triangle's texture */
+} fss_ao_normal_source;
+
+/* To Master: every texel of the master's map (codes (H, W), row 0 the bottom: (face + 1) * 2 + filled) that is filled
+ * and has no value yet (have null, or have 0) takes the source's object-space normal at its centre on its face (muv
+ * (n_tris, 3, 2) master px; the face's barycentric weights, clamped onto the face outside it); have set to 1 there.
+ * Texels the map does not fill get 0 (and have 0). out (H, W, 3) float32. counts[3]: filled texels, texels written,
+ * filled texels without a face or a normal (left 0). Threads split rows. */
+FSS_AO_COPY_API int32_t fss_ao_normal_master(const fss_ao_normal_source *src, const double *muv, const int32_t *codes,
+                                             int64_t W, int64_t H, uint8_t *have, int64_t threads, float *out,
+                                             int64_t *counts);
+
+/* To Master from a Cycles bake (Material), one tile (w x h at x0, y0 of the W x H master): core and skirt (h, w, 4)
+ * float32 RGBA, row 0 the bottom, Cycles' object-space Normal bake (0.5 + 0.5 n; R < 0 where it baked nothing),
+ * either may be null; a texel the core baked, else one the skirt baked where skirt_ok (h, w) is 1, gets n = normalize(2
+ * RGB - 1) in vals (H, W, 3) float32, have (H, W) set to 1 and baked (h rows of baked_stride, may be null) to 1.
+ * counts[2]: core texels, skirt texels. */
+FSS_AO_COPY_API int32_t fss_ao_normal_tile(const float *core, const float *skirt, const uint8_t *skirt_ok, int64_t w,
+                                           int64_t h, int64_t x0, int64_t y0, int64_t W, int64_t H, float *vals,
+                                           uint8_t *have, uint8_t *baked, int64_t baked_stride, int64_t threads,
+                                           int64_t *counts);
+
+/* To Master from a Cycles bake (Material): the filled texels of the map without a value (have 0) take, step by step
+ * up to `steps`, the normalized mean of their eight neighbours that had one before the step. vals (H, W, 3) float32,
+ * have (H, W) in and out. counts[2]: texels grown, filled texels left without a value. */
+FSS_AO_COPY_API int32_t fss_ao_normal_grow(const int32_t *codes, int64_t W, int64_t H, float *vals, uint8_t *have,
+                                           int64_t steps, int64_t threads, int64_t *counts);
+
+/* The master's file: rgb (H, W, 3) float32, row 0 the bottom, as a lossless JPEG XL (32-bit float samples, 3 colour
+ * channels, linear, libjxl's effort 1 to 10, its thread runner with `threads` threads; 1: none), written to path
+ * (replaced). *bytes: the file's size. FSS_AO_COPY_E_LIBRARY: libjxl not loaded from jxl_dir. */
+FSS_AO_COPY_API int32_t fss_ao_normal_write(const wchar_t *jxl_dir, const wchar_t *path, int64_t W, int64_t H,
+                                            const float *rgb, int64_t effort, int64_t threads, int64_t *bytes,
+                                            char *message, int64_t message_size);
+
+/* The master's file read: *W, *H its size; rgb (H, W, 3) float32, row 0 the bottom, when capacity (floats) holds it,
+ * else FSS_AO_COPY_E_SPACE with *W and *H set (nothing decoded). FSS_AO_COPY_E_FORMAT: not a float32 RGB JPEG XL. */
+FSS_AO_COPY_API int32_t fss_ao_normal_read(const wchar_t *jxl_dir, const wchar_t *path, int64_t *W, int64_t *H,
+                                           float *rgb, int64_t capacity, int64_t threads, char *message,
+                                           int64_t message_size);
+
+/* From Master's target: a texture of the texture set. Every field 8 bytes. */
+typedef struct fss_ao_normal_target {
+    int64_t W, H;        /* the target's size */
+    int64_t C;           /* its channels, 3 or 4: R, G and B written, the alpha kept */
+    uint16_t *pixels;    /* (H, W, C), row 0 the bottom, values of the file's depth; written in place */
+    int64_t maxv;        /* 255 (an 8-bit file) or 65535 */
+    int64_t padding;     /* texels the owners grow into */
+    int64_t space;       /* 0 tangent space of each part's UV map (DirectX), 1 object space; encoded 0.5 + 0.5 n */
+    uint8_t *written;    /* (H, W) or null: 1 where written */
+    uint8_t *missing;    /* (H, W) or null: 1 where a part to write without a master (or a face without) owns it */
+    uint16_t *owner;     /* (H, W) or null: the label of the part that wrote it or marked it missing */
+} fss_ao_normal_target;
+
+/* One object's triangles of the texture set. Every field 8 bytes. */
+typedef struct fss_ao_normal_part {
+    int64_t n_tris;
+    const double *uv;      /* (n_tris, 3, 2) the target's UV map, 0..1 */
+    const double *normal;  /* (n_tris, 3, 3) corner normals, object space */
+    const double *tangent; /* (n_tris, 3, 3) corner tangents of the target's UV map (space 0) */
+    const double *sign;    /* (n_tris, 3) corner bitangent signs (space 0) */
+    const double *muv;     /* (n_tris, 3, 2) master px of the master's triangle; NaN first: the face has none */
+    const float *master;   /* (mH, mW, 3) the master, row 0 the bottom; null: none */
+    int64_t mW, mH;
+    int64_t write;         /* 1: its texels written (or marked missing); 0: it owns texels whose pixels stay */
+    int64_t label;         /* the owner value of its texels (0 to 65535) */
+} fss_ao_normal_part;
+
+/* From Master of the normal into a target: every texel's owner the last triangle (parts and triangles in order) whose
+ * barycentric weights at its centre are all >= -1e-9; the padding grown from them one ring per step (a texel takes
+ * the first of its neighbours left, right, below, above, then the diagonals, that had an owner before the step). A
+ * texel of a part to write: its point on the owner's face (clamped onto it), the master read bilinearly there (its
+ * texels without a normal left out; none: the corner normals), into the tangent space of the part's UV map (the
+ * inverse of T, B, N, as Blender's tangent-space bake, green down) or kept in object space, 0.5 + 0.5 n quantized to
+ * maxv. counts[4]: texels written inside, in the padding, marked missing, kept (owned by a part not written). */
+FSS_AO_COPY_API int32_t fss_ao_normal_apply(const fss_ao_normal_target *target, const fss_ao_normal_part *parts,
+                                            int64_t n_parts, int64_t threads, int64_t *counts);
 
 #ifdef __cplusplus
 }

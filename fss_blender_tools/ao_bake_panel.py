@@ -32,25 +32,26 @@ from . import ao_bake_values as values
 CATEGORY = 'FSS MSFS Tools'
 PARENT = 'FSS_PT_ao_bake'
 
-# (key, title, its group in the store, its tabs) in the order of decision 5's drawing (Normal is hand-off 6)
+# (key, title, its group in the store, its tabs) in the order of decision 5's drawing
 LAYERS = (('ALBEDO', 'Albedo', 'albedo', ('TO', 'FROM')),
           ('AO', 'Ambient Occlusion', 'ao', ('BAKE', 'TO', 'FROM')),
           ('LO', 'Lights Occlusion and GI', 'lo', ('BAKE', 'TO', 'FROM')),  # hand-off 3b: To and From Master
           ('CURV', 'Curvature', 'curv', ('BAKE', 'TO', 'FROM')),
           ('ROUGH', 'Roughness', 'rough', ('TO', 'FROM')),
           ('METAL', 'Metal', 'metal', ('TO', 'FROM')),
-          ('EMIS', 'Emissive', 'emis', ('TO', 'FROM')))
+          ('EMIS', 'Emissive', 'emis', ('TO', 'FROM')),
+          ('NORMAL', 'Normal', 'normal', ('TO', 'FROM')))  # hand-off 6 (decision 11)
 LAYER = {k: dict(title=t, group=g, tabs=tabs) for k, t, g, tabs in LAYERS}
 TAB_NAMES = {'BAKE': 'Bake Master', 'TO': 'To Master', 'FROM': 'From Master'}
 TAB_TIPS = {'BAKE': 'The master made from the geometry',
             'TO': "Into the master from the object's source",
             'FROM': "From the master into the texture set or the object's vertex colour"}
 TO_GROUPS = {'AO': ('ao',), 'CURV': ('curv',), 'ALBEDO': ('albedo',), 'ROUGH': ('rough',), 'METAL': ('metal',),
-             'EMIS': ('emis',)}  # hand-off 3b: To Master's layers of a panel (LO and GI: as ticked)
+             'EMIS': ('emis',), 'NORMAL': ('normal',)}  # hand-off 3b: To Master's layers of a panel (LO and GI: as ticked)
 CHANNELS = ('ALBEDO', 'ROUGH', 'METAL', 'EMIS')
 FETCH_OF = {'AO': 'ORM', 'ROUGH': 'ORM', 'METAL': 'ORM', 'ALBEDO': 'ALBEDO', 'EMIS': 'EMIS'}  # decision 93's Fetch
 PREVIEW_OF = {'AO': 'AO', 'LO': 'LO', 'CURV': 'CURV', 'ALBEDO': 'ALBEDO', 'ROUGH': 'ROUGH', 'METAL': 'METAL',
-              'EMIS': 'EMIS'}
+              'EMIS': 'EMIS', 'NORMAL': 'NORMAL'}
 PREVIEW_CHOICES = {'AO': ('AO', 'AO_LO_MIX', 'AO_BASE_LOM'), 'LO': ('LO', 'GI', 'ALBEDO_GI')}
 
 # the masters' states (decision 28): their names, and their rank for a Layer filter of All (the worst counts)
@@ -65,7 +66,7 @@ RANK = dict(MISSING=9, MESH=8, NEEDS_AO=7, SHAPE=6, SURROUNDINGS=5, SETTINGS=5, 
 FILTERS = (('ALL', 'All', 'Every layer: an object counts under its worst layer (of the layers its master has)'),
            ('AO', 'Ambient Occlusion', ''), ('CURV', 'Curvature', ''), ('LO', 'Lights Occlusion', ''),
            ('GI', 'GI Lights', ''), ('ALBEDO', 'Albedo', ''), ('ROUGH', 'Roughness', ''), ('METAL', 'Metal', ''),
-           ('EMIS', 'Emissive', ''))
+           ('EMIS', 'Emissive', ''), ('NORMAL', 'Normal', ''))
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -98,6 +99,9 @@ def layer_state(item, layer):
         if item.get('channels_only'):
             return None
         return (item.get('lo_grades') or {}).get(layer.lower(), 'MISSING')
+    if layer == 'NORMAL':  # hand-off 6; decision 62: Layout Changed of its own layout
+        g = item.get('nm_grade', 'MISSING')
+        return 'LAYOUT' if g == 'UP_TO_DATE' and item.get('nm_layout_changed') else g
     g = LAYER[layer]['group']
     return (item.get('ch_grades') or {}).get(g, 'MISSING')
 
@@ -117,7 +121,8 @@ def state_counts(layer):
     out = {}
     for stem, item in store._state['items'].items():
         if layer == 'ALL':
-            got = [layer_state(item, k) for k in ('AO', 'CURV', 'LO', 'GI') + CHANNELS if has_layer(item, k)]
+            got = [layer_state(item, k) for k in ('AO', 'CURV', 'LO', 'GI') + CHANNELS + ('NORMAL',)
+                   if has_layer(item, k)]
             if not got:
                 got = ['MISSING']
             st = max(got, key=lambda g: RANK.get(g, 0))
@@ -202,6 +207,8 @@ def assigned(obj, layer):
         if m is None:
             continue
         if layer in ('AO', 'ROUGH', 'METAL') and apply_mod.orm_image(m) is not None:
+            return True
+        if layer == 'NORMAL' and isinstance(getattr(m, 'msfs_normal_texture', None), bpy.types.Image):
             return True
         if layer in ('ALBEDO', 'EMIS'):
             prop = ao_bake.CH_TARGETS[LAYER[layer]['group']][1]
@@ -484,13 +491,13 @@ def _blend_methods(layer, tab):
     decision 19)."""
     if tab == 'BAKE' and layer in ('AO', 'LO'):
         return [k for k, _n, _d in blend_mod.MODES]  # light-occlusion journal decision 70: the Blend Run
-    if tab == 'TO':
+    if tab == 'TO' and layer != 'NORMAL':  # hand-off 6 (P-6c): the normal Replace only
         return [k for k, _n, _d in blend_mod.MODES]
     return []
 
 
 GROUP_WORDS = dict(ao='AO', curv='Curvature', lo='LO', gi='GI', albedo='Albedo', rough='Roughness', metal='Metal',
-                   emis='Emissive')
+                   emis='Emissive', normal='Normal')
 
 
 def store_words(g):
@@ -518,7 +525,8 @@ def job_spec(context, layer, tab):
     off = dict(bake_ao=False, curvature=False, vc_ao=False, bake_lo=False, bake_gi=False,
                **{f'bake_{g}': False for g in store.core.CHANNEL_GROUPS},
                apply_ao=False, apply_cm=False, **{f'apply_{g}': False for g in store.core.CHANNEL_GROUPS},
-               apply_lo=False, apply_gi=False, to_master=False, to_blend=False)
+               apply_lo=False, apply_gi=False, to_master=False, to_blend=False, bake_normal=False,
+               apply_normal=False)
     title = f"{LAYER[layer]['title'] if layer != 'AO' else 'AO'} {TAB_NAMES[tab]}"
     blend = s.run_kind == 'BLEND' and s.blend_mode in _blend_methods(layer, tab)
     if tab == 'TO':  # hand-off 3b: each layer from its source, Replace or Blend with Master by any method
@@ -530,6 +538,8 @@ def job_spec(context, layer, tab):
             return queue.BAKE, dict(off, curvature=True, **to), title, None
         if layer == 'LO':
             return queue.BAKE, dict(off, bake_lo=bool(s.bake_lo), bake_gi=bool(s.bake_gi), **to), title, None
+        if layer == 'NORMAL':  # hand-off 6: Replace only (P-6c)
+            return queue.BAKE, dict(off, bake_normal=True, **dict(to, to_blend=False)), title, None
         g = LAYER[layer]['group']
         return queue.BAKE, dict(off, **{f'bake_{g}': True, f'vc_{g}_mode': mode, f'cv_{g}_mode': mode}, **to), \
             title, None
@@ -539,7 +549,7 @@ def job_spec(context, layer, tab):
         return queue.APPLY, dict(off, apply_lo=bool(s.bake_lo), apply_gi=bool(s.bake_gi)), title, None
     if tab == 'FROM':
         g = LAYER[layer]['group']
-        if layer != 'CURV' and getattr(st, f'into_{layer}') == 'VERTEX':
+        if layer not in ('CURV', 'NORMAL') and getattr(st, f'into_{layer}') == 'VERTEX':
             return queue.FETCH, dict(off), f"{title} (Vertex Color)", FETCH_OF[layer]
         key = 'apply_cm' if layer == 'CURV' else f'apply_{g}'
         return queue.APPLY, dict(off, **{key: True}), title, None
@@ -563,7 +573,7 @@ def enqueue_problem(context, layer, tab):
     if not bpy.data.filepath:
         return 'Save the file once: the masters are kept beside it'
     if context.mode == 'EDIT_MESH':
-        if tab != 'TO' or layer in ('LO', 'CURV'):
+        if tab != 'TO' or layer in ('LO', 'CURV', 'NORMAL'):
             return 'Object Mode: in Edit Mode only To Master paints the selected faces'
         return '' if paint_mod.has_selection(context) else 'Select the faces to paint'
     if context.mode != 'OBJECT':
@@ -604,7 +614,7 @@ def enqueue_problem(context, layer, tab):
 
 def enqueue_text(context, layer, tab):
     s = context.scene.fss_ao_bake
-    if context.mode == 'EDIT_MESH' and tab == 'TO' and layer not in ('LO', 'CURV'):  # 3b: those two do not paint
+    if context.mode == 'EDIT_MESH' and tab == 'TO' and layer not in ('LO', 'CURV', 'NORMAL'):  # they do not paint
         objs = paint_mod.edit_objects(context)
         n_f = sum(o.data.total_face_sel for o in objs)
         how = 'Multiply' if s.run_kind == 'BLEND' and s.blend_mode == 'MULTIPLY' else 'Replace'
@@ -802,21 +812,22 @@ class FSS_PT_BakeSelected(bpy.types.Panel):
             r.label(text=text, icon=icon)
 
 
-def draw_layout_values(layout, context, obj, sel):
-    """Decision 48: the master's layout values, the mesh's (Fold Unwrap's angle, shape cut and seams, the density)."""
-    method = resolved(context, 'master_layout', obj)
+def draw_layout_values(layout, context, obj, sel, prefix=''):
+    """Decision 48: the master's layout values, the mesh's (Fold Unwrap's angle, shape cut and seams, the density);
+    prefix 'normal_': the Normal master's own (decision 62)."""
+    method = resolved(context, f'{prefix}master_layout', obj)
     if method == 'OBJECT_UV':
         layout.label(text="Object UV: the object's own UV map", icon='INFO')
         return
-    value_row(layout, 'fold_angle', obj, sel)
+    value_row(layout, f'{prefix}fold_angle', obj, sel, 'Fold Angle')
     if method == 'AUTO':
-        value_row(layout, 'shape_cut', obj, sel)
-        value_row(layout, 'split_seams', obj, sel)
-    value_row(layout, 'density_mode', obj, sel, 'Master Density')
-    if resolved(context, 'density_mode', obj) == 'PX_CM':
-        value_row(layout, 'density_px_cm', obj, sel)
+        value_row(layout, f'{prefix}shape_cut', obj, sel, 'Shape Cut')
+        value_row(layout, f'{prefix}split_seams', obj, sel, 'Split at Marked Seams')
+    value_row(layout, f'{prefix}density_mode', obj, sel, 'Master Density')
+    if resolved(context, f'{prefix}density_mode', obj) == 'PX_CM':
+        value_row(layout, f'{prefix}density_px_cm', obj, sel, 'px/cm')
     else:
-        value_row(layout, 'density_factor', obj, sel)
+        value_row(layout, f'{prefix}density_factor', obj, sel, 'x Texture')
 
 
 class _LayerPanel:
@@ -873,6 +884,11 @@ def draw_layer(layout, context, layer):
                 layout.label(text='Bakes into the AO master\'s layout: an AO master first', icon='INFO')
         elif tab == 'TO' and context.mode != 'EDIT_MESH':  # Edit Mode paints; the curvature is not painted
             draw_source(layout, context, obj, sel, 'curv')
+        else:
+            draw_from(layout, context, obj, layer)
+    elif layer == 'NORMAL':  # hand-off 6
+        if tab == 'TO':
+            draw_normal_to(layout, context, obj, sel)
         else:
             draw_from(layout, context, obj, layer)
     elif tab == 'TO':
@@ -1004,7 +1020,7 @@ def draw_source(layout, context, obj, sel, g):
     elif src == 'TEXTURE_SLOT' and g in store.SLOT_PROPS:
         files = sorted({os.path.basename(p) for p in store.slot_files(obj, g).values() if p})
         row = layout.row(align=True)
-        row.label(text=store.SLOT_WORDS[g] + ('' if g in ('albedo', 'emis') else
+        row.label(text=store.SLOT_WORDS[g] + ('' if g in ('albedo', 'emis', 'normal') else
                                                f" {dict(ao='Red', rough='Green', metal='Blue')[g]}"))
         row.label(text=', '.join(files[:2]) + (' ...' if len(files) > 2 else '') if files else '-')
     elif src == 'VERTEX_COLOR':
@@ -1067,6 +1083,7 @@ def draw_lo_from(layout, context, obj, sel):
     row = layout.row(align=True)
     row.prop(a, 'use', text='')
     row.label(text=material.name, icon='MATERIAL')
+    draw_write(layout, context, a)
     col = layout.column(align=True)
     col.prop(s, 'output_folder')
     for g in to_groups(context, 'LO'):
@@ -1128,6 +1145,21 @@ def draw_lo_bake(layout, context, obj, sel, item):
             adv.label(text='LO and GI bake with Cycles here', icon='INFO')
 
 
+def draw_normal_to(layout, context, obj, sel):
+    """Hand-off 6: the normal's To Master source (Texture Slot, Texture File, Material, Mesh) and the space its
+    normal map is in; Replace only, nothing painted in Edit Mode."""
+    if context.mode == 'EDIT_MESH':
+        layout.label(text='The normal is not painted: Object Mode', icon='INFO')
+        return
+    draw_source(layout, context, obj, sel, 'normal')
+    if resolved(context, 'normal_source', obj) in ('TEXTURE_SLOT', 'TEXTURE_FILE'):
+        value_row(layout, 'normal_map_space', obj, sel, 'Space')
+    adv = section(layout, 'fss_bake_normal_layout', 'Master Layout')  # decision 62: its own layout, the mesh's
+    if adv is not None:
+        value_row(adv, 'normal_master_layout', obj, sel, 'Master UV Layout')
+        draw_layout_values(adv, context, obj, sel, 'normal_')
+
+
 def draw_channel_to(layout, context, obj, sel, item, layer):
     """Decision 27 over what the bake does today: the source (Material, Vertex Color, Custom), the object's Custom
     value, the colour attribute; a shared mesh's Bake Copy, the Emissive's Shared Mesh Blending; Advanced: Samples."""
@@ -1168,7 +1200,7 @@ def draw_from(layout, context, obj, layer):
     s = context.scene.fss_ao_bake
     st = context.window_manager.fss_bake_panel
     g = 'curv' if layer == 'CURV' else LAYER[layer]['group']
-    if layer != 'CURV':
+    if layer not in ('CURV', 'NORMAL'):  # hand-off 6: the normal has no vertex colour target
         layout.row(align=True).prop(st, f'into_{layer}', expand=True)
         if getattr(st, f'into_{layer}') == 'VERTEX':
             what = FETCH_OF[layer]
@@ -1192,6 +1224,7 @@ def draw_from(layout, context, obj, layer):
     row = layout.row(align=True)
     row.prop(a, 'use', text='')  # today's texture-set list's tick: From Master writes the set only while ticked
     row.label(text=f'{material.name}: {n} object{"s" if n != 1 else ""} write it', icon='MATERIAL')
+    draw_write(layout, context, a)
     col = layout.column(align=True)
     if g in ('ao', 'rough', 'metal'):
         r = col.row(align=True)
@@ -1214,6 +1247,17 @@ def draw_from(layout, context, obj, layer):
     elif g == 'curv':
         col.prop(s, 'curv_output_folder')
         col.prop(a, 'curv_file_name')
+    elif g == 'normal':  # hand-off 6: Texture Set or Separate File, Tangent or Object space
+        from . import ao_bake_normal_apply as nm_apply
+        r = col.row(align=True)
+        r.label(text='Target')
+        r.prop(a, 'normal_target', expand=True)
+        r = col.row(align=True)
+        r.label(text='Space')
+        r.prop(a, 'normal_space', expand=True)
+        if a.normal_target == 'FILE':
+            col.prop(s, 'output_folder')
+            col.label(text=nm_apply.normal_file_name(material), icon='FILE')
     else:
         ao_bake._draw_channel_target(col, context, s, a, material, g)
     for problem in ao_bake.target_problems(context, material, {g}):
@@ -1230,8 +1274,24 @@ def draw_from(layout, context, obj, layer):
         col.prop(s, 'curv_padding')
     elif g in ('albedo', 'emis'):
         ao_bake._draw_channel_advanced(col, context, s, a, material, g)
+    elif g == 'normal':
+        from . import ao_bake_normal_apply as nm_apply
+        if a.normal_target == 'FILE':
+            ao_bake._draw_size(col, a, 'resolution', os.path.join(apply_mod.output_folder(context.scene),
+                                                                  nm_apply.normal_file_name(material)))
+        col.prop(s, 'normal_padding')
     else:
         col.prop(s, 'padding')
+
+
+def draw_write(layout, context, a):
+    """Decision 60: the texture set's Write (Default: Default Settings')."""
+    row = layout.row(align=True)
+    row.label(text='Write')
+    row.prop(a, 'write', text='')
+    if a.write == 'DEFAULT':
+        s = context.scene.fss_ao_bake
+        row.label(text=dict(SELECTED='Selected Objects Only', ALL='All Objects')[s.apply_write])
 
 
 def draw_add_job(layout, context, layer, tab):
@@ -1319,7 +1379,8 @@ def draw_preview(layout, context, layer):
 
 DEFAULT_KEYS = {
     'GENERAL': ['baker', 'device', 'threads', 'run_mode', 'master_layout', 'preview_resolution', 'preview_depth',
-                'fold_angle', 'shape_cut', 'split_seams', 'density_mode', 'density_px_cm', 'density_factor'],
+                'fold_angle', 'shape_cut', 'split_seams', 'density_mode', 'density_px_cm', 'density_factor',
+                'apply_write'],
     'AO': ['poses', 'pose_combine', 'shared_combine', 'occluders', 'distance', 'auto_distance',
            'auto_distance_factor', 'falloff', 'falloff_steps', 'falloff_curve', 'sample_quality', 'samples',
            'optix_samples', 'denoise', 'dn_method', 'dn_strength', 'dn_radius', 'dn_levels', 'dn_detail',
@@ -1331,6 +1392,9 @@ DEFAULT_KEYS = {
     'ROUGH': ['vc_rough', 'cv_rough', 'tex_rough', 'rough_comp', 'vc_attribute', 'channel_samples'],
     'METAL': ['vc_metal', 'cv_metal', 'tex_metal', 'metal_comp', 'vc_attribute', 'channel_samples'],
     'EMIS': ['vc_emis', 'cv_emis', 'tex_emis', 'vc_attribute', 'channel_samples'],
+    'NORMAL': ['normal_source', 'normal_map_space', 'normal_padding', 'normal_master_layout', 'normal_fold_angle',
+               'normal_shape_cut', 'normal_split_seams', 'normal_density_mode', 'normal_density_px_cm',
+               'normal_density_factor'],  # hand-off 6, decision 62
 }
 
 
@@ -1382,6 +1446,7 @@ class FSS_PT_BakeDefaultsGeneral(bpy.types.Panel):
         row = layout.row(align=True)
         row.prop(s, 'preview_resolution', text='Preview')
         row.prop(s, 'preview_depth', text='')
+        layout.prop(s, 'apply_write', text='Write')  # decision 60: From Master's default
         adv = section(layout, 'fss_bake_defaults_general_adv', 'Advanced')
         if adv is not None:
             if s.master_layout != 'OBJECT_UV':
@@ -1491,6 +1556,23 @@ def draw_defaults(layout, context, layer):
     elif layer == 'CURV':
         layout.prop(s, 'curv_width')
         draw_default_source(layout, s, 'curv')  # hand-off 3b
+    elif layer == 'NORMAL':  # hand-off 6
+        draw_default_source(layout, s, 'normal')
+        if s.normal_source in ('TEXTURE_SLOT', 'TEXTURE_FILE'):
+            layout.prop(s, 'normal_map_space')
+        adv = section(layout, 'fss_bake_defaults_normal_adv', 'Advanced')
+        if adv is not None:
+            adv.prop(s, 'normal_padding')
+            adv.prop(s, 'normal_master_layout', text='Master UV Layout')  # decision 62: its own layout
+            if s.normal_master_layout != 'OBJECT_UV':
+                adv.prop(s, 'normal_fold_angle')
+                if s.normal_master_layout == 'AUTO':
+                    adv.prop(s, 'normal_shape_cut')
+                    adv.prop(s, 'normal_split_seams')
+                row = adv.row(align=True)
+                row.prop(s, 'normal_density_mode', text='Master Density')
+                row.prop(s, 'normal_density_px_cm' if s.normal_density_mode == 'PX_CM' else 'normal_density_factor',
+                         text='')
     else:
         g = LAYER[layer]['group']
         draw_default_source(layout, s, g)

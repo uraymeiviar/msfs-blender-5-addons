@@ -125,7 +125,8 @@ LAYERS = (('AO', 'AO', 'ao', 0), ('CURV', 'Curvature', 'curv', 1), ('ALBEDO', 'A
           ('ROUGH', 'Roughness', 'rough', 3), ('METAL', 'Metal', 'metal', 4), ('EMIS', 'Emissive', 'emis', 5),
           ('LO', 'LO', 'lo', 6), ('AO_LO_MIX', 'B × AO + (1-B) × LO*M', 'ao_lo_mix', 13),  # decision 38
           ('AO_BASE_LOM', 'AO × (B + (1-B) × LO*M)', 'ao_base_lom', 11),  # decision 33
-          ('GI', 'GI Tint', 'gi', 7), ('ALBEDO_GI', 'Albedo + GI', 'albedo_gi', 9))
+          ('GI', 'GI Tint', 'gi', 7), ('ALBEDO_GI', 'Albedo + GI', 'albedo_gi', 9),
+          ('NORMAL', 'Normal', 'normal', 14))  # bake panel hand-off 6: the object-space normal as 0.5 + 0.5 n
 # the LO and AO combinations (P19, Session 14; decision 38: these two, 8 LO*M x AO, 10 LO*M + AO and 12 LO*M + (B x AO)
 # gone, their numbers not used again): M the LO mapping, B the Base
 LO_AO_LAYERS = ('AO_LO_MIX', 'AO_BASE_LOM')
@@ -200,6 +201,8 @@ def _item_layers(it, have=None):
     for g, grade in (it.get('ch_grades') or {}).items():
         if grade != 'MISSING' and g in LAYER_OF_GROUP:
             have.add(LAYER_OF_GROUP[g])
+    if it.get('nm_grade', 'MISSING') != 'MISSING':  # bake panel hand-off 6
+        have.add('NORMAL')
     # light-occlusion journal decision 16; decision 54: the baked LO's own grades (MISSING: no master)
     for g, grade in (it.get('lo_base') or it.get('lo_grades') or {}).items():
         if grade not in ('MISSING', 'WHITE') and g in LAYER_OF_GROUP:
@@ -291,7 +294,8 @@ def size_text(size):
 
 # decision 67: the texture slot whose file's depth Auto follows, per Apply's kind (the curvature has none: 16-bit)
 DEPTH_SLOTS = {'ao': apply_mod.P_ORM, 'lo': apply_mod.P_ORM, 'rough': apply_mod.P_ORM, 'metal': apply_mod.P_ORM,
-               'albedo': apply_mod.P_BASE, 'gi': apply_mod.P_BASE, 'emis': apply_mod.P_EMIS}
+               'albedo': apply_mod.P_BASE, 'gi': apply_mod.P_BASE, 'emis': apply_mod.P_EMIS,
+               'normal': 'msfs_normal_texture'}
 
 
 def set_depth(material, layer, depth):
@@ -545,6 +549,8 @@ def settings_sig(scene, kind):
     d = dict(code=pfiles.SCHEMA, edge_filter=s.edge_filter)
     if kind == 'curv':
         d.update(pad=int(s.curv_padding), width=round(float(s.curv_width), 9))
+    elif kind == 'normal':  # bake panel hand-off 6: its padding (object space, no other setting)
+        d.update(pad=int(s.normal_padding))
     elif kind in apply_mod.core.CHANNEL_KINDS or kind in apply_mod.core.LO_KINDS:
         d.update(pad=apply_mod.channel_padding(scene, kind))
     else:  # the AO: its Padding, Strength and Soften Sharp Edges
@@ -558,6 +564,8 @@ def _master_files(folder, stem, kind):
     core = apply_mod.core
     if kind in core.CHANNEL_KINDS:
         return core.channel_paths(folder, stem, kind, True) + list(core.master_paths(folder, stem)[1:])
+    if kind == 'normal':  # bake panel hand-off 6, decision 62: its own layout
+        return list(core.master_paths(folder, stem, 'normal'))
     if kind in core.LO_KINDS:
         return core.lo_paths(folder, stem, kind) + list(core.master_paths(folder, stem, 'lo')[1:])
     return list(core.master_paths(folder, stem, kind))
@@ -566,7 +574,7 @@ def _master_files(folder, stem, kind):
 def _source_stem(stem, kind, folder):
     """Light-occlusion journal decision 57: the stem of the layout the copy reads this item's layer from."""
     core = apply_mod.core
-    if kind in core.LO_KINDS:
+    if kind in core.LO_KINDS or kind == 'normal':  # decision 62: the Normal has no older layouts
         return stem
     entry = store.read_index(folder).get('masters', {}).get(stem)
     aid, _rec = core.layer_source(folder, stem, entry, kind)

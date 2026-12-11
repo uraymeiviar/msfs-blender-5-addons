@@ -33,7 +33,12 @@ rectangles, and the nearest fill and the face map grow only within a territory; 
 read as before, bit for bit. Since interface version 15 (bake panel journal, hand-off 3c) it also does To Master's
 texel work from a source (`fss_ao_source.cpp`): a window's texels from their sources (the barycentric weights, the
 skirt's through its source triangle, the corners interpolated, a texture read bilinearly with Repeat, the component
-picked, a vertex colour's sRGB encode, quantized) and Blend with Master's four methods. Each part was bit-identical to
+picked, a vertex colour's sRGB encode, quantized) and Blend with Master's four methods. Since interface version 16
+(bake panel journal, hand-off 6) it also does the Normal layer's image work (`fss_ao_normal.cpp`): the master's
+object-space normals from a source (a normal map in tangent space, MikkTSpace frames handed in, or object space; the
+mesh's normals), a Cycles tile's normals placed and grown, the float32 RGB master as a lossless JPEG XL written and
+read, and From Master's copy into a texture (the owner of each texel, the padding, the master read bilinearly, tangent
+or object space, DirectX, quantized to the file's depth). Each part up to interface 15 was bit-identical to
 the Python code it replaced
 (byte-identical files); decision 6 removed that code: the DLL and libjxl are required (without them the AO Bake panel
 says why, its operators and Apply refuse, a job fails with the reason), and the tests compare the DLL with the values
@@ -45,8 +50,9 @@ the Python code gave, recorded before it was removed (`tests/data/ao_native_refe
 
 ## Build
 
-MSVC x64 (Visual Studio 18), eight source files (`fss_ao_copy.cpp`, `fss_ao_open.cpp`, `fss_ao_png.cpp`,
-`fss_ao_pixels.cpp`, `fss_ao_compose.cpp`, `fss_ao_scene.cpp`, `fss_ao_master.cpp`, `fss_ao_source.cpp`) and zlib's inflate and deflate (`native/third_party/zlib`, zlib 1.3.2 with its LICENSE, compiled
+MSVC x64 (Visual Studio 18), nine source files (`fss_ao_copy.cpp`, `fss_ao_open.cpp`, `fss_ao_png.cpp`,
+`fss_ao_pixels.cpp`, `fss_ao_compose.cpp`, `fss_ao_scene.cpp`, `fss_ao_master.cpp`, `fss_ao_source.cpp`,
+`fss_ao_normal.cpp`) and zlib's inflate and deflate (`native/third_party/zlib`, zlib 1.3.2 with its LICENSE, compiled
 first at `/W3`, linked in statically), the static C runtime (`/MT`), no dependency but `KERNEL32.dll` (libjxl is loaded
 at run time from the folder Python passes; Soften loads `pow` from the system's `ucrtbase.dll`, see Rules):
 
@@ -98,7 +104,7 @@ Output: `fss_blender_tools/lib/ao_copy/windows-x64/fss_ao_copy.dll` (committed);
 
 | Function | Does |
 | :--- | :--- |
-| `fss_ao_copy_version` | the interface version (15) |
+| `fss_ao_copy_version` | the interface version (16) |
 | `fss_ao_copy_window` | `copy_master`'s body for one window and the components of one layout: the raster, the inside pixels' levels and blocks, their reads, Soften's points, the dilation, the padding's sources (its own triangle, or the neighbour hinged across the nearest edge, decision 78's folds), its reads; the hinge by a caller's function (the Python fit) or in C++; bit-identical to the numpy code with the Python fit; with the rule's `touch` (decision 118) the texels a face overlaps whose centre no face covers are step 1, each the touching face nearest its centre (its distance out in `dist`), read flat on it, and the padding grows from them too |
 | `fss_ao_copy_run`, `fss_ao_copy_result_take`, `fss_ao_copy_result_free` | one master of `apply_set_steps`: its crop's bands, each copied with its halo by the window's code, LO's mean, AO Strength, the values quantized; out the inside texels (mask and values) and the padding texels (target index, step, values); a flag stops it at the next band or stage of a band (`-9`), its progress written per band, a band's threads from the workers copying now |
 | `fss_ao_soften_build`, `fss_ao_soften_take`, `fss_ao_soften_free` | `soften_context`: the folds in `edge_groups`' order (their edges, directions, heights, convexity) and each triangle's width, bit-identical to the numpy code; with `kd` 1 the candidate edges of each triangle (a kd-tree of the edges' points, a range search in float64; mathutils' tree is float32) |
@@ -124,6 +130,9 @@ Output: `fss_blender_tools/lib/ao_copy/windows-x64/fss_ao_copy.dll` (committed);
 | `fss_ao_png_read` | the PNG reader: grey, grey + alpha, RGB, RGBA at 8 or 16 bits, every filter, into the caller's (H, W, C) uint16 array, row 0 at the bottom; the inflate serial, the unfiltering beside it on a second thread; a palette, interlace or another depth gives `-7` (not read here), a truncated or corrupt file `-5` with the file's name |
 | `fss_ao_source_window` | To Master from a source (`ao_bake_source.direct_item`'s tiles): every texel of a window a core triangle covers, or where none does and the skirt counts a skirt triangle, takes each source's values at its centre: the core triangle's barycentric weights, the skirt's through its corners' weights in its source triangle (NaN 0, as `np.nan_to_num`); a Custom value, a vertex colour's corners interpolated (a grey layer's component, alpha 1 without one, or the RGB, sRGB-encoded for Albedo and Emissive, else clipped), or the corner UVs interpolated and a texture read bilinearly (texel centres at (i + 0.5) / size, repeated outside 0..1; the C++ PNG reader's uint16 values or Blender's float32 pixels with a channel map; a texture per triangle for a Texture Slot); quantized into the images' band views; threads take rows |
 | `fss_ao_source_blend` | Blend with Master (decision 19) per texel the map fills: Most Lit, Darkest, Multiply, Average (its weight), Multiply and Average of Albedo and Emissive in linear (`ucrtbase.dll`'s `pow`, numpy's), quantized; elsewhere the master's value; threads take texels |
+| `fss_ao_normal_master`, `fss_ao_normal_tile`, `fss_ao_normal_grow` | the Normal layer's To Master (hand-off 6): every filled texel of the master's map without a value takes the source's object-space normal at its centre on its face (barycentric weights clamped to the face; Mesh: the corner normals interpolated; a normal map read bilinearly with Repeat, tangent space through the corners' MikkTSpace frames as Cycles' Normal Map node, DirectX); a Cycles object-space tile's normals placed (core, else skirt); filled texels without a value grown from their neighbours' mean; threads take rows |
+| `fss_ao_normal_write`, `fss_ao_normal_read` | the normal master's file: float32 RGB, lossless JPEG XL (libjxl, its thread runner), rows bottom first in memory |
+| `fss_ao_normal_apply` | From Master of the normal: each texel's owner the last triangle covering its centre, the padding grown ring by ring, the master read bilinearly at the texel's master point, tangent space (the inverse of the corner frames, DirectX) or object space, 0.5 + 0.5 n quantized to the file's depth, the alpha kept; written, missing and owner masks |
 | `fss_ao_copy_read`, `fss_ao_copy_raster`, `fss_ao_copy_sum`, `fss_ao_png_test_limit`, `fss_ao_source_srgb` | test entry points: `read()`, `rasterize_ids`' owners, `np.add.reduce`; a writer that fails as on a full disk after a number of bytes; the sRGB curve of the source functions |
 
 The master (`fss_ao_master`) is the AO (uint16) and the map codes (int32, `(face + 1) * 2 + filled`) either as

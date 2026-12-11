@@ -459,7 +459,12 @@ class PreviewTarget:
         self.rows, self.missing, self.written = None, None, None
         self.white = None  # light-occlusion journal decision 49: Flatten LO White's texels and their padding
         self.owner = None  # decision 55
-        if kind in core.CHANNEL_KINDS:
+        if kind == 'normal':  # bake panel hand-off 6: the object-space normal as colour, flat where none
+            self.layout = kind
+            self.cols = (0, 1, 2)
+            self.base = np.empty((self.H, self.W, 3), np.uint16)
+            self.base[:] = (32768, 32768, 65535)
+        elif kind in core.CHANNEL_KINDS:
             grey = kind in CH_GREY
             self.layout = kind
             self.cols = (0,) if grey else CH_COLUMNS[kind]
@@ -482,6 +487,10 @@ class PreviewTarget:
         R, G and B; a channel, LO and GI as the base of a new file."""
         if self.layout == 'GREY':
             return np.full((self.H, self.W, 3), core.CURV_FLAT if self.channel == 'curv' else 65535, np.uint16)
+        if self.layout == 'normal':
+            b = np.empty((self.H, self.W, 3), np.uint16)
+            b[:] = (32768, 32768, 65535)
+            return b
         return np.full_like(self.base, 65535 if self.channel in core.LO_KINDS else CH_NEW[self.channel])
 
     def keep(self, vals, top):
@@ -802,6 +811,10 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
     (selected_faces_mask): those whose centre a selected face covers, and the padding pixels whose nearest face of
     the whole set (Session 56: the applied objects' and the others') is a selected one; every other pixel keeps its
     value."""
+    if kind == 'normal':  # bake panel hand-off 6: the Normal layer's own copy (ao_bake_normal_apply, the DLL's)
+        from . import ao_bake_normal_apply as nm_apply
+        return (yield from nm_apply.normal_set_steps(context, material, objects, settings=settings, target=target,
+                                                     only=only, outdated=outdated, poll=poll))
     t0 = time.time()
     why = core.native_copy().unavailable()  # apply-native-copy decision 6: the DLL and libjxl are required
     if why:
@@ -1477,10 +1490,22 @@ def apply_kinds(scene):
     s = scene.fss_ao_bake
     kinds = (['ao'] if s.apply_ao else []) + (['curv'] if s.apply_cm else [])
     kinds += [g for g in core.CHANNEL_GROUPS if getattr(s, f'apply_{g}', False)]
-    return kinds + [g for g in LO_FILE_KINDS if getattr(s, f'apply_{g}', False)]  # bake-panel redesign hand-off 3b
+    kinds += [g for g in LO_FILE_KINDS if getattr(s, f'apply_{g}', False)]  # bake-panel redesign hand-off 3b
+    return kinds + (['normal'] if getattr(s, 'apply_normal', False) else [])  # hand-off 6
 
 
-LAYER_WORDS = dict(ao='AO', curv='Curvature', lo='LO', **core.CHANNEL_NAMES)
+LAYER_WORDS = dict(ao='AO', curv='Curvature', lo='LO', normal='Normal', **core.CHANNEL_NAMES)
+
+
+WRITES = ('SELECTED', 'ALL')  # decision 60: Selected Objects Only, All Objects Sharing the Material
+
+
+def set_write(scene, settings):
+    """Decision 60: a texture set's Write (its own, Default: Default Settings' apply_write): 'SELECTED' or 'ALL'."""
+    w = getattr(settings, 'write', 'DEFAULT') if settings is not None else 'DEFAULT'
+    if w not in WRITES:
+        w = getattr(scene.fss_ao_bake, 'apply_write', 'SELECTED')
+    return w if w in WRITES else 'SELECTED'
 
 
 def outdated_layers(context, materials, objects=None):
@@ -1540,7 +1565,9 @@ def apply_steps(context, materials, objects=None, outdated='APPLY', faces=None, 
     for i, (material, kind) in enumerate(jobs):
         if i < skip:
             continue
-        gen = apply_set_steps(context, material, objects, kind=kind, ctx_cache=ctx_cache, outdated=outdated,
+        # decision 60: All Objects Sharing the Material writes the whole set (objects None)
+        objs = None if set_write(context.scene, getattr(material, 'fss_ao_apply', None)) == 'ALL' else objects
+        gen = apply_set_steps(context, material, objs, kind=kind, ctx_cache=ctx_cache, outdated=outdated,
                               faces=faces)
         try:
             while True:
@@ -1579,8 +1606,8 @@ def _object_uv_box_ok(master, uvpx, sel):
 def report_lines(rep):
     if rep.get('error'):
         return [f"{rep['material']}: {rep['error']}"]
-    chan = rep.get('kind') in core.CHANNEL_KINDS
-    what = f" {core.CHANNEL_NAMES[rep['kind']]}" if chan else ''
+    chan = rep.get('kind') in core.CHANNEL_KINDS or rep.get('kind') == 'normal'
+    what = f" {core.CHANNEL_NAMES.get(rep['kind'], 'Normal')}" if chan else ''
     lines = [f"{rep['material']}{what}: {os.path.basename(rep['path'])} {rep['size'][0]} x {rep['size'][1]}, "
              f"{len(rep['copied'])} copied, {rep['written_px']} px, {rep['seconds']} s"]
     if rep['white']:

@@ -66,6 +66,7 @@ EXPECTED = {
     'FSS_PT_bake_sel_rough': ("Roughness", 'FSS_PT_bake_selected', 4, MSFS),
     'FSS_PT_bake_sel_metal': ("Metal", 'FSS_PT_bake_selected', 5, MSFS),
     'FSS_PT_bake_sel_emis': ("Emissive", 'FSS_PT_bake_selected', 6, MSFS),
+    'FSS_PT_bake_sel_normal': ("Normal", 'FSS_PT_bake_selected', 7, MSFS),  # bake panel hand-off 6
     'FSS_PT_bake_defaults': ("Default Settings", 'FSS_PT_ao_bake', 2, MSFS),
     'FSS_PT_bake_defaults_general': ("General", 'FSS_PT_bake_defaults', 0, MSFS),
     'FSS_PT_bake_defaults_albedo': ("Albedo", 'FSS_PT_bake_defaults', 1, MSFS),
@@ -75,6 +76,7 @@ EXPECTED = {
     'FSS_PT_bake_defaults_rough': ("Roughness", 'FSS_PT_bake_defaults', 5, MSFS),
     'FSS_PT_bake_defaults_metal': ("Metal", 'FSS_PT_bake_defaults', 6, MSFS),
     'FSS_PT_bake_defaults_emis': ("Emissive", 'FSS_PT_bake_defaults', 7, MSFS),
+    'FSS_PT_bake_defaults_normal': ("Normal", 'FSS_PT_bake_defaults', 8, MSFS),  # bake panel hand-off 6
     'FSS_PT_ao_queue': ("Jobs Queue", 'FSS_PT_ao_bake', 3, MSFS),  # bake-panel journal hand-off 2 (decision 29)
     'FSS_PT_tools': ("General", '', 0, TOOLS),
     'FSS_PT_empty_bounds': ("Empty Bounds", '', 1, TOOLS),

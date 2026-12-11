@@ -1,0 +1,21 @@
+{
+ "about": "Hand-off 6 of the bake panel journal: the Write row's files of tests/test_bake_paths.py test_write_row as 0.195.0 (7ef721c) wrote them: Selected the queued From Master, All the Apply of the whole set (T1.png after each, its SHA-256 and the pixels changed)",
+ "files": {
+  "ALBEDO ALL": {
+   "changed_px": 1760,
+   "sha256": "2a6276b7bdccdf3da28440a350ba491c0744c7dcaa37bdcc91c3814f9df91df9"
+  },
+  "ALBEDO SELECTED": {
+   "changed_px": 504,
+   "sha256": "c5ab11c5c5c364d5ab90587c58b3bf93b4245703e22d3a5eae13afdbb89271f3"
+  },
+  "AO ALL": {
+   "changed_px": 1760,
+   "sha256": "44f205aa58ccdc01aeee67ae3c5e4a01d89ff990a6653e7f1cf971f64ca8bbd2"
+  },
+  "AO SELECTED": {
+   "changed_px": 504,
+   "sha256": "e224f7b8a996792067098b6b10e70f13728195fc6587bf1f3b72bcca32750bda"
+  }
+ }
+}

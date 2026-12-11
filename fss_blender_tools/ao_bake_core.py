@@ -3154,7 +3154,7 @@ def all_master_files(folder, stem):
     GI (light-occlusion journal decision 16)."""
     base = os.path.join(folder, stem)
     return [base + ext for ext in ('.ao.jxl', '.ao.png', '.ao.map', '.ao.npz', THUMB_EXT, '.curv.jxl', '.curv.png',
-                                   '.ao.raw.jxl', '.ao.raw.png')] + [p for g in CHANNEL_GROUPS
+                                   '.ao.raw.jxl', '.ao.raw.png', '.normal.jxl', '.normal.map', '.normal.npz')] + [p for g in CHANNEL_GROUPS
                                                                      for p in channel_paths(folder, stem, g, True)] + [
         p for g in LO_GROUPS for p in lo_paths(folder, stem, g)] + [base + '.lo.map', base + '.lo.npz']
 
@@ -3175,6 +3175,8 @@ LO_DENSITIES = (2, 4, 8)  # LO Density: the AO master's density divided by this
 
 def layout_of(kind):
     """The layout an image kind belongs to: 'lo' for LO, GI and their raw bake, else 'ao'."""
+    if kind == NORMAL:  # bake panel decision 62: the Normal master's own layout (.normal.map, .normal.npz)
+        return NORMAL
     return 'lo' if kind == 'lo' or kind.startswith(('lo_', 'gi_')) else 'ao'
 
 
@@ -3197,6 +3199,18 @@ CHANNEL_EXTRA = {'albedo': ('albedo_a',)}
 CHANNEL_SRGB = {'albedo': True, 'rough': False, 'metal': False, 'emis': True}
 CHANNEL_NAMES = {'albedo': 'Albedo', 'rough': 'Roughness', 'metal': 'Metal', 'emis': 'Emissive'}
 CHANNEL_SAMPLES = 64  # Cycles samples per master pixel of a material channel, for a job without the setting
+
+
+# The Normal layer (bake panel journal, hand-off 6, decisions 42, 43, 61 and 62): a master's object-space normals,
+# <stem>.normal.jxl, float32 RGB in a lossless JPEG XL, in a layout of its own (<stem>.normal.map, <stem>.normal.npz:
+# master_paths(folder, stem, 'normal')), written and read by the C++ DLL (ao_bake_copy.normal_write, normal_read);
+# its record (with its layout's) is the entry's 'normal'.
+NORMAL = 'normal'
+
+
+def normal_path(folder, stem):
+    """The normal master's image (<stem>.normal.jxl)."""
+    return image_paths(folder, stem, NORMAL)[0]
 
 
 def channel_paths(folder, stem, group, extra=False):
