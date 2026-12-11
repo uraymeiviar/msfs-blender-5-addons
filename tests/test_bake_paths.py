@@ -832,15 +832,20 @@ def test_write_row():
     is recorded (write_ref=) or compared (write_cmp=) with 0.195.0's (run from tests/_work/old_195, an archive of
     7ef721c, by this test): there Selected is the queued From Master, All the Apply of the whole set."""
     build()
-    REF['mode'] = None  # its To Master jobs only make the masters (not cases of the 0.192.0 reference)
-    for n in 'ABCDE':
-        set_source(n, 'ao', 'TEXTURE_FILE', 'R', 'T2')
-        set_source(n, 'albedo', 'TEXTURE_FILE', None, 'T2')
-    run_tab(list('ABCDE'), 'AO')
-    run_tab(list('ABCDE'), 'ALBEDO')
+    mode, REF['mode'] = REF['mode'], None  # its To Master jobs only make the masters (not 0.192.0's cases)
+    try:
+        for n in 'ABCDE':
+            set_source(n, 'ao', 'TEXTURE_FILE', 'R', 'T2')
+            set_source(n, 'albedo', 'TEXTURE_FILE', None, 'T2')
+        run_tab(list('ABCDE'), 'AO')
+        run_tab(list('ABCDE'), 'ALBEDO')
+    finally:
+        REF['mode'] = mode
     mat = bpy.data.materials['SET_A']
     a = mat.fss_ao_apply
     a.target, a.albedo_target = 'ORM', 'SLOT'
+    st = bpy.context.window_manager.fss_bake_panel  # into the texture set (an earlier test may leave Vertex Color)
+    st.into_AO = st.into_ALBEDO = 'TEXTURE'
     pristine = WORK / 'T1.pristine.png'
     shutil.copy2(PATHS['T1'], pristine)
     before = core.read_png(str(pristine))[0]
