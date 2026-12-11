@@ -969,9 +969,10 @@ class Baker:
             self.ch.release_lo(self.lo, self.lo_target)
 
     def write_curvature(self, folder, stem, m, pos, tris, cn, width, threads=None, rows=CURV_BAND, max_samples=512,
-                        cpu=False):
+                        cpu=False, map_path=None):
         """ao_bake_core.write_curvature in the baker: the curvature master <stem>.curv.jxl (an older .curv.png removed)
-        in the AO master's layout, from the master's triangles (tris (T, 3) into pos, cn (T, 3, 3), in tri_src order).
+        in its layout (map_path's, else the curvature's own or the shared one it reads: bake panel decision 62), from
+        the master's triangles (tris (T, 3) into pos, cn (T, 3, 3), in tri_src order).
         On the baker's GPU when it has one, within one 8-bit step of its CPU (bake panel decision 55); on its CPU (byte
         for byte the add-on's, OptiX baker journal Session 6) without a GPU, after a GPU failure, or with cpu set.
         Returns dict(path, edges, seconds, device: 'GPU', 'CPU' or 'GPU, then CPU'). libjxl is required
@@ -979,7 +980,7 @@ class Baker:
         np = _np()
         core = _core()
         t0 = time.time()
-        _img, mp, _npz = core.master_paths(folder, stem)
+        mp = map_path or core.master_paths(folder, stem, 'curv')[1]
         W, H, gen = core.map_rows(mp, rows)
         geo = f'{self.name}.curv'
         block, nbytes = curvature_block(geo, pos, tris, cn, m['muv'], W, H, width, max_samples)

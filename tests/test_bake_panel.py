@@ -532,7 +532,8 @@ def test_layer_tabs():
     # LO and GI (light-occlusion decision 16): the ticks, Frames, Flatten LO, the list, Advanced's values
     props, labels, ops = tab_draw('LO', 'BAKE', ['A'])
     want = {'bake_lo', 'bake_gi', 'lo_pose_mode', 'lo_flatten', 'v_lo_bounce', 'v_lo_grey_mode',
-            'v_lo_bounces_mode', 'v_lo_samples_mode', 'v_lo_density', 'v_lo_passthrough'}
+            'v_lo_bounces_mode', 'v_lo_samples_mode', 'v_lo_master_layout', 'v_lo_passthrough'}  # hand-off 7: LO's
+    # own Master Layout box (decision 62) for LO Density
     assert want <= set(props), sorted(want - set(props))
     assert 'Tick LO, GI or both' in labels, labels
     assert store.item_settings(scene, a)['lo'] == store.settings_dict(scene)['lo']

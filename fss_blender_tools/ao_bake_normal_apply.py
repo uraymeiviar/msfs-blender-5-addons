@@ -16,8 +16,12 @@ The object-space normal masters (<stem>.normal.jxl) of a texture set's objects w
 
 The DLL does every per-texel step (ao_bake_copy.normal_apply: which triangle owns each texel, the padding, the
 master's bilinear read, the conversion, the quantization; the PNG reader and writer); this module reads Blender's
-data (UVs, corner normals, tangents), opens the masters (normal_read) and keeps the report. The masters are copied one
-object at a time (the others' triangles only claim their texels), so one master is held at a time."""
+data (UVs, corner normals, tangents), opens the masters and keeps the report. The masters are copied one
+object at a time (the others' triangles only claim their texels). Bake panel hand-off 7 (Session 29's paged reader):
+a master is opened paged (ao_bake_copy.PagedNormal: decoded once into a tiled page file in the bake folder, read
+through its mapping), never held whole; PAGED False: read whole (normal_read), as hand-off 6 did."""
+
+PAGED = True
 
 import os
 import shutil
@@ -124,9 +128,10 @@ def preview_pixels(target):
     return px
 
 
-def _master(folder, stem, entry, ev, item, outdated):
-    """(master (mH, mW, 3) float32 or None, muv (n_ev, 3, 2) master px with NaN rows, why or '', state) of an item's
-    normal, in its own layout (decision 62: <stem>.normal.npz)."""
+def _master(folder, stem, entry, ev, item, outdated, threads=None):
+    """(master (a PagedNormal, the caller closes it; PAGED False: (mH, mW, 3) float32) or None, muv (n_ev, 3, 2)
+    master px with NaN rows, why or '', state) of an item's normal, in its own layout (decision 62: <stem>.normal.npz).
+    """
     nrec = (entry or {}).get('normal')
     if not nrec:
         return None, None, 'missing', None
@@ -144,7 +149,11 @@ def _master(folder, stem, entry, ev, item, outdated):
         return None, None, 'mesh changed', 'MESH'
     full = np.full((n, 3, 2), np.nan)
     full[tri_src] = muv.reshape(-1, 3, 2)
-    master = core.native_copy().normal_read(path)
+    nat = core.native_copy()
+    if PAGED:
+        master = nat.PagedNormal(path, os.path.join(folder, stem) + '.normal.page', threads=threads)
+    else:
+        master = nat.normal_read(path)
     return master, full, '', state
 
 
@@ -212,7 +221,8 @@ def normal_set_steps(context, material, objects=None, settings=None, target=None
     todo = [p for p in parts if p['write']]
     for k, p in enumerate(todo):  # one master at a time: the other parts claim their texels, unwritten
         yield 'master', k, len(todo), p['name']
-        master, muv, why, state = _master(folder, p['stem'], masters.get(p['stem']), p['ev'], p['item'], outdated)
+        master, muv, why, state = _master(folder, p['stem'], masters.get(p['stem']), p['ev'], p['item'], outdated,
+                                          threads=threads)
         if why == 'kept':
             report['kept_outdated'].append(p['name'])
         elif why:
@@ -228,13 +238,21 @@ def normal_set_steps(context, material, objects=None, settings=None, target=None
                                        muv=muv[q['tri']] if (mine and muv is not None) else None,
                                        master=master if mine else None, write=mine and why != 'kept',
                                        label=q['label']))
-        c = nat.normal_apply(pixels, args, tgt.maxv if not preview else 65535, padding, space, written=written,
-                             missing=missing, owner=owner, threads=threads)
+        try:
+            c = nat.normal_apply(pixels, args, tgt.maxv if not preview else 65535, padding, space, written=written,
+                                 missing=missing, owner=owner, threads=threads)
+        finally:
+            if hasattr(master, 'close'):
+                if hasattr(master, 'stats'):
+                    report.setdefault('paged', []).append(dict(name=p['name'], W=master.W, H=master.H,
+                                                               **master.stats))
+                del args
+                master.close()
         for key in counts:
             counts[key] += int(c[key])
         if not why:
             report['copied'].append(p['name'])
-        del master, muv, args
+        del master, muv
     report['written_px'] = int(written.sum())
     report['counts'] = counts
     if preview:

@@ -72,7 +72,7 @@ def build_scene():
     s = scene.fss_ao_bake
     for p in ('master_layout', 'fold_angle', 'shape_cut', 'split_seams', 'density_mode', 'density_px_cm',
               'density_factor'):
-        s.property_unset(p)
+        s.property_unset(f'ao_{p}')  # bake panel decision 62 (hand-off 7): the AO's own layout settings
     s.distance, s.samples, s.threads, s.padding, s.curv_padding = 0.05, 4, 12, 8, 8
     tb.set_baker(s)
     s.output_folder = str(OUT)
@@ -250,7 +250,7 @@ def test_density():
         sc.unit_settings.scale_length = 1.0
     # x Texture: 4 x the median texel density (core.master_density), as before decision 38
     s = sc.fss_ao_bake
-    s.density_mode = 'TEXTURE'
+    s.ao_density_mode = 'TEXTURE'
     try:
         refresh()
         bake(['PLAIN'])
@@ -264,18 +264,18 @@ def test_density():
         assert abs(float(lay['density']) / want - 1) < 1e-9, (float(lay['density']), want)
         got['PLAIN x Texture (px/m)'] = float(lay['density'])
     finally:
-        s.property_unset('density_mode')
+        s.property_unset('ao_density_mode')
     print(f"PASS: test_density ({time.time() - t0:.1f} s; px/cm " + ', '.join(f'{k} {v:.4f}' for k, v in got.items())
           + ')')
 
 
 CHANGES = (  # finish line 5: (what, set, the objects it touches)
-    ('method Per Face', lambda s, sc: setattr(s, 'master_layout', 'PER_FACE'), ('SEAMED', 'SCALED', 'PLAIN', 'OCC')),
-    ('fold angle 15', lambda s, sc: setattr(s, 'fold_angle', math.radians(15.0)), ('SEAMED', 'SCALED', 'PLAIN', 'OCC')),
-    ('shape cut 0.3', lambda s, sc: setattr(s, 'shape_cut', 0.3), ('SEAMED', 'SCALED', 'PLAIN', 'OCC')),
-    ('seams off', lambda s, sc: setattr(s, 'split_seams', False), ('SEAMED', 'SCALED', 'PLAIN', 'OCC')),
-    ('density x Texture', lambda s, sc: setattr(s, 'density_mode', 'TEXTURE'), ('SEAMED', 'SCALED', 'PLAIN', 'OCC')),
-    ('density 60 px/cm', lambda s, sc: setattr(s, 'density_px_cm', 60.0), ('SEAMED', 'SCALED', 'PLAIN', 'OCC')),
+    ('method Per Face', lambda s, sc: setattr(s, 'ao_master_layout', 'PER_FACE'), ('SEAMED', 'SCALED', 'PLAIN', 'OCC')),
+    ('fold angle 15', lambda s, sc: setattr(s, 'ao_fold_angle', math.radians(15.0)), ('SEAMED', 'SCALED', 'PLAIN', 'OCC')),
+    ('shape cut 0.3', lambda s, sc: setattr(s, 'ao_shape_cut', 0.3), ('SEAMED', 'SCALED', 'PLAIN', 'OCC')),
+    ('seams off', lambda s, sc: setattr(s, 'ao_split_seams', False), ('SEAMED', 'SCALED', 'PLAIN', 'OCC')),
+    ('density x Texture', lambda s, sc: setattr(s, 'ao_density_mode', 'TEXTURE'), ('SEAMED', 'SCALED', 'PLAIN', 'OCC')),
+    ('density 60 px/cm', lambda s, sc: setattr(s, 'ao_density_px_cm', 60.0), ('SEAMED', 'SCALED', 'PLAIN', 'OCC')),
     ('unit scale 0.5', lambda s, sc: setattr(sc.unit_settings, 'scale_length', 0.5),
      ('SEAMED', 'SCALED', 'PLAIN', 'OCC')),
     ('a seam marked', lambda s, sc: mark_seams(bpy.data.objects['SEAMED'],
@@ -287,7 +287,7 @@ CHANGES = (  # finish line 5: (what, set, the objects it touches)
 
 def undo_change(what, s, sc):
     for p in ('master_layout', 'fold_angle', 'shape_cut', 'split_seams', 'density_mode', 'density_px_cm'):
-        s.property_unset(p)
+        s.property_unset(f'ao_{p}')
     sc.unit_settings.scale_length = 1.0
     if what == 'a seam marked':
         mark_seams(bpy.data.objects['SEAMED'], seam_pick)

@@ -59,12 +59,17 @@ bits:
   the same bytes at 1, 12 and os.cpu_count() threads and again; through the model (fss_ao_dither_model) no texel more
   than one level from its undithered level, nothing outside the mask or in another channel moved, the 7 and 64 px
   ramps' error of the local mean lower at mips 0 to 2; flat and whole-level images unchanged; the row order mirrored;
-  the time on 4096 x 4096 (a measurement).
+  the time on 4096 x 4096 (a measurement);
+- a layout per layer (bake panel journal hand-off 7, interface version 18; test_layers, only=layers): the Normal
+  master opened into a page file of tiles (fss_ao_normal_open) bit for bit the whole read, From Master through it the
+  same pixels as through the whole master; fss_ao_resample into the same layout (the source's values) and into a
+  scaled one (a linear function within 1/255), the same bytes at every thread count; the runner's decision 89
+  Multiply through fss_ao_source_blend byte for byte its numpy rows of 0.195.0.
 
 To run (the DLL's threads under the CPU cap; the argument only=pixels stops after the Session 11 tests, only=compose
 runs the bake-post-native composition tests alone, only=scene_rule the scene rule's, only=occlusion Apply's
 Occlusion's, only=touch decision 118's, only=source hand-off 3c's, only=normal hand-off 6's, only=dither the occlusion
-dither's):
+dither's, only=layers hand-off 7's):
 C:\\Users\\uray\\.claude\\tools\\cpucap\\cpucap.exe 50 G:\\e-jets-e2\\tools\\blender\\5.2\\python\\bin\\python.exe
     tests/test_ao_copy_native.py
 """
@@ -2959,6 +2964,231 @@ def test_normal(rng, folder):
           f'normal_master within {off:.2e} of numpy; master, grow, apply equal at every thread count)')
 
 
+def _layout_master(muv, W, H, image=None):
+    """A whole (not paged) master of the triangles muv (T, 3, 2) for the DLL: each texel's face the last triangle
+    whose barycentric weights at its centre are all >= 0 (filled), the island of every triangle its own rectangle (its
+    bounds), image (H, W) uint16 or zeros."""
+    T = len(muv)
+    py, px = np.mgrid[0:H, 0:W] + 0.5
+    pts = np.stack([px.ravel(), py.ravel()], -1)
+    face = np.full(H * W, -1, np.int64)
+    for t in range(T):
+        a, b, c = muv[t]
+        v0, v1, v2 = b - a, c - a, pts - a
+        den = v0[0] * v1[1] - v1[0] * v0[1]
+        l1 = (v2[:, 0] * v1[1] - v1[0] * v2[:, 1]) / den
+        l2 = (v0[0] * v2[:, 1] - v2[:, 0] * v0[1]) / den
+        hit = (l1 >= 0) & (l2 >= 0) & (1 - l1 - l2 >= 0)
+        face[hit] = t
+    face = face.reshape(H, W)
+    rects = np.array([[0, 0, W, H]], np.int64)
+    return dict(image=np.zeros((H, W), np.uint16) if image is None else image, filled=face >= 0, face_map=face,
+                muv=np.asarray(muv, np.float64), island=np.zeros(T, np.int64), rects=rects)
+
+
+def test_layers(rng, folder):
+    """Bake panel journal hand-off 7 (interface version 18): fss_ao_normal_write on normals its predictors refused
+    before (read back bit for bit at every effort); fss_ao_normal_open (the Normal master decoded into a page
+    file of tiles: every texel the whole read's, bit for bit; From Master through the page file the same pixels as
+    through the whole master, at 1, 12 and os.cpu_count() threads); fss_ao_resample (a master's values in another
+    layout of the same triangles: the same layout gives the source's values at every filled texel, a layout scaled by
+    0.7 and moved gives a linear function's values within one 16-bit step plus the bilinear read's error, 1/255 at
+    most; the same bytes at every thread count); the decision 89 Multiply of the runner through fss_ao_source_blend:
+    byte for byte the numpy rows of 0.195.0 (the AO and its product, the colours in linear), on random rows."""
+    threads_all = (1, 12, os.cpu_count() or 2)
+    # the normal master's file (interface 18): images libjxl's default predictors refused (encoder error 1; smooth and
+    # random normals of both signs, no texel 0), every effort, read back bit for bit
+    written = []
+    for H, W, kind in ((256, 256, 'smooth'), (520, 600, 'smooth'), (520, 600, 'random'), (1024, 1024, 'smooth'),
+                       (683, 97, 'signs')):
+        if kind == 'smooth':
+            gy, gx = np.mgrid[0:H, 0:W] / 37.0
+            v = np.stack([0.4 * np.sin(gx), 0.3 * np.cos(1.3 * gy), np.ones_like(gx)], -1)
+        elif kind == 'random':
+            v = rng.normal(size=(H, W, 3))
+        else:
+            v = np.sign(rng.normal(size=(H, W, 3)))
+        v = (v / np.linalg.norm(v, axis=2, keepdims=True)).astype(np.float32)
+        path = os.path.join(folder, f'w_{W}x{H}.normal.jxl')
+        for effort in (1, 4, 7, 9):
+            nb = nat.normal_write(path, v, effort=effort, threads=12)
+            assert nat.normal_read(path, threads=12).tobytes() == v.tobytes(), (W, H, kind, effort)
+        written.append((W, H, kind, nb))
+    # the master's file written in tiles (review of hand-off 7: fss_ao_normal_write_tiles) from a mapped page file:
+    # streamed, the same pixels as fss_ao_normal_write; libjxl's chunked input alone, its bytes; every thread count
+    tiles_w = []
+    for H, W in ((257, 300), (7, 1030), (2100, 2300)):
+        page = os.path.join(folder, f't_{W}x{H}.page')
+        v = np.memmap(page, np.float32, 'w+', shape=(H, W, 3))
+        gy, gx = np.mgrid[0:H, 0:W] / 37.0
+        a_ = np.stack([0.4 * np.sin(gx), -0.3 * np.cos(1.3 * gy), np.ones_like(gx)], -1)
+        v[:] = a_ / np.linalg.norm(a_, axis=2, keepdims=True)
+        v[: max(1, H // 10)] = 0.0
+        ref = os.path.join(folder, f't_{W}x{H}.whole.jxl')
+        n_whole = nat.normal_write(ref, np.array(v), threads=12)
+        whole_bytes = open(ref, 'rb').read()
+        for t in threads_all:
+            got_st = {}
+            for stream in (True, False):
+                path = os.path.join(folder, f't_{W}x{H}.{int(stream)}.{t}.jxl')
+                st = got_st.setdefault(stream, {})
+                nb = nat.normal_write_tiles(path, v, threads=t, stats=st, stream=stream)
+                assert nb == os.path.getsize(path), (W, H, t, stream)
+                assert nat.normal_read(path, threads=12).tobytes() == np.asarray(v).tobytes(), (W, H, t, stream)
+                if not stream:
+                    assert open(path, 'rb').read() == whole_bytes, ('chunked input: the same bytes', W, H, t)
+                assert st['regions'] >= 1 and st['most_held'] <= W * H * 12, st
+                if stream:
+                    n_stream = nb
+                os.remove(path)
+            tiles_w.append((W, H, t, n_whole, n_stream, got_st[True]['regions'], got_st[True]['most_held']))
+        del v
+        os.remove(page)
+        os.remove(ref)
+    # the Normal master paged
+    sizes = []
+    for H, W in ((257, 300), (7, 1030), (520, 600)):
+        v = rng.normal(size=(H, W, 3)).astype(np.float32)
+        v /= np.linalg.norm(v, axis=2, keepdims=True)
+        v[: max(1, H // 10)] = 0.0
+        path = os.path.join(folder, f'p_{W}x{H}.normal.jxl')
+        nat.normal_write(path, v, threads=12)
+        for t in threads_all:
+            pg = nat.PagedNormal(path, path + f'.{t}.page', threads=t)
+            try:
+                T_ = pg.tile
+                ntx, nty = -(-W // T_), -(-H // T_)
+                tiles = np.frombuffer(pg._mm, np.float32).reshape(nty, ntx, T_, T_, 3)
+                whole = tiles.transpose(0, 2, 1, 3, 4).reshape(nty * T_, ntx * T_, 3)[:H, :W]
+                assert whole.tobytes() == v.tobytes(), ('paged normal', W, H, t)
+                del tiles, whole
+            finally:
+                pg.close()
+            assert not os.path.exists(path + f'.{t}.page'), 'the page file removed'
+        sizes.append((W, H))
+    # From Master through the page file: a grid master of 600 x 520 px (more than one tile), random UVs
+    W, H = 600, 520
+    xs, ys = np.meshgrid(np.arange(0, W + 1, 40.0), np.arange(0, H + 1, 40.0))
+    tris = []
+    for j in range(ys.shape[0] - 1):
+        for i in range(xs.shape[1] - 1):
+            a, b = (xs[j, i], ys[j, i]), (xs[j, i + 1], ys[j, i + 1])
+            c, d = (xs[j + 1, i + 1], ys[j + 1, i + 1]), (xs[j + 1, i], ys[j + 1, i])
+            tris += [(a, b, c), (a, c, d)]
+    muv = np.array(tris, np.float64)
+    T = len(muv)
+    cn = rng.normal(size=(T, 3, 3)) + (0, 0, 3)
+    cn /= np.linalg.norm(cn, axis=2, keepdims=True)
+    gy, gx = np.mgrid[0:H, 0:W] / 37.0
+    master = np.stack([0.4 * np.sin(gx), 0.3 * np.cos(1.3 * gy), np.ones_like(gx)], -1).astype(np.float32)
+    master /= np.linalg.norm(master, axis=2, keepdims=True)
+    path = os.path.join(folder, 'grid.normal.jxl')
+    nat.normal_write(path, master, threads=12)
+    uv = muv / [W, H] * 0.9 + 0.05
+    tg = rng.normal(size=(T, 3, 3))
+    sg = np.where(rng.random((T, 3)) < 0.5, -1.0, 1.0)
+    for space in ('TANGENT', 'OBJECT'):
+        got = []
+        for t in threads_all:
+            for paged in (False, True):
+                src = nat.PagedNormal(path, path + '.page', threads=t) if paged else nat.normal_read(path, threads=t)
+                try:
+                    pix = np.full((256, 256, 4), 7, np.uint16)
+                    wr = np.zeros((256, 256), np.uint8)
+                    part = nat.NormalPart(uv, cn, tg, sg, muv=muv, master=src, write=True, label=2)
+                    cnt = nat.normal_apply(pix, [part], 65535, 4, space, written=wr, threads=t)
+                    got.append((pix.tobytes(), wr.tobytes(), tuple(sorted(cnt.items()))))
+                    del part
+                finally:
+                    if paged:
+                        src.close()
+        assert all(g == got[0] for g in got), ('From Master paged against whole', space)
+    # fss_ao_resample: the same layout, then a scaled and moved one, of the grid's triangles
+    W, H = 160, 120
+    xs, ys = np.meshgrid(np.arange(2, W - 1, 13.0), np.arange(2, H - 1, 13.0))
+    tris = []
+    for j in range(ys.shape[0] - 1):
+        for i in range(xs.shape[1] - 1):
+            a, b = (xs[j, i], ys[j, i]), (xs[j, i + 1], ys[j, i + 1])
+            c, d = (xs[j + 1, i + 1], ys[j + 1, i + 1]), (xs[j + 1, i], ys[j + 1, i])
+            tris += [(a, b, c), (a, c, d)]
+    src_uv = np.array(tris, np.float64)
+    T = len(src_uv)
+    # a linear function of the surface (the source layout's px as its coordinates), its values at the texel centres
+    py, px = np.mgrid[0:H, 0:W] + 0.5
+    f = (0.2 + 0.6 * (px / W) * 0.7 + 0.3 * (py / H) * 0.5)
+    src = _layout_master(src_uv, W, H, core.quantize16(f))
+    sp = nat.prepare(src, (core.PagedArray, core._PagedView))
+    s_struct, s_keep = sp.struct(np.zeros((T, 3)), None, 0)
+    res = {}
+    for name, dst_uv, dW, dH in (('same', src_uv, W, H), ('scaled', src_uv * 0.7 + (5.0, 3.0), 120, 90)):
+        dst = _layout_master(dst_uv, dW, dH)
+        dp = nat.prepare(dst, (core.PagedArray, core._PagedView))
+        d_struct, d_keep = dp.struct(np.zeros((T, 3)), None, 0)
+        outs = []
+        for t in threads_all:
+            out = np.zeros((dH, dW), np.uint16)
+            cnt = nat.resample(s_struct, d_struct, np.arange(T), 32768, out.ctypes.data, threads=t)
+            outs.append((out.tobytes(), tuple(sorted(cnt.items()))))
+        assert all(o == outs[0] for o in outs), ('resample threads', name)
+        out = np.frombuffer(outs[0][0], np.uint16).reshape(dH, dW)
+        filled = dst['filled']
+        assert (out[~filled] == 32768).all(), 'fill outside'
+        if name == 'same':
+            d = int(np.abs(out[filled].astype(np.int64) - src['image'][filled]).max())
+            assert d == 0, d
+        else:
+            # the dst texel's point on its face mapped to the source layout's px: (p - (5, 3)) / 0.7
+            qx, qy = (np.mgrid[0:dH, 0:dW][1] + 0.5 - 5.0) / 0.7, (np.mgrid[0:dH, 0:dW][0] + 0.5 - 3.0) / 0.7
+            want = core.quantize16(0.2 + 0.6 * (qx / W) * 0.7 + 0.3 * (qy / H) * 0.5)
+            # the texels whose source point's bilinear footprint lies inside the source's filled texels
+            inside = filled.copy()
+            fx, fy = np.floor(qx - 0.5).astype(int), np.floor(qy - 0.5).astype(int)
+            for dx in (0, 1):
+                for dy in (0, 1):
+                    xx, yy = np.clip(fx + dx, 0, W - 1), np.clip(fy + dy, 0, H - 1)
+                    inside &= src['filled'][yy, xx]
+            d = int(np.abs(out[inside].astype(np.int64) - want[inside]).max())
+            assert d <= 65535 // 255, d
+        res[name] = dict(max_steps=d, filled=int(filled.sum()), counts=dict(outs[0][1]))
+        del d_keep
+    del s_keep
+    # the runner's decision 89 Multiply (rows_base, vc product, multiply_product) against its numpy rows of 0.195.0
+    n_rows, W = 37, 211
+    old = rng.integers(0, 65536, (n_rows, W)).astype(np.uint16)
+    val = rng.integers(0, 65536, (n_rows, W)).astype(np.uint16)
+    old[0, :5] = (0, 65535, 1, 32768, 65534)
+    val[0, :5] = (65535, 65535, 1, 32768, 2)
+    codes = ((rng.integers(0, 50, (n_rows, W)) + 1) * 2 + (rng.random((n_rows, W)) < 0.7)).astype(np.int32)
+    filled = core.code_filled(codes)
+    a_, b_ = old.astype(np.float64) / 65535.0, val.astype(np.float64) / 65535.0
+    diffs = {}
+    for srgb in (False, True):
+        prod = core.srgb_encode(core.srgb_decode(a_) * core.srgb_decode(b_)) if srgb else a_ * b_
+        want = np.where(filled, core.quantize16(prod), old).astype(np.uint16)
+        for t in threads_all:
+            got = nat.source_blend(old, val, codes, 'MULTIPLY', 0.0, srgb, threads=t)
+            diffs[(srgb, t)] = int((got != want).sum())
+    one = np.full(old.shape, 65535, np.uint16)
+    for prev in (None, old):
+        pv = prev.astype(np.float64) / 65535.0 if prev is not None else 1.0
+        want = np.where(filled, core.quantize16(pv * b_), 65535).astype(np.uint16)
+        p16 = prev if prev is not None else one
+        got = nat.source_blend(one, nat.source_blend(p16, val, codes, 'MULTIPLY', 0.0, False), codes, 'DARKEST', 0.0,
+                               False)
+        diffs[('product', prev is not None)] = int((got != want).sum())
+    every = np.full(old.shape, 3, np.int32)
+    want = core.quantize16(old / 65535.0 * (val / 65535.0))
+    diffs['whole'] = int((nat.source_blend(old, val, every, 'MULTIPLY', 0.0, False) != want).sum())
+    assert all(v == 0 for v in diffs.values()), diffs
+    print(f'PASS: test_layers (normal masters written and read back at efforts 1, 4, 7, 9: {written} (W, H, kind, '
+          f'bytes at 9); written in tiles from a page file {tiles_w} (W, H, threads, bytes whole, bytes streamed, '
+          f'regions, most bytes held): streamed the same pixels, chunked input alone the same bytes; '
+          f'paged Normal masters {sizes} bit for bit the whole read at {threads_all} threads, '
+          f'From Master paged = whole in tangent and object space; resample {res}; Multiply byte for byte the numpy '
+          f'rows on {old.size} texels x {len(diffs)} cases)')
+
+
 def test_master_cpp(folder):
     """Light-occlusion journal decision 46: the neighbours, Soften's folds, the cover and a master's bands in C++
     (bit for bit), then the C++ fit and Soften candidates against the Python ones (the differences reported)."""
@@ -3004,6 +3234,11 @@ if __name__ == '__main__':
         if only == ['normal']:  # bake panel journal hand-off 6 alone: -- only=normal
             test_normal(rng_of('normal'), folder)
             print(f'NORMAL TESTS PASSED ({time.time() - t0:.1f} s)')
+            sys.exit(0)
+        if only == ['layers']:  # bake panel journal hand-off 7 alone: -- only=layers
+            test_layers(rng_of('layers'), folder)
+            print(f'LAYERS TESTS PASSED ({time.time() - t0:.1f} s)')
+            sys.exit(0)
         if only == ['dither']:  # occlusion-dither journal hand-off 2 alone: -- only=dither
             test_dither(rng_of('dither'))
             print(f'DITHER TESTS PASSED ({time.time() - t0:.1f} s)')
@@ -3035,6 +3270,7 @@ if __name__ == '__main__':
         test_source_window(rng_of('source_window'))  # bake panel journal hand-off 3c: To Master from a source
         test_normal(rng_of('normal'), folder)  # bake panel journal hand-off 6: the Normal layer
         test_dither(rng_of('dither'))  # occlusion-dither journal hand-off 2: the occlusion dither
+        test_layers(rng_of('layers'), folder)  # bake panel journal hand-off 7: a layout per layer
         if only == ['pixels']:  # a quicker run of the tests above: -- only=pixels
             print(f'PIXELS TESTS PASSED ({time.time() - t0:.1f} s)')
             sys.exit(0)

@@ -93,7 +93,7 @@ def channel_problem(folder, stem, entry, g, mh):
         return f'{what}: mesh changed since its bake'
     if rec is None:
         return f'no {NAMES[layer]} master'
-    _img, mp, npz = core.master_paths(folder, stem)
+    mp, npz = core.layout_paths(folder, stem, core.group_of(layer))  # bake panel decision 62: its own layout
     if not (os.path.isfile(mp) and os.path.isfile(npz)):
         return f'no {NAMES[layer]} master'
     if g == 'ao':
@@ -320,27 +320,36 @@ def _paint_master(out, stem, lst, obj, names, sel, masters, groups, modes, folde
             ok.append(g)
     if not ok:
         return None
-    _img, mp, npz = core.master_paths(folder, stem)
-    with np.load(npz) as z:
-        lay = core._layout(z)
-    W, H, tri_src = lay['W'], lay['H'], np.asarray(lay['tri_src'], np.int64)
-    if len(tri_src) and int(tri_src.max()) >= len(ev['tris']):
-        out['refused'].append((obj.name, 'its triangles changed since the bake'))
-        return None
+    # bake panel decision 62: each layer in its own layout; the groups of one layout painted with one texel mask
+    by_layout = {}
+    for g in ok:
+        mp, npz = core.layout_paths(folder, stem, core.group_of(LAYER.get(g, g)))
+        by_layout.setdefault((mp, npz), []).append(g)
     sel_tri = sel[faces]
-    sel_t = sel_tri[tri_src]
-    if not sel_t.any():
-        out['refused'].append((obj.name, 'none of the selected faces is in its master (no texture set)'))
-        return None
-    bits, n = texel_mask(mp, sel_t, W, H)
-    writers, parts = [], []
+    masks = []
+    for (mp, npz), gs in by_layout.items():
+        with np.load(npz) as z:
+            lay = core._layout(z)
+        W, H, tri_src = lay['W'], lay['H'], np.asarray(lay['tri_src'], np.int64)
+        if len(tri_src) and int(tri_src.max()) >= len(ev['tris']):
+            out['refused'].append((obj.name, 'its triangles changed since the bake'))
+            return None
+        sel_t = sel_tri[tri_src]
+        if not sel_t.any():
+            out['refused'].append((obj.name, 'none of the selected faces is in its master (no texture set)'))
+            return None
+        masks.append((gs, mp, sel_t, W, H))
+    writers, parts, n = [], [], 0
     try:
-        for g in ok:
-            value = custom_value(obj, g)
-            for c, (kind, q) in enumerate(encoded(g, value)):
-                writers.append(paint_image(folder, stem, kind, q, modes[g], g in SRGB and c < 3, bits, W, H,
-                                           threads))
-            parts.append(f'{NAMES[g]} {_fmt(value)} ({modes[g].lower()})')
+        for gs, mp, sel_t, W, H in masks:
+            bits, n_ = texel_mask(mp, sel_t, W, H)
+            n = max(n, n_)
+            for g in gs:
+                value = custom_value(obj, g)
+                for c, (kind, q) in enumerate(encoded(g, value)):
+                    writers.append(paint_image(folder, stem, kind, q, modes[g], g in SRGB and c < 3, bits, W, H,
+                                               threads))
+                parts.append(f'{NAMES[g]} {_fmt(value)} ({modes[g].lower()})')
     except BaseException:
         for w in writers:
             w.abort()

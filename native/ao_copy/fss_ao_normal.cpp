@@ -30,6 +30,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <new>
 #include <string>
 #include <thread>
@@ -224,7 +227,13 @@ const int JXL_ENC_SUCCESS = 0, JXL_ENC_NEED_MORE_OUTPUT = 2;
 const int JXL_DEC_SUCCESS = 0, JXL_DEC_ERROR = 1, JXL_DEC_NEED_MORE_INPUT = 2, JXL_DEC_NEED_IMAGE_OUT_BUFFER = 5;
 const int JXL_DEC_BASIC_INFO = 0x40, JXL_DEC_FULL_IMAGE = 0x1000;
 const int JXL_TYPE_FLOAT = 0, JXL_LITTLE_ENDIAN = 1;
-const int JXL_ENC_FRAME_SETTING_EFFORT = 0;
+const int JXL_ENC_FRAME_SETTING_EFFORT = 0, JXL_ENC_FRAME_SETTING_MODULAR_PREDICTOR = 27;
+// libjxl 0.12's lossless float32 encoder fails (JxlEncoderProcessOutput, encoder error 1) on many images of negative
+// and positive values: its default predictors (gradient, weighted: sums of three neighbours' bit patterns) overflow
+// int32 on float bits up to 0x3F800000. Select (4) predicts from one neighbour; effort 1 to 3 ignore the predictor
+// option and fail too, so the effort is at least 4 (bake panel journal Session 30: 0 failures of 100 images at efforts
+// 4 to 8, every effort-7 file of the default failing)
+const int NORMAL_PREDICTOR = 4, NORMAL_MIN_EFFORT = 4;
 
 struct JxlPixelFormat {
     uint32_t num_channels;
@@ -259,6 +268,25 @@ struct JxlColorEncoding {
     int rendering_intent;
 };
 
+struct JxlEncoderOutputProcessor {
+    void *opaque;
+    void *(*get_buffer)(void *opaque, size_t *size);
+    void (*release_buffer)(void *opaque, size_t written_bytes);
+    void (*seek)(void *opaque, uint64_t position);
+    void (*set_finalized_position)(void *opaque, uint64_t finalized_position);
+};
+
+struct JxlChunkedFrameInputSource {
+    void *opaque;
+    void (*get_color_channels_pixel_format)(void *opaque, JxlPixelFormat *pixel_format);
+    const void *(*get_color_channel_data_at)(void *opaque, size_t xpos, size_t ypos, size_t xsize, size_t ysize,
+                                             size_t *row_offset);
+    void (*get_extra_channel_pixel_format)(void *opaque, size_t ec_index, JxlPixelFormat *pixel_format);
+    const void *(*get_extra_channel_data_at)(void *opaque, size_t ec_index, size_t xpos, size_t ypos, size_t xsize,
+                                             size_t ysize, size_t *row_offset);
+    void (*release_buffer)(void *opaque, const void *buf);
+};
+
 struct JxlLib {
     HMODULE jxl = nullptr, threads = nullptr;
     void *(*EncoderCreate)(const void *) = nullptr;
@@ -275,6 +303,8 @@ struct JxlLib {
     void (*EncoderCloseInput)(void *) = nullptr;
     int (*EncoderProcessOutput)(void *, uint8_t **, size_t *) = nullptr;
     int (*EncoderGetError)(void *) = nullptr;
+    int (*EncoderSetOutputProcessor)(void *, JxlEncoderOutputProcessor) = nullptr;  // interface 18: optional
+    int (*EncoderAddChunkedFrame)(const void *, int, JxlChunkedFrameInputSource) = nullptr;
     void *(*DecoderCreate)(const void *) = nullptr;
     void (*DecoderDestroy)(void *) = nullptr;
     int (*DecoderSetParallelRunner)(void *, void *, void *) = nullptr;
@@ -354,6 +384,8 @@ bool load_jxl(const wchar_t *dir, JxlLib &L, std::string &why) {
               sym(L.jxl, "JxlDecoderSetImageOutBuffer", L.DecoderSetImageOutBuffer) &&
               sym(L.threads, "JxlThreadParallelRunnerCreate", L.RunnerCreate) &&
               sym(L.threads, "JxlThreadParallelRunnerDestroy", L.RunnerDestroy);
+    sym(L.jxl, "JxlEncoderSetOutputProcessor", L.EncoderSetOutputProcessor);
+    sym(L.jxl, "JxlEncoderAddChunkedFrame", L.EncoderAddChunkedFrame);
     FARPROC runner = GetProcAddress(L.threads, "JxlThreadParallelRunner");
     L.ParallelRunner = reinterpret_cast<void *>(runner);
     if (!ok || !runner) {
@@ -423,8 +455,11 @@ struct Runner {
 };
 
 // The master's bilinear read at (mx, my) master px (texel centres at i + 0.5), its texels without a normal (zero
-// length: outside the map) left out and the others' weights renormalized; false when none has one
-inline bool master_read(const float *m, int64_t mW, int64_t mH, double mx, double my, V3 &out) {
+// length: outside the map) left out and the others' weights renormalized; false when none has one. Interface version
+// 18: tile > 0, the master in square tiles of tile px (fss_ao_normal_open's page file), tile (ty, tx) at ty * tiles_x
+// + tx, its texels row-major
+inline bool master_read(const float *m, int64_t mW, int64_t mH, int64_t tile, int64_t tiles_x, double mx, double my,
+                        V3 &out) {
     const double x = mx - 0.5, y = my - 0.5;
     const double fx0 = std::floor(x), fy0 = std::floor(y);
     const double fx = x - fx0, fy = y - fy0;
@@ -438,7 +473,10 @@ inline bool master_read(const float *m, int64_t mW, int64_t mH, double mx, doubl
         for (int i = 0; i < 2; i++) {
             const double wt = wx[i] * wy[j];
             if (!(wt > 0.0)) continue;
-            const float *p = m + 3 * (ys[j] * mW + xs[i]);
+            const int64_t at = tile > 0 ? ((ys[j] / tile) * tiles_x + xs[i] / tile) * tile * tile +
+                                              (ys[j] % tile) * tile + xs[i] % tile
+                                        : ys[j] * mW + xs[i];
+            const float *p = m + 3 * at;
             if (p[0] == 0.0f && p[1] == 0.0f && p[2] == 0.0f) continue;
             acc = acc + wt * V3{(double)p[0], (double)p[1], (double)p[2]};
             wsum += wt;
@@ -453,6 +491,124 @@ inline uint16_t quantize(double c, double maxv) {
     if (c > 1.0) c = 1.0;
     return (uint16_t)(int32_t)std::nearbyint(c * maxv);
 }
+
+}  // namespace
+
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Interface version 18 (bake panel journal Session 30, review): the normal master written in tiles. libjxl's chunked
+// frame input asks for rectangles of the image (each group's), copied from the caller's rows (row 0 the bottom, any
+// memory: a mapped file) flipped into a buffer of that rectangle alone. Streamed (stream 1: libjxl's buffering 2), the
+// output (seek-based) goes to the file as it comes and the encoder holds groups, not the image; without it the same
+// bytes as fss_ao_normal_write, libjxl holding the frame's channels
+// ---------------------------------------------------------------------------------------------------------------------
+
+namespace {
+
+const int JXL_ENC_FRAME_SETTING_BUFFERING = 34, JXL_ENC_FRAME_SETTING_OUTPUT_MODE = 40;
+
+struct TileSource {
+    const float *rgb = nullptr;
+    int64_t W = 0, H = 0;
+    std::mutex lock;
+    std::map<const void *, std::pair<std::unique_ptr<float[]>, size_t>> held;
+    size_t held_bytes = 0, most_held = 0, regions = 0;
+    bool failed = false;
+};
+
+void ts_format(void *, JxlPixelFormat *fmt) { *fmt = JxlPixelFormat{3, JXL_TYPE_FLOAT, JXL_LITTLE_ENDIAN, 0}; }
+
+const void *ts_data(void *opaque, size_t xpos, size_t ypos, size_t xsize, size_t ysize, size_t *row_offset) {
+    TileSource &s = *static_cast<TileSource *>(opaque);
+    xsize = std::max<size_t>(xsize, 1);
+    ysize = std::max<size_t>(ysize, 1);
+    std::unique_ptr<float[]> buf;
+    try {
+        buf.reset(new float[xsize * ysize * 3]);
+    } catch (...) {
+        std::lock_guard<std::mutex> g(s.lock);
+        s.failed = true;
+        static float zero[3] = {0.0f, 0.0f, 0.0f};
+        *row_offset = 0;
+        return zero;
+    }
+    const size_t row = (size_t)s.W * 3;
+    for (size_t r = 0; r < ysize; r++) {  // the file's row ypos + r from the top: the caller's row H - 1 - (ypos + r)
+        const int64_t src_y = s.H - 1 - (int64_t)(ypos + r);
+        if (src_y < 0 || xpos >= (size_t)s.W) {
+            std::memset(buf.get() + r * xsize * 3, 0, xsize * 3 * sizeof(float));
+            continue;
+        }
+        const size_t n = std::min(xsize, (size_t)s.W - xpos);
+        std::memcpy(buf.get() + r * xsize * 3, s.rgb + (size_t)src_y * row + xpos * 3, n * 3 * sizeof(float));
+        if (n < xsize) std::memset(buf.get() + (r * xsize + n) * 3, 0, (xsize - n) * 3 * sizeof(float));
+    }
+    *row_offset = xsize * 3 * sizeof(float);
+    const void *p = buf.get();
+    std::lock_guard<std::mutex> g(s.lock);
+    s.held_bytes += xsize * ysize * 3 * sizeof(float);
+    s.most_held = std::max(s.most_held, s.held_bytes);
+    s.regions++;
+    s.held.emplace(p, std::make_pair(std::move(buf), xsize * ysize * 3 * sizeof(float)));
+    return p;
+}
+
+void ts_ec_format(void *opaque, size_t, JxlPixelFormat *fmt) { ts_format(opaque, fmt); }
+
+const void *ts_ec_data(void *opaque, size_t, size_t, size_t, size_t, size_t, size_t *row_offset) {
+    TileSource &s = *static_cast<TileSource *>(opaque);
+    std::lock_guard<std::mutex> g(s.lock);
+    s.failed = true;  // no extra channel
+    static float zero[3] = {0.0f, 0.0f, 0.0f};
+    *row_offset = 0;
+    return zero;
+}
+
+void ts_release(void *opaque, const void *buf) {
+    TileSource &s = *static_cast<TileSource *>(opaque);
+    std::lock_guard<std::mutex> g(s.lock);
+    auto it = s.held.find(buf);
+    if (it == s.held.end()) return;
+    s.held_bytes -= it->second.second;
+    s.held.erase(it);
+}
+
+struct FileSink {
+    HANDLE f = INVALID_HANDLE_VALUE;
+    std::vector<uint8_t> buf;
+    uint64_t pos = 0, end = 0;
+    bool failed = false;
+};
+
+void *fs_get(void *opaque, size_t *size) {
+    FileSink &s = *static_cast<FileSink *>(opaque);
+    const size_t n = std::max<size_t>(*size, (size_t)1 << 16);
+    if (s.buf.size() < n) s.buf.resize(n);
+    *size = s.buf.size();
+    return s.buf.data();
+}
+
+void fs_release(void *opaque, size_t written) {
+    FileSink &s = *static_cast<FileSink *>(opaque);
+    if (!written || s.failed) return;
+    LARGE_INTEGER at;
+    at.QuadPart = (LONGLONG)s.pos;
+    size_t done = 0;
+    bool ok = SetFilePointerEx(s.f, at, nullptr, FILE_BEGIN) != 0;
+    while (ok && done < written) {
+        DWORD w = 0;
+        const DWORD want = (DWORD)std::min<size_t>(written - done, (size_t)1 << 30);
+        ok = WriteFile(s.f, s.buf.data() + done, want, &w, nullptr) != 0 && w == want;
+        done += w;
+    }
+    if (!ok) s.failed = true;
+    s.pos += written;
+    s.end = std::max(s.end, s.pos);
+}
+
+void fs_seek(void *opaque, uint64_t position) { static_cast<FileSink *>(opaque)->pos = position; }
+
+void fs_final(void *, uint64_t) {}
 
 }  // namespace
 
@@ -674,7 +830,11 @@ FSS_AO_COPY_API int32_t fss_ao_normal_write(const wchar_t *jxl_dir, const wchar_
             }
             void *fs = L.EncoderFrameSettingsCreate(enc, nullptr);
             if (!fs || L.EncoderSetFrameLossless(fs, 1) != JXL_ENC_SUCCESS ||
-                L.EncoderFrameSettingsSetOption(fs, JXL_ENC_FRAME_SETTING_EFFORT, effort) != JXL_ENC_SUCCESS) {
+                L.EncoderFrameSettingsSetOption(fs, JXL_ENC_FRAME_SETTING_EFFORT,
+                                                effort < NORMAL_MIN_EFFORT ? NORMAL_MIN_EFFORT : effort) !=
+                    JXL_ENC_SUCCESS ||
+                L.EncoderFrameSettingsSetOption(fs, JXL_ENC_FRAME_SETTING_MODULAR_PREDICTOR, NORMAL_PREDICTOR) !=
+                    JXL_ENC_SUCCESS) {
                 fail("the frame settings");
                 break;
             }
@@ -820,6 +980,7 @@ FSS_AO_COPY_API int32_t fss_ao_normal_apply(const fss_ao_normal_target *target, 
         const fss_ao_normal_part &q = parts[p];
         if (q.n_tris < 0 || (q.n_tris > 0 && (!q.uv || !q.normal))) return FSS_AO_COPY_E_ARGS;
         if (q.write && q.master && (!q.muv || q.mW < 1 || q.mH < 1)) return FSS_AO_COPY_E_ARGS;
+        if (q.master && (q.tile < 0 || (q.tile > 0 && q.tiles_x * q.tile < q.mW))) return FSS_AO_COPY_E_ARGS;
         if (q.write && q.master && t.space == 0 && q.n_tris > 0 && (!q.tangent || !q.sign)) return FSS_AO_COPY_E_ARGS;
     }
     if (counts) std::memset(counts, 0, 4 * sizeof(int64_t));
@@ -925,7 +1086,7 @@ FSS_AO_COPY_API int32_t fss_ao_normal_apply(const fss_ao_normal_target *target, 
                     if (ok) {
                         const double mx = w[0] * mu[0] + w[1] * mu[2] + w[2] * mu[4];
                         const double my = w[0] * mu[1] + w[1] * mu[3] + w[2] * mu[5];
-                        if (!master_read(q.master, q.mW, q.mH, mx, my, nm)) {  // no texel of it there: the mesh's
+                        if (!master_read(q.master, q.mW, q.mH, q.tile, q.tiles_x, mx, my, nm)) {  // no texel of it there: the mesh's
                             nm = interp3(q.normal + 9 * k, w);
                             ok = normalize(nm);
                         }
@@ -971,6 +1132,133 @@ FSS_AO_COPY_API int32_t fss_ao_normal_apply(const fss_ao_normal_target *target, 
             counts[1] = n_pad.load();
             counts[2] = n_miss.load();
             counts[3] = n_kept.load();
+        }
+        return FSS_AO_COPY_OK;
+    } catch (const std::bad_alloc &) {
+        return FSS_AO_COPY_E_MEMORY;
+    } catch (...) {
+        return FSS_AO_COPY_E_INTERNAL;
+    }
+}
+
+FSS_AO_COPY_API int32_t fss_ao_normal_write_tiles(const wchar_t *jxl_dir, const wchar_t *path, int64_t W, int64_t H,
+                                                  const float *rgb, int64_t effort, int64_t threads, int64_t stream,
+                                                  int64_t *bytes, int64_t *stats, char *message,
+                                                  int64_t message_size) {
+    say(message, message_size, "");
+    if (bytes) *bytes = 0;
+    if (stats) stats[0] = stats[1] = 0;
+    if (!jxl_dir || !path || !rgb || W < 1 || H < 1 || W > (1 << 30) || H > (1 << 30) || effort < 1 || effort > 10 ||
+        threads < 1 || threads > 1024 || stream < 0 || stream > 1)
+        return FSS_AO_COPY_E_ARGS;
+    try {
+        JxlLib L;
+        std::string why;
+        if (!load_jxl(jxl_dir, L, why) || !L.EncoderSetOutputProcessor || !L.EncoderAddChunkedFrame) {
+            say(message, message_size, why.empty() ? utf8(jxl_dir) + ": libjxl's chunked encoder missing" : why);
+            return FSS_AO_COPY_E_LIBRARY;
+        }
+        FileSink sink;
+        sink.f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (sink.f == INVALID_HANDLE_VALUE) {
+            say(message, message_size, utf8(path) + ": not created");
+            return FSS_AO_COPY_E_IO;
+        }
+        TileSource src;
+        src.rgb = rgb;
+        src.W = W;
+        src.H = H;
+        Runner run(L, threads);
+        void *enc = L.EncoderCreate(nullptr);
+        if (!enc) {
+            CloseHandle(sink.f);
+            DeleteFileW(path);
+            return FSS_AO_COPY_E_MEMORY;
+        }
+        int32_t rc = FSS_AO_COPY_OK;
+        auto fail = [&](const char *what) {
+            char buf[256];
+            std::snprintf(buf, sizeof(buf), "%s: %s failed (encoder error %d)", utf8(path).c_str(), what,
+                          L.EncoderGetError(enc));
+            say(message, message_size, buf);
+            rc = FSS_AO_COPY_E_INTERNAL;
+        };
+        do {
+            if (run.r && L.EncoderSetParallelRunner(enc, L.ParallelRunner, run.r) != JXL_ENC_SUCCESS) {
+                fail("JxlEncoderSetParallelRunner");
+                break;
+            }
+            JxlBasicInfo info;
+            L.EncoderInitBasicInfo(&info);
+            info.xsize = (uint32_t)W;
+            info.ysize = (uint32_t)H;
+            info.bits_per_sample = 32;
+            info.exponent_bits_per_sample = 8;
+            info.num_color_channels = 3;
+            info.num_extra_channels = 0;
+            info.alpha_bits = 0;
+            info.uses_original_profile = 1;
+            if (L.EncoderSetBasicInfo(enc, &info) != JXL_ENC_SUCCESS) {
+                fail("JxlEncoderSetBasicInfo");
+                break;
+            }
+            JxlColorEncoding ce;
+            std::memset(&ce, 0, sizeof(ce));
+            L.ColorEncodingSetToLinearSRGB(&ce, 0);
+            if (L.EncoderSetColorEncoding(enc, &ce) != JXL_ENC_SUCCESS) {
+                fail("JxlEncoderSetColorEncoding");
+                break;
+            }
+            void *fs = L.EncoderFrameSettingsCreate(enc, nullptr);
+            if (!fs || L.EncoderSetFrameLossless(fs, 1) != JXL_ENC_SUCCESS ||
+                L.EncoderFrameSettingsSetOption(fs, JXL_ENC_FRAME_SETTING_EFFORT,
+                                                effort < NORMAL_MIN_EFFORT ? NORMAL_MIN_EFFORT : effort) !=
+                    JXL_ENC_SUCCESS ||
+                L.EncoderFrameSettingsSetOption(fs, JXL_ENC_FRAME_SETTING_MODULAR_PREDICTOR, NORMAL_PREDICTOR) !=
+                    JXL_ENC_SUCCESS ||
+                (stream &&
+                 (L.EncoderFrameSettingsSetOption(fs, JXL_ENC_FRAME_SETTING_BUFFERING, 2) != JXL_ENC_SUCCESS ||
+                  L.EncoderFrameSettingsSetOption(fs, JXL_ENC_FRAME_SETTING_OUTPUT_MODE, 1) != JXL_ENC_SUCCESS))) {
+                fail("the frame settings");
+                break;
+            }
+            JxlEncoderOutputProcessor proc{&sink, fs_get, fs_release, fs_seek, fs_final};
+            if (L.EncoderSetOutputProcessor(enc, proc) != JXL_ENC_SUCCESS) {
+                fail("JxlEncoderSetOutputProcessor");
+                break;
+            }
+            JxlChunkedFrameInputSource in{&src, ts_format, ts_data, ts_ec_format, ts_ec_data, ts_release};
+            if (L.EncoderAddChunkedFrame(fs, 1, in) != JXL_ENC_SUCCESS) {
+                fail("JxlEncoderAddChunkedFrame");
+                break;
+            }
+            if (src.failed) {
+                say(message, message_size, utf8(path) + ": a region could not be given to the encoder (memory)");
+                rc = FSS_AO_COPY_E_MEMORY;
+                break;
+            }
+        } while (false);
+        L.EncoderDestroy(enc);
+        bool ok = rc == FSS_AO_COPY_OK && !sink.failed;
+        if (ok) {
+            LARGE_INTEGER at;
+            at.QuadPart = (LONGLONG)sink.end;
+            ok = SetFilePointerEx(sink.f, at, nullptr, FILE_BEGIN) != 0 && SetEndOfFile(sink.f) != 0 &&
+                 FlushFileBuffers(sink.f) != 0;
+        }
+        CloseHandle(sink.f);
+        if (!ok) {
+            DeleteFileW(path);
+            if (rc == FSS_AO_COPY_OK) {
+                say(message, message_size, utf8(path) + ": not written (a full disk?)");
+                rc = FSS_AO_COPY_E_IO;
+            }
+            return rc;
+        }
+        if (bytes) *bytes = (int64_t)sink.end;
+        if (stats) {
+            stats[0] = (int64_t)src.regions;
+            stats[1] = (int64_t)src.most_held;
         }
         return FSS_AO_COPY_OK;
     } catch (const std::bad_alloc &) {

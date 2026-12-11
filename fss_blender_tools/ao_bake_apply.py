@@ -525,12 +525,13 @@ def channel_problem(folder, stem, entry, kind, material, ev, item=None):
     texture set (no Principled BSDF); 'mesh changed' when stale (decision 85: applied anyway, reported); 'shape
     changed' (decision 117: the same triangles; copied, reported)."""
     c = ((entry or {}).get('channels') or {}).get(kind)
-    _img, mp, npz = core.master_paths(folder, stem)
+    # bake panel decision 62: its own layout (P-7a: the shared one while it reads it)
+    _img, mp, npz = core.master_paths(folder, stem, core.CHANNEL_KINDS[kind][0])
     if not c or not all(os.path.isfile(p) for p in core.channel_paths(folder, stem, kind) + [mp, npz]):
         return 'missing'
     if material.name in (c.get('skipped') or ()):
         return 'no Principled BSDF'
-    state = mesh_state(c, ev, item, (entry or {}).get('tris'))  # decision 117
+    state = mesh_state(c, ev, item, core.layout_record(entry, kind).get('tris'))  # decision 117
     if state != 'SAME':
         return 'mesh changed' if state == 'MESH' else 'shape changed'
     return ''
@@ -837,6 +838,9 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
     folder = store.bake_folder()
     settings = settings or material.fss_ao_apply
     curv = kind == 'curv'
+
+    def lay_rec(e):  # bake panel decision 62: the curvature's own mesh record (its own layout), else the entry
+        return core.layer_mesh_record(e, 'curv') if (curv and core.LAYER_LAYOUTS and e is not None) else e
     lo = kind in core.LO_KINDS  # light-occlusion journal decision 16: LO and GI (hand-off 3b: into a file too)
     # decision 39: Apply's Occlusion, into a texture only (the Preview's AO stays the AO)
     occ = scene_occlusion(scene) if kind == 'ao' and not getattr(target, 'in_memory', False) else 'AO'
@@ -1008,8 +1012,9 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
             # decision 6: a master the C++ code does not read (a PNG image, schema 1) is white, to be baked again
             unreadable = entry is not None and bool(core.master_unreadable(folder, src)
                                                     or (curv and core.master_unreadable(folder, src, 'curv')))
-            there = (all(os.path.isfile(p) for p in core.master_paths(folder, src, 'curv')) if curv and aid
-                     else store.has_files(folder, src))
+            # bake panel decision 62: the curvature in its own layout needs no AO master
+            there = (all(os.path.isfile(p) for p in core.master_paths(folder, src, 'curv'))
+                     if curv and (aid or core.LAYER_LAYOUTS) else store.has_files(folder, src))
             usable = entry is not None and not unreadable and there
             if curv and usable and not os.path.isfile(core.master_paths(folder, src, 'curv')[0]):
                 usable = False
@@ -1017,12 +1022,12 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
                 why = (core.REBAKE if unreadable else 'missing' if entry is None or not there
                        else 'no curvature baked')
                 ops.append(('append', 'white', (item['name'], why, int(len(np.unique(ev['poly'][tri_ids]))))))
-            elif mesh_state(entry, ev, item) == 'MESH' and outdated == 'KEEP' and not in_memory:
+            elif mesh_state(lay_rec(entry), ev, item) == 'MESH' and outdated == 'KEEP' and not in_memory:
                 ops.append(('append_new', 'kept_outdated', item['name']))  # decision 57: the texture's pixels kept
                 mine = False
-            elif mesh_state(entry, ev, item) == 'MESH':
+            elif mesh_state(lay_rec(entry), ev, item) == 'MESH':
                 ops.append(('append', 'mesh_changed', item['name']))
-            elif mesh_state(entry, ev, item) == 'SHAPE':  # bake decision 117: the same triangles: copied
+            elif mesh_state(lay_rec(entry), ev, item) == 'SHAPE':  # bake decision 117: the same triangles: copied
                 ops.append(('append_new', 'shape_changed', item['name']))
         flatten = None
         baked_w = None

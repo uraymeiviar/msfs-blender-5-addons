@@ -28,7 +28,7 @@
 extern "C" {
 #endif
 
-#define FSS_AO_COPY_VERSION 17
+#define FSS_AO_COPY_VERSION 18
 
 #define FSS_AO_COPY_OK 0
 #define FSS_AO_COPY_E_ARGS (-1)     /* a null pointer, a size or a level out of range */
@@ -668,11 +668,23 @@ FSS_AO_COPY_API int32_t fss_ao_normal_grow(const int32_t *codes, int64_t W, int6
                                            int64_t steps, int64_t threads, int64_t *counts);
 
 /* The master's file: rgb (H, W, 3) float32, row 0 the bottom, as a lossless JPEG XL (32-bit float samples, 3 colour
- * channels, linear, libjxl's effort 1 to 10, its thread runner with `threads` threads; 1: none), written to path
+ * channels, linear, libjxl's effort 1 to 10 (at least 4; interface 18: the Select predictor, as libjxl's default ones
+ * fail on many normals), its thread runner with `threads` threads; 1: none), written to path
  * (replaced). *bytes: the file's size. FSS_AO_COPY_E_LIBRARY: libjxl not loaded from jxl_dir. */
 FSS_AO_COPY_API int32_t fss_ao_normal_write(const wchar_t *jxl_dir, const wchar_t *path, int64_t W, int64_t H,
                                             const float *rgb, int64_t effort, int64_t threads, int64_t *bytes,
                                             char *message, int64_t message_size);
+
+/* Interface 18: the master's file written in tiles: libjxl's chunked input asks for rectangles, each copied from
+ * rgb (H, W, 3) float32, row 0 the bottom, any memory (a mapped file), into a buffer of its own; the settings of
+ * fss_ao_normal_write. stream 1: libjxl's buffering 2 with its output written to path as it comes (seek-based):
+ * memory of a few groups, the same pixels as fss_ao_normal_write but not the same bytes (its groups' table differs);
+ * stream 0: the chunked input only, the same bytes as fss_ao_normal_write, libjxl holding the frame's channels whole.
+ * *bytes: the file's size; stats[0] the rectangles asked for, stats[1] the most bytes of them held at once. */
+FSS_AO_COPY_API int32_t fss_ao_normal_write_tiles(const wchar_t *jxl_dir, const wchar_t *path, int64_t W, int64_t H,
+                                                  const float *rgb, int64_t effort, int64_t threads, int64_t stream,
+                                                  int64_t *bytes, int64_t *stats, char *message,
+                                                  int64_t message_size);
 
 /* The master's file read: *W, *H its size; rgb (H, W, 3) float32, row 0 the bottom, when capacity (floats) holds it,
  * else FSS_AO_COPY_E_SPACE with *W and *H set (nothing decoded). FSS_AO_COPY_E_FORMAT: not a float32 RGB JPEG XL. */
@@ -705,6 +717,10 @@ typedef struct fss_ao_normal_part {
     int64_t mW, mH;
     int64_t write;         /* 1: its texels written (or marked missing); 0: it owns texels whose pixels stay */
     int64_t label;         /* the owner value of its texels (0 to 65535) */
+    /* interface version 18 (bake panel hand-off 7): the master paged */
+    int64_t tile;          /* 0: master row-major (mH, mW, 3); else square tiles of `tile` px, tile (ty, tx) at index
+                              ty * tiles_x + tx, its texels row-major (fss_ao_normal_open's page file) */
+    int64_t tiles_x;       /* tiles per row (tile > 0) */
 } fss_ao_normal_part;
 
 /* From Master of the normal into a target: every texel's owner the last triangle (parts and triangles in order) whose
@@ -752,6 +768,31 @@ FSS_AO_COPY_API int32_t fss_ao_dither(uint16_t *values, int64_t W, int64_t H, in
 FSS_AO_COPY_API int32_t fss_ao_dither_model(const uint16_t *raw, const uint16_t *dith, int64_t W, int64_t H,
                                             int64_t C, int64_t channel, const uint8_t *mask, int64_t bottom_up,
                                             int64_t threads, double *stats);
+
+/* Interface version 18 (bake panel journal hand-off 7, decision 62: every layer in its own layout). */
+
+/* A normal master's file (float32 RGB JPEG XL of W x H px) decoded by libjxl (loaded from jxl_dir) with its thread
+ * runner into the tiled page file `page` (12 bytes a texel: x, y, z float32; square tiles of `tile` px, a power of
+ * two, tile (ty, tx) at index ty * ntx + tx, its texels row-major, array row 0 at the bottom, zeros outside the
+ * image), filled through mappings of one row of tiles at a time, so the master is never held whole: From Master reads
+ * it through fss_ao_normal_part's tile fields. On an error the file is removed. stats may be null (image_seconds,
+ * decode_threads, most_open_tile_rows set); message gets the reason of an error. */
+FSS_AO_COPY_API int32_t fss_ao_normal_open(const wchar_t *jxl_dir, const wchar_t *image, const wchar_t *page, int64_t W,
+                                           int64_t H, int64_t tile, int64_t threads, fss_ao_open_stats *stats,
+                                           char *message, int64_t message_size);
+
+/* A master's values resampled into another layout of the same mesh (the AO's denoise guided by a curvature in its
+ * own layout): for every texel of dst's map (its codes; dst's image is not read) that is filled and has a face f, its
+ * centre's barycentric weights on dst's triangle f (master px dst->muv), read on src's triangle face_map[f] as
+ * fss_ao_copy_read reads (clamped into its island; src->surface 1: the surface-aware bilinear read, texels of faces
+ * within src->surface_cos of the triangle's normal), quantized to 0..65535; texels not filled, without a face or
+ * whose face_map is -1 get fill. out: in dst's layout (dst->tile 0: (H, W) row-major; else its tiles, tiles_x x
+ * tiles_y of tile x tile texels; texels outside W x H not written). n_faces: entries of face_map (dst->n_tris).
+ * counts[3] (may be null): filled texels, texels read from src, filled texels given fill. Threads split rows; the
+ * result does not depend on them. */
+FSS_AO_COPY_API int32_t fss_ao_resample(const fss_ao_master *src, const fss_ao_master *dst, const int64_t *face_map,
+                                        int64_t n_faces, uint16_t fill, int64_t threads, uint16_t *out,
+                                        int64_t *counts);
 
 #ifdef __cplusplus
 }

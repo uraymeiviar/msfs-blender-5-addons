@@ -21,6 +21,7 @@ import importlib.util
 import json
 import math
 import os
+import shutil
 import struct
 import sys
 import time
@@ -1561,13 +1562,14 @@ def curvature_at(cc, tri_ids, bary, P3, chunk=COPY_CHUNK):
     return np.clip(val, -1.0, 1.0)
 
 
-def write_curvature(folder, stem, m, pos, tris, cn, width, threads=None, rows=256):
-    """The curvature master <stem>.curv.jxl (an older .curv.png removed) in the AO master's layout (the .ao.map's
-    faces, m's muv), from the triangles of the master (tris (T,3) into pos, cn (T,3,3), in tri_src order). Not filled
-    pixels: flat. Returns dict(path, edges, seconds)."""
+def write_curvature(folder, stem, m, pos, tris, cn, width, threads=None, rows=256, map_path=None):
+    """The curvature master <stem>.curv.jxl (an older .curv.png removed) in its layout (map_path's faces, else the
+    curvature's own .curv.map (bake panel decision 62) or the shared .ao.map of 0.195.0; m's muv), from the triangles
+    of the master (tris (T,3) into pos, cn (T,3,3), in tri_src order). Not filled pixels: flat. Returns dict(path,
+    edges, seconds)."""
     t0 = time.time()
     cc = curvature_context(pos, tris, cn, width)
-    _img, mp, _npz = master_paths(folder, stem)
+    mp = map_path or master_paths(folder, stem, 'curv')[1]
     W, H, gen = map_rows(mp, rows)
     jx, pn = image_paths(folder, stem, 'curv')
     lib = jxl()  # decision 6: libjxl is required (its Writer raises JxlError without it)
@@ -1780,12 +1782,16 @@ def denoise_window(v0, valid, POS, NRM, sig, var0, levels, detail, cos_min, C=No
     return v, var
 
 
-def denoise_master(folder, stem, pos, tris, cn, opts, threads=None, band=DN_BAND, on_band=None, cache_bytes=None):
+def denoise_master(folder, stem, pos, tris, cn, opts, threads=None, band=DN_BAND, on_band=None, cache_bytes=None,
+                   guide='AUTO'):
     """Decision 56: the raw master <stem>.ao.raw.jxl filtered into the master <stem>.ao.jxl, in
     bands from the top (see above); tris (T,3) into pos, cn (T,3,3), in tri_src order (as write_curvature). opts:
     DN_DEFAULTS' keys (radius m, strength, max_levels, detail, normal_deg, curv_mode OFF / SIMILAR / SHRINK,
     curv_threshold, noise MEASURED or SAMPLES, samples). The curvature master guides it when it exists. on_band(i, n) after each band.
-    Returns the stats (alpha, levels, radius_px, curvature used, pixels, mean change, seconds)."""
+    Returns the stats (alpha, levels, radius_px, curvature used, pixels, mean change, seconds). Bake panel decision 62
+    (hand-off 7): guide 'AUTO' the curvature image beside it read in the AO's layout (the rule before it); None no
+    guide; a dict (the runner's curvature_guide: image, map, npz, same) an up-to-date curvature, read as it is when its
+    layout is the AO's (same), else resampled into the AO's layout by the DLL (resample_guide)."""
     t0 = time.time()
     cache_bytes = cache_bytes or PAGE_CACHE_BYTES
     o = dict(DN_DEFAULTS, **opts)
@@ -1798,11 +1804,16 @@ def denoise_master(folder, stem, pos, tris, cn, opts, threads=None, band=DN_BAND
     curv_img, curv_page = None, None
     try:
         W, H = master['W'], master['H']
-        cpath = master_paths(folder, stem, 'curv')[0]
-        if o['curv_mode'] != 'OFF' and os.path.isfile(cpath):
+        cpath = master_paths(folder, stem, 'curv')[0] if guide == 'AUTO' else (guide or {}).get('image')
+        resampled = None
+        if o['curv_mode'] != 'OFF' and cpath and os.path.isfile(cpath):
             curv_page = os.path.join(folder, stem) + '.curv.dnpage'
-            curv_img = page_image(cpath, master_paths(folder, stem)[1], W, H, curv_page, cache_bytes // 3,
-                                  threads=threads)
+            if guide == 'AUTO' or guide.get('same'):
+                curv_img = page_image(cpath, master_paths(folder, stem)[1], W, H, curv_page, cache_bytes // 3,
+                                      threads=threads)
+            else:  # decision 62: the curvature in a layout of its own
+                curv_img, resampled = resample_guide(folder, stem, master, curv_page, cache_bytes // 3,
+                                                     threads=threads)
         density = float(master['density'])  # px per m
         radius_px = float(o['radius']) * density
         levels = denoise_levels(radius_px, int(o['max_levels']))
@@ -1874,9 +1885,65 @@ def denoise_master(folder, stem, pos, tris, cn, opts, threads=None, band=DN_BAND
                 os.remove(curv_page)
             except OSError:
                 pass
-    return dict(alpha=round(alpha, 6), noise=round(math.sqrt(alpha * 0.25), 5), levels=int(levels),
-                radius_px=round(radius_px, 2), curvature=o['curv_mode'] if curv_img is not None else 'OFF', px=int(n_px),
-                mean_change=round(change / max(n_px, 1), 6), seconds=round(time.time() - t0, 2))
+    out = dict(alpha=round(alpha, 6), noise=round(math.sqrt(alpha * 0.25), 5), levels=int(levels),
+               radius_px=round(radius_px, 2), curvature=o['curv_mode'] if curv_img is not None else 'OFF', px=int(n_px),
+               mean_change=round(change / max(n_px, 1), 6), seconds=round(time.time() - t0, 2))
+    if resampled:
+        out['curvature_resampled'] = resampled
+    return out
+
+
+RESAMPLE_FILL = 32768  # a texel the resampled curvature does not reach: flat (0.5)
+
+
+def resample_face_map(dst_tri_src, src_tri_src):
+    """Each face of a layout (its tri_src) as the face of another layout of the same mesh (the same evaluated
+    triangle), -1 where the other has none (per face, not per texel)."""
+    d = np.asarray(dst_tri_src, np.int64)
+    s = np.asarray(src_tri_src, np.int64)
+    if not len(s):
+        return np.full(len(d), -1, np.int64)
+    order = np.argsort(s, kind='stable')
+    ss = s[order]
+    at = np.clip(np.searchsorted(ss, d), 0, len(ss) - 1)
+    return np.where(ss[at] == d, order[at], -1).astype(np.int64)
+
+
+def resample_guide(folder, stem, master, page_path, cache_bytes, threads=None):
+    """Decision 62 (hand-off 7, step 4): the curvature master (in its own layout) resampled into the layout of
+    master (open_master's dict of the AO), by the DLL (ao_bake_copy.resample: each filled texel's point on its face read
+    bilinearly on the same face of the curvature's layout, in its island), into a tiled page file read as a PagedArray
+    of uint16 like page_image's (the caller closes it and removes page_path). Returns (PagedArray, counts)."""
+    import mmap
+    nat = native_copy()
+    src = open_master(folder, stem, cache_bytes=cache_bytes, kind='curv', threads=threads)
+    if src is None:
+        raise FileNotFoundError(f'{stem}: the curvature master or its layout is missing')
+    try:
+        types = (PagedArray, _PagedView)
+        sp, dp = nat.prepare(src, types), nat.prepare(master, types)
+        if sp is None or dp is None:
+            raise MasterUnreadable(f'{stem}: the curvature or the AO master is not paged: {REBAKE}')
+        s_struct, s_keep = sp.struct(np.zeros((len(sp.muv), 3)), None, 0)
+        d_struct, d_keep = dp.struct(np.zeros((len(dp.muv), 3)), None, 0)
+        fmap = resample_face_map(master['tri_src'], src['tri_src'])
+        W, H, T = int(master['W']), int(master['H']), PAGE_TILE
+        size = (-(-W // T)) * (-(-H // T)) * T * T * 2
+        with open(page_path, 'wb') as f:
+            f.truncate(size)
+        with open(page_path, 'r+b') as f:
+            mm = mmap.mmap(f.fileno(), size, access=mmap.ACCESS_WRITE)
+            try:
+                buf = np.frombuffer(mm, np.uint8)
+                counts = nat.resample(s_struct, d_struct, fmap, RESAMPLE_FILL, buf.ctypes.data, threads=threads)
+                del buf
+                mm.flush()
+            finally:
+                mm.close()
+        del s_keep, d_keep
+    finally:
+        src['close']()
+    return PagedArray(page_path, H, W, np.uint16, cache_bytes), counts
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -2405,6 +2472,23 @@ def recorded_layout(entry):
     return dict((entry or {}).get('layout') or LAYOUT_LEGACY)
 
 
+def lo_recorded_layout(lo):
+    """Bake panel decision 62: the layout settings an LO master was built with: its own (layout_own); one baked before
+    it was laid out by the AO master's recorded settings at LO Density, read as those settings at the density divided
+    by the fraction (an Object UV master's LO by Fold Unwrap), so its Layout Changed compares with the LO's own
+    settings (the settings migrated: General's density divided by LO Density)."""
+    lo = lo or {}
+    s = recorded_layout(lo)
+    if lo.get('layout_own'):
+        return s
+    if s.get('method') == 'OBJECT_UV':
+        s = dict(LAYOUT_LEGACY, **{k: v for k, v in s.items() if k != 'method'})
+        s['method'] = 'AUTO'
+    frac = int(lo.get('fraction') or 1)
+    s['density'] = round(float(s.get('density', DENSITY_FACTOR)) / max(frac, 1), 6)
+    return s
+
+
 def layout_key(s):
     """Hand-off 1, step 6: what of the layout settings s makes the layout; two masters' layouts differ when their keys
     do. Object UV: the method alone (its islands are the UVs, decision 107). Per Face: no shape cut or seams. px/cm:
@@ -2545,8 +2629,15 @@ def memory_status():
         return None, None
 
 
-def process_memory():
-    """(working set, peak working set) of this process in bytes (Windows: GetProcessMemoryInfo), or (None, None)."""
+def process_private():
+    """(private bytes, peak private bytes) of this process (Windows: PagefileUsage and PeakPagefileUsage of
+    GetProcessMemoryInfo: the memory the process holds itself, a mapped file's pages not counted), or (None, None)."""
+    got = _process_counters()
+    return (got['PagefileUsage'], got['PeakPagefileUsage']) if got else (None, None)
+
+
+def _process_counters():
+    """GetProcessMemoryInfo's counters as a dict (Windows), else None."""
     try:
         import ctypes
         from ctypes import wintypes
@@ -2565,9 +2656,17 @@ def process_memory():
         k32.K32GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(PMC), wintypes.DWORD]
         k32.K32GetProcessMemoryInfo.restype = wintypes.BOOL
         if k32.K32GetProcessMemoryInfo(k32.GetCurrentProcess(), ctypes.byref(pmc), pmc.cb):
-            return int(pmc.WorkingSetSize), int(pmc.PeakWorkingSetSize)
-    except (AttributeError, OSError, ImportError, ctypes.ArgumentError):
+            return {k: int(getattr(pmc, k)) for k, _t in PMC._fields_}
+    except Exception:  # noqa: BLE001  (no Windows: no ctypes.windll; a failed call)
         pass
+    return None
+
+
+def process_memory():
+    """(working set, peak working set) of this process in bytes (Windows: GetProcessMemoryInfo), or (None, None)."""
+    got = _process_counters()
+    if got:
+        return got['WorkingSetSize'], got['PeakWorkingSetSize']
     try:
         import resource
         peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
@@ -3089,13 +3188,164 @@ def read_index_file(folder):
 
 def master_paths(folder, stem, kind='ao'):
     """(image, map, npz) of a master; image is its .ao.jxl, or its .ao.png when only that exists (a master of 0.55, or
-    one baked without the JPEG XL library); kind 'curv': the curvature image of the same layout (decision 54). A kind
-    of the LO layout (layout_of: LO, GI and their raw bake) has that layout's .lo.map and .lo.npz."""
+    one baked without the JPEG XL library); kind 'curv': the curvature image (decision 54). The map and npz: those of
+    the layout the kind's layer is read with (layout_paths: its own, bake panel decision 62; a curvature or channel
+    without one of its own, the shared .ao.map and .ao.npz of 0.195.0, P-7a); LO, GI and their raw bake the LO
+    layout's .lo.map and .lo.npz."""
     jx, pn = image_paths(folder, stem, kind)
-    base = os.path.join(folder, stem)
     image = pn if (os.path.isfile(pn) and not os.path.isfile(jx)) else jx
-    lay = layout_of(kind)
-    return image, base + f'.{lay}.map', base + f'.{lay}.npz'
+    mp, npz = layout_paths(folder, stem, group_of(kind))
+    return image, mp, npz
+
+
+# Bake panel redesign decision 62 (hand-off 7): every layer has a master layout of its own, its own density, method
+# and settings: <stem>.<group>.map and <stem>.<group>.npz (the AO's the .ao.map and .ao.npz it always had, LO and GI
+# one layout for both, .lo.map and .lo.npz, the Normal's .normal.map and .normal.npz). P-7a: a curvature or material
+# channel written by 0.195.0 lies in the shared layout (.ao.map, .ao.npz, the AO's) and reads it as its own until it
+# is baked or written again, which gives it its own files (a hard link of the layout it was kept in: link_layout).
+# Before the shared layout is written again (the AO's bake), every layer still reading it takes it as its own
+# (detach_shared), so no layer's files change when another one is baked.
+LAYER_LAYOUTS = True  # False: the rule before decision 62 (one layout for the AO, curvature and channels, LO at a
+# fraction of the AO master's density), for the tests' locked references
+LAYOUT_GROUPS = ('ao', 'curv', 'albedo', 'rough', 'metal', 'emis', 'lo', 'normal')
+SHARED_GROUPS = ('curv', 'albedo', 'rough', 'metal', 'emis')  # the layers of the shared layout of 0.195.0
+LAYOUT_KEYS = ('master_layout', 'fold_angle', 'shape_cut', 'split_seams', 'density_mode', 'density_px_cm',
+               'density_factor')  # a layer's layout settings, <group>_<key> (the panel's Master Layout box)
+LAYOUT_FIELDS = ('W', 'H', 'density', 'tris', 'islands', 'layout')  # a layout's record (index.json)
+
+
+def group_of(kind):
+    """The layer (layout group) an image kind belongs to: 'ao' (the AO, its raw bake and product), 'curv', a channel
+    group, 'lo' (LO, GI and their raw bake) or 'normal'."""
+    if kind == NORMAL:
+        return NORMAL
+    if kind == 'lo' or kind.startswith(('lo_', 'gi_')):
+        return 'lo'
+    if kind == 'curv':
+        return 'curv'
+    for g, ks in CHANNEL_KINDS.items():
+        if kind == g or kind in ks or kind in CHANNEL_EXTRA.get(g, ()):
+            return g
+    return 'ao'
+
+
+def layout_name(g):
+    """The file name of a layer's own layout (<stem>.<name>.map): the group's own; under the rule before decision 62
+    (LAYER_LAYOUTS off) the curvature's and the channels' the AO's."""
+    return 'ao' if (g in SHARED_GROUPS and not LAYER_LAYOUTS) else g
+
+
+def own_layout_paths(folder, stem, g):
+    """(map, npz) of a layer's own layout files."""
+    base = os.path.join(folder, stem)
+    lay = layout_name(g)
+    return base + f'.{lay}.map', base + f'.{lay}.npz'
+
+
+def layout_paths(folder, stem, g):
+    """(map, npz) a layer is read with: its own; a curvature or channel without its own (P-7a), the shared layout of
+    0.195.0 (.ao.map, .ao.npz) when that is there."""
+    mp, npz = own_layout_paths(folder, stem, g)
+    if g in SHARED_GROUPS and LAYER_LAYOUTS and not os.path.isfile(npz):
+        smp, snpz = own_layout_paths(folder, stem, 'ao')
+        if os.path.isfile(snpz):
+            return smp, snpz
+    return mp, npz
+
+
+def reads_shared(folder, stem, g):
+    """P-7a: the layer reads the shared layout of 0.195.0 (no layout of its own)."""
+    return (LAYER_LAYOUTS and g in SHARED_GROUPS
+            and layout_paths(folder, stem, g) != own_layout_paths(folder, stem, g))
+
+
+def layout_record(entry, g):
+    """The record of the layout a layer is read with (its size, density, settings, triangles, islands): the layer's
+    own record when it has its own layout (own_layout), else (P-7a) the entry's, the shared layout's (the AO's);
+    LO's and the Normal's their own records."""
+    entry = entry or {}
+    if g == 'lo':
+        return entry.get('lo') or {}
+    if g == NORMAL:
+        return entry.get('normal') or {}
+    if g == 'ao' or not LAYER_LAYOUTS:
+        return entry
+    rec = entry.get('curvature') if g == 'curv' else (entry.get('channels') or {}).get(g)
+    if rec and rec.get('own_layout'):
+        return rec
+    return entry
+
+
+def layer_mesh_record(entry, g):
+    """The record with the mesh a layer was written for (mesh_hash, topo_hash): the AO's the entry; a channel's its
+    own; the curvature's its own with a layout of its own, else the entry's (the shared layout's mesh)."""
+    entry = entry or {}
+    if g == 'curv':
+        rec = entry.get('curvature') or {}
+        return rec if rec.get('mesh_hash') else entry
+    if g in CHANNEL_GROUPS:
+        return (entry.get('channels') or {}).get(g) or {}
+    return layout_record(entry, g)
+
+
+def own_layout_fields(m, tri_src, s):
+    """A layer's own layout record (index.json): the size, density, triangles, islands and its settings s."""
+    return dict(own_layout=True, W=int(m['W']), H=int(m['H']), density=float(m['density']), tris=int(len(tri_src)),
+                islands=int(m['n_islands']), layout=s)
+
+
+def link_file(src, dst):
+    """dst made the file src is (a hard link: no copy, src replaced later leaves dst; a copy where links fail), safe
+    against a crash (through a temporary name)."""
+    tmp = dst + '.lnk.tmp'
+    try:
+        os.remove(tmp)
+    except OSError:
+        pass
+    try:
+        os.link(src, tmp)
+    except OSError:
+        shutil.copy2(src, tmp)
+    replace_file(tmp, dst, flush=False)
+
+
+def link_layout(src, dst):
+    """A layout's (map, npz) given to another layer as its own (link_file each), unless they are the same files."""
+    for a, b in zip(src, dst):
+        if os.path.normcase(os.path.abspath(a)) != os.path.normcase(os.path.abspath(b)):
+            link_file(a, b)
+
+
+def detach_shared(folder, stem, entry):
+    """P-7a: before the shared layout of 0.195.0 (.ao.map, .ao.npz) is written again, every curvature and channel
+    still reading it takes it as its own (link_layout) and its record the entry's layout fields (the curvature also
+    the entry's mesh, which it was written for). entry is changed in place; returns the groups detached."""
+    if not LAYER_LAYOUTS or not entry:
+        return []
+    shared = own_layout_paths(folder, stem, 'ao')
+    if not all(os.path.isfile(p) for p in shared):
+        return []
+    out = []
+    for g in SHARED_GROUPS:
+        if not reads_shared(folder, stem, g):
+            continue
+        if g == 'curv':
+            rec = entry.get('curvature')
+            there = rec and os.path.isfile(image_paths(folder, stem, 'curv')[0])
+        else:
+            rec = (entry.get('channels') or {}).get(g)
+            there = rec and all(os.path.isfile(p) for p in channel_paths(folder, stem, g))
+        if not there:
+            continue
+        link_layout(shared, own_layout_paths(folder, stem, g))
+        rec = dict(rec, own_layout=True, **{k: entry.get(k) for k in LAYOUT_FIELDS})
+        if g == 'curv':
+            rec.update(mesh_hash=entry.get('mesh_hash'), topo_hash=entry.get('topo_hash'))
+            entry['curvature'] = rec
+        else:
+            entry['channels'] = dict(entry.get('channels') or {}, **{g: rec})
+        out.append(g)
+    return out
 
 
 # Light-occlusion journal decision 57: each layer of a master independent of the others' layout. A bake that makes a
@@ -3156,7 +3406,8 @@ def all_master_files(folder, stem):
     return [base + ext for ext in ('.ao.jxl', '.ao.png', '.ao.map', '.ao.npz', THUMB_EXT, '.curv.jxl', '.curv.png',
                                    '.ao.raw.jxl', '.ao.raw.png', '.normal.jxl', '.normal.map', '.normal.npz')] + [p for g in CHANNEL_GROUPS
                                                                      for p in channel_paths(folder, stem, g, True)] + [
-        p for g in LO_GROUPS for p in lo_paths(folder, stem, g)] + [base + '.lo.map', base + '.lo.npz']
+        p for g in LO_GROUPS for p in lo_paths(folder, stem, g)] + [base + '.lo.map', base + '.lo.npz'] + [
+        base + f'.{g}.{e}' for g in SHARED_GROUPS for e in ('map', 'npz')]  # decision 62
 
 
 # LO and GI (light-occlusion journal, decision 16): the light that comes in through the Light Portals, baked per mesh
@@ -3174,10 +3425,9 @@ LO_DENSITIES = (2, 4, 8)  # LO Density: the AO master's density divided by this
 
 
 def layout_of(kind):
-    """The layout an image kind belongs to: 'lo' for LO, GI and their raw bake, else 'ao'."""
-    if kind == NORMAL:  # bake panel decision 62: the Normal master's own layout (.normal.map, .normal.npz)
-        return NORMAL
-    return 'lo' if kind == 'lo' or kind.startswith(('lo_', 'gi_')) else 'ao'
+    """The name of the own layout of an image kind's layer (bake panel decision 62): 'ao', 'curv', a channel group,
+    'lo' (LO, GI and their raw bake) or 'normal'; under the rule before it the curvature's and channels' 'ao'."""
+    return layout_name(group_of(kind))
 
 
 def lo_paths(folder, stem, group):
@@ -3275,9 +3525,12 @@ class ChannelWriter:
     top as JPEG XL to a temporary name. map_mode 'write' (a new layout): the .ao.map from the rows' codes, and the
     .ao.npz at commit; 'check' (a kept layout, decision 81): the codes compared with the stored .ao.map, the pixels
     that differ counted in map_differs; None: the codes ignored. encode() closes the files, commit() puts them in
-    place, abort() removes the temporary ones (the old files stay)."""
+    place, abort() removes the temporary ones (the old files stay). Bake panel decision 62: the map and layout written
+    are the kind's layer's own (layout_of); check_path: the stored map a kept layout is compared with when it is not
+    the layer's own (P-7a, P-7d: the caller gives that layout to the layer by link_layout). image False: the map and
+    layout alone (a layer whose image another writer makes: the curvature's new layout)."""
 
-    def __init__(self, folder, stem, kind, W, H, threads=None, map_mode=None):
+    def __init__(self, folder, stem, kind, W, H, threads=None, map_mode=None, check_path=None, image=True):
         base = os.path.join(folder, stem)
         lib = jxl()
         self.image = base + f'.{kind}.jxl'
@@ -3287,23 +3540,25 @@ class ChannelWriter:
         self.map_path, self.npz = base + f'.{lay}.map', base + f'.{lay}.npz'
         self.map_mode, self.map_differs, self.W, self.H = map_mode, 0, int(W), int(H)
         self.stats = {}
-        self.img = lib.Writer(self.image + '.tmp', W, H, threads=threads or lib.THREADS)
+        self.img = lib.Writer(self.image + '.tmp', W, H, threads=threads or lib.THREADS) if image else None
         self.map = None
         self._rows = self._buf = None
         try:
             if map_mode == 'write':
                 self.map = map_writer(self.map_path + '.tmp', W, H, threads=threads)
             elif map_mode == 'check':
-                mW, mH, self._rows = map_rows(self.map_path)
+                mW, mH, self._rows = map_rows(check_path or self.map_path)
                 if (mW, mH) != (self.W, self.H):
                     raise ValueError(f'{self.map_path}: {mW} x {mH} px, the master is {W} x {H}')
                 self._pos = 0
         except BaseException:
-            self.img.abort()
+            if self.img is not None:
+                self.img.abort()
             raise
 
     def write_rows(self, values, codes):
-        self.img.write(values)
+        if self.img is not None:
+            self.img.write(values)
         if self.map is not None:
             self.map.write(codes)
         elif self._rows is not None:
@@ -3317,8 +3572,9 @@ class ChannelWriter:
                 k += take
 
     def encode(self):
-        self.img.close()
-        self.stats = dict(format='jxl', **getattr(self.img, 'stats', {}))
+        if self.img is not None:
+            self.img.close()
+            self.stats = dict(format='jxl', **getattr(self.img, 'stats', {}))
         if self.map is not None:
             self.map.close()
         if self._rows is not None:
@@ -3330,11 +3586,13 @@ class ChannelWriter:
             write_layout(self.npz + '.tmp', m, tri_src, meta)
             replace_file(self.map_path + '.tmp', self.map_path)
             replace_file(self.npz + '.tmp', self.npz)
-        replace_file(self.image + '.tmp', self.image)
-        self.stats['bytes'] = os.path.getsize(self.image)
+        if self.img is not None:
+            replace_file(self.image + '.tmp', self.image)
+            self.stats['bytes'] = os.path.getsize(self.image)
 
     def abort(self):
-        self.img.abort()
+        if self.img is not None:
+            self.img.abort()
         if self.map is not None:
             self.map.abort()
         if self._rows is not None:
@@ -3713,7 +3971,9 @@ def open_master(folder, stem, cache_bytes=PAGE_CACHE_BYTES, kind='ao', threads=N
     W, H = out['W'], out['H']
     base = os.path.join(folder, stem)
     # map_page: the map's page file's ending, so several images of one master can be open at once (decision 82)
-    page_img, page_map = base + f'.{kind}.page', base + (map_page or '.ao.mappage')
+    # bake panel decision 62: the layers' maps differ, so a map page is the kind's own (the AO's as before)
+    page_img, page_map = base + f'.{kind}.page', base + (map_page or ('.ao.mappage' if kind == 'ao' else
+                                                                       f'.{kind}.mappage'))
     lib = jxl()
     if not lib.available():
         raise lib.JxlError(f'{image}: the JPEG XL library is not loaded ({lib.error()})')

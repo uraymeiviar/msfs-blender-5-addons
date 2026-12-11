@@ -120,6 +120,7 @@ PAUSE = os.path.join(FOLDER, 'pause')
 PAUSE_FOLDER = JOB.get('pause_folder') or os.path.join(FOLDER, 'paused')
 LOG = os.path.join(FOLDER, 'bake.log')
 SET = JOB['settings']
+core.LAYER_LAYOUTS = bool(JOB.get('layer_layouts', True))  # bake panel decision 62 (a test's old rule: off)
 SPLIT = bool(SET.get('sample_split'))  # decision 49: averaged views share the sample count
 ITEMS = JOB['items']
 BAKE = {}  # decision 52: the bake's own scene
@@ -1135,39 +1136,59 @@ def bake_item(item, coll):
                     mesh_hash=mh, ao_distance=dist, samples=int(samples), **core.method_settings())
         if m.get('object_uv'):  # decision 107: Apply averages each texel's block of this master
             meta['object_uv'] = m['object_uv']
+        if core.LAYER_LAYOUTS:  # bake panel decision 62 (hand-off 7): the AO's own layout files, nothing else
+            older = dict((old_entry or {}).get('older') or {})
+            old_entry = dict(old_entry) if old_entry else None
+            gone = core.detach_shared(FOLDER, item['key'], old_entry)  # P-7a: the layers reading .ao.* keep it
+            if gone:
+                log(f"  {item['name']}: {', '.join(LAYER_WORDS[g] for g in gone)} keep the shared layout as their own")
+            ts = time.time()
+            files.finish(m, tri_src, meta)
+            finished = True
+            _remove_files([os.path.join(FOLDER, item['key'] + core.THUMB_EXT)])
+            t_save = time.time() - ts
+            _remove_files(core.image_paths(FOLDER, item['key'], 'ao.raw'))  # decision 56: the new bake is the raw one
+            _remove_files(core.image_paths(FOLDER, item['key'], 'ao_vc'))  # decision 89: a trace drops the product
+            GEO[item['key']] = dict(mh=mh, tri_src=tri_src, pos=pos, tris=tris, cnm=cnm)  # the denoise's (run_item)
+            cm_now = False
         # decision 55: an AO bake without CM keeps the old curvature only when the layout is the same
-        keep_curv = None if item.get('cm', SET.get('curvature')) else _same_layout_curvature(item['key'], m, tri_src, mh)
-        cm_now = bool(item.get('cm', SET.get('curvature')))
-        older = dict((old_entry or {}).get('older') or {})
-        if not kept:  # light-occlusion journal decision 57: the layers not baked now kept in an older layout
+        keep_curv = None if (core.LAYER_LAYOUTS or item.get('cm', SET.get('curvature'))) else _same_layout_curvature(
+            item['key'], m, tri_src, mh)
+        if not core.LAYER_LAYOUTS:
+            cm_now = bool(item.get('cm', SET.get('curvature')))
+            older = dict((old_entry or {}).get('older') or {})
+        # light-occlusion journal decision 57: the layers not baked now kept in an older layout (before decision 62)
+        if not kept and not core.LAYER_LAYOUTS:
             older, moved = move_aside(item['key'], old_entry, {'ao'} | ({'curv'} if cm_now or keep_curv else set()))
             if moved:
                 log(f"  {item['name']}: a new layout: {', '.join(moved)} kept in its older layout "
                     f"(Mesh Changed until baked again)")
-        ts = time.time()
-        files.finish(m, tri_src, meta)
-        finished = True
-        if not kept:  # decision 81: a new layout; what is left of the old one's channels no longer fits
-            _remove_files([p for g in core.CHANNEL_GROUPS for p in core.channel_paths(FOLDER, item['key'], g, True)])
-        _remove_files([os.path.join(FOLDER, item['key'] + core.THUMB_EXT)])  # decision 31: no thumbnail any more
-        t_save = time.time() - ts
-        if item.get('cm', SET.get('curvature')):  # decision 54: the curvature master in this layout, from geometry
-            curv = write_curvature(item, m, pos, tris, cnm, float(SET['curv_width']))
-            curv['width'] = float(SET['curv_width'])
-            log(f"  {item['name']}: curvature ({curv['width'] * 1000:g} mm, {curv['edges']} sharp edges) in "
-                f"{curv['seconds']:.1f} s {curvature_words(curv)}")
-        elif keep_curv:
-            curv = dict(keep_curv)
-        else:  # decision 55: a curvature of another layout is removed (the CM grade is then missing)
-            for p in core.image_paths(FOLDER, item['key'], 'curv'):
-                try:
-                    os.remove(p)
-                except OSError:
-                    pass
-        _remove_files(core.image_paths(FOLDER, item['key'], 'ao.raw'))  # decision 56: the new bake is the raw one
-        _remove_files(core.image_paths(FOLDER, item['key'], 'ao_vc'))  # decision 89: a trace drops the product
-        if SET.get('denoise'):
-            dn = denoise(item, pos, tris, cnm)
+        if not core.LAYER_LAYOUTS:  # the rule before decision 62: the layers of the one layout with the AO
+            ts = time.time()
+            files.finish(m, tri_src, meta)
+            finished = True
+            if not kept:  # decision 81: a new layout; what is left of the old one's channels no longer fits
+                _remove_files([p for g in core.CHANNEL_GROUPS for p in core.channel_paths(FOLDER, item['key'], g,
+                                                                                            True)])
+            _remove_files([os.path.join(FOLDER, item['key'] + core.THUMB_EXT)])  # decision 31: no thumbnail any more
+            t_save = time.time() - ts
+            if item.get('cm', SET.get('curvature')):  # decision 54: the curvature master in this layout, from geometry
+                curv = write_curvature(item, m, pos, tris, cnm, float(SET['curv_width']))
+                curv['width'] = float(SET['curv_width'])
+                log(f"  {item['name']}: curvature ({curv['width'] * 1000:g} mm, {curv['edges']} sharp edges) in "
+                    f"{curv['seconds']:.1f} s {curvature_words(curv)}")
+            elif keep_curv:
+                curv = dict(keep_curv)
+            else:  # decision 55: a curvature of another layout is removed (the CM grade is then missing)
+                for p in core.image_paths(FOLDER, item['key'], 'curv'):
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+            _remove_files(core.image_paths(FOLDER, item['key'], 'ao.raw'))  # decision 56: the new bake is the raw one
+            _remove_files(core.image_paths(FOLDER, item['key'], 'ao_vc'))  # decision 89: a trace drops the product
+            if SET.get('denoise'):
+                dn = denoise(item, pos, tris, cnm)
     finally:
         _remove(temps)
         if not finished:
@@ -1232,6 +1253,10 @@ def bake_item(item, coll):
         entry['instance'] = item['copies'][0]['object']
     if kept and (old_entry or {}).get('channels'):  # decision 81: the material channels in the kept layout stay
         entry['channels'] = old_entry['channels']
+    if core.LAYER_LAYOUTS:  # bake panel decision 62: the other layers in their own layouts stay as they are
+        for k in ('channels', 'curvature'):
+            if (old_entry or {}).get(k):
+                entry[k] = old_entry[k]
     # light-occlusion journal decision 57: the AO (and a curvature baked now) leave their older layouts
     older = prune_older(item['key'], older, {'ao'} | ({'curv'} if cm_now else set()))
     if older:
@@ -1249,8 +1274,9 @@ def bake_item(item, coll):
 def layout_record(m, kept, old):
     """Hand-off 1, step 6: the layout settings an index entry records: a kept layout's as recorded (none for one built
     before they were recorded: core.recorded_layout reads it as core.LAYOUT_LEGACY), a new layout's its own."""
-    if kept:
-        return dict(method='OBJECT_UV') if m.get('object_uv') else (old or {}).get('layout')
+    if kept:  # bake panel decision 62 (P-7d): the settings of the stored layout kept, whoever's it was
+        return dict(method='OBJECT_UV') if m.get('object_uv') else (
+            m['stored_layout'] if 'stored_layout' in m else (old or {}).get('layout'))
     return m.get('layout')
 
 
@@ -1327,36 +1353,63 @@ def _remove_files(paths):
             pass
 
 
-def kept_layout(key, mh, tri_src):
-    """Decision 81: the master's stored layout (core._layout of its .ao.npz) and its index entry when the entry's
-    mesh hash is the item's and its .ao.npz (not of schema 1) and .ao.map are there with these triangles; else
-    (None, entry)."""
-    old = _index_entry(key)
-    if old is None or old.get('mesh_hash') != mh:
-        return None, old
-    _img, mp, npz = core.master_paths(FOLDER, key)
+def _load_stored(mp, npz, tri_src):
+    """A stored layout (core._layout of its npz) when its npz (not of schema 1) and map are there with these
+    triangles, else None."""
     if not (os.path.isfile(mp) and os.path.isfile(npz)) or core.has_maps_in_npz(npz):
-        return None, old
+        return None
     try:
         with np.load(npz) as z:
             lay = core._layout(z)
     except (OSError, ValueError, KeyError):
-        return None, old
+        return None
     if not np.array_equal(np.asarray(lay['tri_src'], np.int64), np.asarray(tri_src, np.int64)):
+        return None
+    return lay
+
+
+def kept_layout(key, mh, tri_src, g='ao'):
+    """Decision 81: the master's stored layout (core._layout of its .ao.npz) and its index entry when the entry's
+    mesh hash is the item's and its .ao.npz (not of schema 1) and .ao.map are there with these triangles; else
+    (None, entry). Bake panel decision 62: layer g's own layout (P-7a: the shared one it reads), its mesh that of its
+    own record."""
+    old = _index_entry(key)
+    if old is None or core.layer_mesh_record(old, g).get('mesh_hash') != mh:
         return None, old
-    return lay, old
+    mp, npz = core.layout_paths(FOLDER, key, g)
+    return _load_stored(mp, npz, tri_src), old
 
 
-def item_layout(item):
+def stored_candidates(key, g, old):
+    """Decision 62, P-7d: the stored layouts layer g may keep, in order: its own (P-7a: the shared one it reads),
+    then another layer's of the same mesh (a copy of an equal layout instead of building it again): [(map, npz,
+    layout record, mesh record, own)]."""
+    out, seen = [], set()
+    for g2 in (g,) + tuple(x for x in ('ao',) + core.SHARED_GROUPS if x != g):
+        if g2 != g and not core.LAYER_LAYOUTS:
+            break
+        mp, npz = core.layout_paths(FOLDER, key, g2)
+        k = os.path.normcase(os.path.abspath(npz))
+        if k in seen:
+            continue
+        seen.add(k)
+        out.append((mp, npz, core.layout_record(old, g2), core.layer_mesh_record(old, g2), g2 == g))
+    return out
+
+
+def item_layout(item, g='ao'):
     """Bake panel redesign hand-off 1: the layout settings the item is baked with (its Refresh's, item['layout']);
-    a job of an older add-on: the layout before them (core.LAYOUT_LEGACY)."""
+    a job of an older add-on: the layout before them (core.LAYOUT_LEGACY). Decision 62 (hand-off 7): layer g's own
+    (item['layouts'][g]; the AO's as before)."""
+    if g != 'ao' and core.LAYER_LAYOUTS and (item.get('layouts') or {}).get(g):
+        return dict(item['layouts'][g])
     s = dict(item.get('layout') or core.LAYOUT_LEGACY)
     if item.get('master_layout') == 'OBJECT_UV':
         s['method'] = 'OBJECT_UV'
     return s
 
 
-def layout_for(item, mh, tri_src, pos, tris, cnm, D, uvpx=None, seam=None, poly=None):
+def layout_for(item, mh, tri_src, pos, tris, cnm, D, uvpx=None, seam=None, poly=None, g='ao'):
     """Decision 81: (m, kept, old entry). While the mesh is unchanged the master keeps its layout, whatever the
     texture set's UVs or size are now: built again at its stored density (the skirt is not stored) and used when it
     equals the stored one; otherwise (no master, the mesh changed, or it cannot be built again: said in the log) a new
@@ -1364,48 +1417,77 @@ def layout_for(item, mh, tri_src, pos, tris, cnm, D, uvpx=None, seam=None, poly=
     stored one is the same. Bake panel redesign hand-off 1 (decision 36): a master whose recorded layout settings are
     not the item's (core.layout_key: method, fold angle, shape cut, seams, density) gets a new layout with the item's;
     seam (T, 3) the marked seams, poly (T,) the polygons of the triangles (Per Face). m['layout']: the settings of the
-    layout returned (recorded with the master)."""
-    lay, old = kept_layout(item['key'], mh, tri_src)
-    s = item_layout(item)
+    layout returned (recorded with the master).
+
+    Bake panel decision 62 (hand-off 7): the layout of layer g ('ao', 'curv' or a channel group), with its own
+    settings (item_layout(item, g)), kept from its own stored layout (P-7a: the shared one it still reads) or, P-7d,
+    from another layer's of the same mesh with the same settings; m['stored']: (map, npz) of the stored layout kept
+    (None for a new one), m['stored_layout']: its recorded settings, m['group']: g."""
+    if g in core.SHARED_GROUPS and not core.LAYER_LAYOUTS:
+        g = 'ao'  # the rule before decision 62: the AO's layout
+    s = item_layout(item, g)
+    old = _index_entry(item['key'])
+    cands = []
+    for mp, npz, rec, mrec, own in stored_candidates(item['key'], g, old):
+        if old is None or mrec.get('mesh_hash') != mh:
+            continue
+        lay = _load_stored(mp, npz, tri_src)
+        if lay is not None:
+            cands.append((mp, npz, rec, own, lay))
+    words = '' if g == 'ao' else f"{LAYER_WORDS.get(g, g)}'s "
+
+    def kept_as(m, c):
+        m.update(stored=(c[0], c[1]), stored_layout=(dict(method='OBJECT_UV') if m.get('object_uv')
+                                                     else c[2].get('layout')), group=g)
+        if not c[3]:
+            log(f"  {item['name']}: {words}layout kept from an equal one ({os.path.basename(c[1])})")
+        return m, True, old
+
     if s['method'] == 'OBJECT_UV' and uvpx is not None:  # decision 107: the object's own UVs
         m = core.object_uv_layout(pos, tris, cnm, uvpx, gutter=core.GUTTER)
         m['layout'] = dict(method='OBJECT_UV')
-        if lay is not None and (lay.get('meta') or {}).get('object_uv') == m['object_uv'] and not core.same_layout(m, lay):
-            return m, True, old
-        log(f"  {item['name']}: Object UV layout, {m['n_islands']} UV islands at {core.OBJECT_UV_SCALE} x "
+        for c in cands:
+            lay = c[4]
+            if (lay.get('meta') or {}).get('object_uv') == m['object_uv'] and not core.same_layout(m, lay):
+                return kept_as(m, c)
+        log(f"  {item['name']}: {words}Object UV layout, {m['n_islands']} UV islands at {core.OBJECT_UV_SCALE} x "
             f"{core.OBJECT_UV_SCALE} px per texel")
+        m.update(stored=None, group=g)
         return m, False, old
     if s['method'] == 'OBJECT_UV':  # no UVs given: Fold Unwrap
         s['method'] = 'AUTO'
-    if lay is not None and (lay.get('meta') or {}).get('object_uv'):  # decision 107: back to Auto Unwrap
-        lay = None
-    if lay is not None and core.layout_key(core.recorded_layout(old)) != core.layout_key(s):
-        log(f"  {item['name']}: the layout settings changed ({layout_words(core.recorded_layout(old))} to "
-            f"{layout_words(s)}): a new layout")
-        lay = None
-    if lay is not None:
+    for c in cands:
+        mp, npz, rec, own, lay = c
+        if (lay.get('meta') or {}).get('object_uv'):  # decision 107: back to Auto Unwrap
+            continue
+        if core.layout_key(core.recorded_layout(rec)) != core.layout_key(s):
+            if own:
+                log(f"  {item['name']}: {words or 'the '}layout settings changed "
+                    f"({layout_words(core.recorded_layout(rec))} to {layout_words(s)}): a new layout")
+            continue
         m = core.build_layout(pos, tris, cnm, float(lay['density']), s, seam=seam, poly=poly)
         why = core.same_layout(m, lay)
         if not why:
             if abs(float(lay['density']) - float(D)) > 1e-9 * max(float(D), 1.0):
-                log(f"  {item['name']}: its layout kept ({float(lay['density']):.6g} px/m; the UVs now give "
+                log(f"  {item['name']}: its {words}layout kept ({float(lay['density']):.6g} px/m; the UVs now give "
                     f"{float(D):.6g})")
-            return m, True, old
+            return kept_as(m, c)
         # decision 114: the mesh is the master's, so its stored layout stays (built again it differs: an earlier
         # version's islands, or rounding); the skirt is built again for the stored islands. A new layout here would
         # throw away the master's AO and its other channels.
         try:
             m = core.rebuild_layout(pos, tris, cnm, lay, s, seam=seam)
         except ValueError as exc:
-            log(f"  {item['name']}: its layout could not be used ({exc}): a new layout")
+            log(f"  {item['name']}: its {words}layout could not be used ({exc}): a new layout")
         else:
-            log(f"  {item['name']}: its stored layout kept (built again it would differ: {why})")
-            return m, True, old
+            log(f"  {item['name']}: its stored {words}layout kept (built again it would differ: {why})")
+            return kept_as(m, c)
     m = core.build_layout(pos, tris, cnm, D, s, seam=seam, poly=poly)
     rej = m.get('rejected') or {}
-    log(f"  {item['name']}: a new layout, {layout_words(s)}: {m['n_islands']} islands"
+    log(f"  {item['name']}: a new {words}layout, {layout_words(s)}: {m['n_islands']} islands"
         + ''.join(f", {rej[k]} {w}" for k, w in (('shape', 'joins refused by the shape cut'),
                                                  ('seam', 'seam edges split')) if rej.get(k)))
+    m.update(stored=None, group=g)
     return m, False, old
 
 
@@ -1458,7 +1540,7 @@ def curvature_by(name):
     counts[name] = counts.get(name, 0) + 1
 
 
-def write_curvature(item, m, pos, tris, cn, width):
+def write_curvature(item, m, pos, tris, cn, width, map_path=None):
     """Decision 54 (bake panel decision 54): the curvature master by the Glider baker whenever its exe is there, on its
     GPU when it has one (bake panel decision 55), else here. A failure of the job's FSS OptiX writes it here and leaves
     Cycles for the rest of the job (decision 22); a failure of the curvature's own baker leaves the add-on's curvature
@@ -1466,7 +1548,8 @@ def write_curvature(item, m, pos, tris, cn, width):
     bk = curvature_baker()
     if bk is not None:
         try:
-            curv = bk.write_curvature(FOLDER, item['key'], m, pos, tris, cn, width, threads=int(SET['threads']))
+            curv = bk.write_curvature(FOLDER, item['key'], m, pos, tris, cn, width, threads=int(SET['threads']),
+                                      map_path=map_path)
             curv['baker'] = native.NAME
             curvature_by(f"{native.NAME} {curv['device']}")
             return curv
@@ -1480,7 +1563,8 @@ def write_curvature(item, m, pos, tris, cn, width):
                 CURV['why'] = f"the curvature of {item['name']}: {type(exc).__name__}: {exc}"
                 log(f"  {native.NAME} failed ({CURV['why']}): the add-on's curvature from here on")
             state.update(curvature_why=CURV['why'])
-    curv = core.write_curvature(FOLDER, item['key'], m, pos, tris, cn, width, threads=int(SET['threads']))
+    curv = core.write_curvature(FOLDER, item['key'], m, pos, tris, cn, width, threads=int(SET['threads']),
+                                map_path=map_path)
     curv.update(baker='add-on', device='CPU', why=CURV['why'] or NATIVE['why'] or None)
     curvature_by('the add-on')
     return curv
@@ -1497,7 +1581,7 @@ def curvature_words(curv):
         f" ({curv['why']})" if curv.get('why') else '')
 
 
-def denoise(item, pos, tris, cn):
+def denoise(item, pos, tris, cn, guide='AUTO'):
     """Decision 56: the master filtered with the job's options; the master as it is becomes the raw one when there is
     none (just baked, or never denoised). Returns the index entry's denoise (settings and stats). On an error the
     master is left as it was."""
@@ -1527,7 +1611,7 @@ def denoise(item, pos, tris, cn):
                                           on_band=on_band)
         elif st is None:
             st = core.denoise_master(FOLDER, key, pos, tris, cn, SET['denoise'], threads=int(SET['threads']),
-                                     on_band=on_band)
+                                     guide=guide, on_band=on_band)
     except BaseException:
         if moved and not os.path.isfile(img):
             os.replace(raw, img)
@@ -1574,8 +1658,12 @@ def multiply_product(item, entry):
         return False
     w_ = core.ChannelWriter(FOLDER, key, 'ao', a.shape[1], a.shape[0], threads=int(SET['threads']))
     try:
-        for y in range(0, a.shape[0], 256):
-            w_.write_rows(core.quantize16(a[y:y + 256] / 65535.0 * (b[y:y + 256] / 65535.0)), None)
+        nat = core.native_copy()
+        for y in range(0, a.shape[0], 256):  # hand-off 7, step 6 (decision 61): the product in the DLL, every texel
+            rows_ = a[y:y + 256]
+            every = np.full(rows_.shape, 3, np.int32)  # a filled code: every texel multiplied
+            w_.write_rows(nat.source_blend(rows_, b[y:y + 256], every, 'MULTIPLY', 0.0, False,
+                                           threads=int(SET['threads']) or None), None)
         w_.encode()
         w_.commit()
     except BaseException:
@@ -1635,6 +1723,285 @@ def curvature_item(item, coll=None):
         if multiply_product(item, entry):  # decision 89: the AO's vertex colour multiplies kept
             done.append('vertex colour product')
     return dict(status='updated', what=done, total_s=round(time.time() - t0, 3))
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Bake panel decision 62 (hand-off 7): the curvature in a layout of its own, the AO's denoise with an up-to-date
+# curvature as its guide (decision 26)
+# ---------------------------------------------------------------------------------------------------------------------
+
+GEO = {}  # the AO bake's geometry of a master (bake_item), for its denoise in the same job item (run_item)
+
+
+def item_geometry(item, tri_src=None):
+    """A master's geometry as every layer's bake takes it: dict(obj, mh, th, tri_src, pos, tris, cnm, uvpx, seam,
+    poly) (the target's evaluated triangles of its texture sets, moved so their bounds are centred at the origin, as
+    the AO bake moves them), or (None, why). tri_src: these triangles instead of the texture sets' (a stored
+    layout's)."""
+    obj = bpy.data.objects.get(item['object'])
+    if obj is None or obj.type != 'MESH':
+        return None, 'object not in the baked file'
+    uv_name = item['uv']
+    ev = core.evaluated_triangles(obj, bpy.context.evaluated_depsgraph_get(), [uv_name])
+    if uv_name not in ev['uv']:
+        return None, f'no UV map {uv_name} in the baked file'
+    sizes = item['tex_size']
+    if tri_src is None:
+        skip = set(item['skip_slots'])
+        sel = np.array([(m_ not in skip) and (str(int(m_)) in sizes) for m_ in ev['mat'].tolist()], dtype=bool)
+        tri_src = np.nonzero(sel)[0]
+    tri_src = np.asarray(tri_src, np.int64)
+    if not len(tri_src) or int(tri_src.max()) >= len(ev['tris']):
+        return None, 'no face of a texture set'
+    pos_w, _ = core.to_world(ev)
+    used = np.unique(ev['tris'][tri_src])
+    shift = (pos_w[used].min(axis=0) + pos_w[used].max(axis=0)) / 2
+    pos, cn = core.to_world(ev, shift)
+    size = np.array([float(sizes.get(str(int(m_)), 1.0)) for m_ in ev['mat'][tri_src]])
+    return dict(obj=obj, mh=core.mesh_hash(ev), th=core.topo_hash(ev), tri_src=tri_src, pos=pos,
+                tris=ev['tris'][tri_src], cnm=cn[tri_src], uvpx=ev['uv'][uv_name][tri_src] * size[:, None, None],
+                seam=core.tri_seams(ev, tri_src), poly=ev['poly'][tri_src]), ''
+
+
+def coverage_map(item, m, g, pos, tris):
+    """Decision 62: a new layout's map for a layer whose image is not composed from a bake (the curvature): the
+    texels its triangles cover as To Master fills them (the core's, the skirt's within the island rectangles: the
+    DLL's source_window with a constant), composed as a bake's (core.bake_paged_multi), written to a temporary name
+    by a ChannelWriter without an image (its map_path + '.tmp' until commit). A generator; returns the writer."""
+    nat = core.native_copy()
+    threads = int(SET['threads'])
+    W, H = int(m['W']), int(m['H'])
+    S = len(m['skirt_pos'])
+    if S:
+        P = pos[tris[m['skirt_src']]]
+        Bs = np.stack([_bary3(m['skirt_pos'][:, k], P[:, 0], P[:, 1], P[:, 2]) for k in range(3)], axis=1)
+    else:
+        Bs = np.zeros((0, 3, 3))
+    core_tris = np.ascontiguousarray(m['core_tris'], np.int64)
+    cuv = np.ascontiguousarray(m['muv'][core_tris], np.float64)
+    skirt_uv = np.ascontiguousarray(m['skirt_uv'], np.float64).reshape(-1, 3, 2)
+    skirt_src = np.ascontiguousarray(m['skirt_src'], np.int64)
+    Bs = np.ascontiguousarray(Bs, np.float64)
+    cover = [nat.Source('CONSTANT', 1, value=[0.0])]
+    ws0, _peak0 = core.process_memory()
+    tile = int(JOB.get('tile_px') or 0) or core.choose_tile(W, H, BUDGET, ws0 or 0, views=1)[0]
+    n = len(core.tile_grid(W, H, tile))
+    state.update(tile=0, n_tiles=n, size=[W, H], tile_px=int(tile))
+    write_status()
+
+    def bake_tile(i, rect, values, baked):
+        x0, y0, w, h = rect
+        state['tile'] = i + 1
+        csel = core.tris_in_window(cuv, x0, y0, w, h)
+        ssel = core.tris_in_window(skirt_uv, x0, y0, w, h) if S else np.zeros(0, dtype=np.int64)
+        if len(csel) or len(ssel):
+            core_win = skirt_win = None
+            if len(csel):
+                own, _c = core.raster_window(cuv[csel], w, h, 1, x0, y0, threads=threads)
+                core_win = (own, csel, cuv, core_tris)
+            if len(ssel):
+                own, _c = core.raster_window(skirt_uv[ssel], w, h, 1, x0, y0, threads=threads)
+                skirt_win = (own, ssel, skirt_uv, skirt_src, Bs, core.skirt_ok(m, x0, y0, w, h))
+            nat.source_window(cover, x0, y0, w, h, values, baked, core=core_win, skirt=skirt_win, threads=threads)
+        yield i + 1
+
+    kind = core.CHANNEL_KINDS[g][0] if g in core.CHANNEL_KINDS else g
+    writer = core.ChannelWriter(FOLDER, item['key'], kind, W, H, threads=threads, map_mode='write', image=False)
+    try:
+        yield from core.bake_paged_multi(m, tile, 1, bake_tile, [writer.write_rows], threads=threads)
+        writer.encode()
+    except BaseException:
+        writer.abort()
+        raise
+    return writer
+
+
+def new_entry(item, obj, mh, th, stamp):
+    """An index entry of a master without one yet (a layer written before any other): its keys, no layout (each
+    layer's own is in its record, decision 62; the AO missing)."""
+    return dict(key=item['key'], kind=item['kind'], name=item['name'], object=obj.name, mesh=obj.data.name,
+                mesh_hash=mh, topo_hash=th, uv=item['uv'], method=core.METHOD, schema=core.SCHEMA, baked_at=stamp)
+
+
+def curvature_layer(item, coll=None):
+    """Decision 62 (hand-off 7, step 2) and decision 25: the curvature in its own layout from the geometry, no rays
+    and no AO master needed: its layout kept (its own; P-7a the shared one it reads; P-7d an equal one of another
+    layer of the mesh, given to it as its own by link_layout), else a new one at its own density, its map from the
+    coverage of its triangles (coverage_map). A generator like bake_item."""
+    yield from ()
+    t0 = time.time()
+    geo, why = item_geometry(item)
+    if geo is None:
+        return dict(status='skipped', reason=why)
+    key = item['key']
+    pos, tris, cnm, tri_src, mh, th = (geo[k] for k in ('pos', 'tris', 'cnm', 'tri_src', 'mh', 'th'))
+    D = core.layout_density(pos, tris, geo['uvpx'], item_layout(item, 'curv'))
+    if D <= 0:
+        return dict(status='skipped', reason='no face with UV area')
+    m, kept, _old = layout_for(item, mh, tri_src, pos, tris, cnm, D, geo['uvpx'], seam=geo['seam'], poly=geo['poly'],
+                               g='curv')
+    width = float(SET['curv_width'])
+    meta = dict(schema=core.SCHEMA, key=key, kind=item['kind'], name=item['name'], object=geo['obj'].name,
+                mesh_hash=mh, layer='curv', **core.method_settings())
+    if m.get('object_uv'):
+        meta['object_uv'] = m['object_uv']
+    writer = None
+    try:
+        if kept:
+            map_path = m['stored'][0]
+        else:
+            writer = yield from coverage_map(item, m, 'curv', pos, tris)
+            map_path = writer.map_path + '.tmp'
+        curv = write_curvature(item, m, pos, tris, cnm, width, map_path=map_path)
+        if writer is not None:
+            writer.commit(m, tri_src, meta)
+            writer = None
+        else:
+            core.link_layout(m['stored'], core.own_layout_paths(FOLDER, key, 'curv'))
+    finally:
+        if writer is not None:
+            writer.abort()
+    stamp = time.strftime('%Y-%m-%d %H:%M:%S')
+    entry = _index_entry(key) or new_entry(item, geo['obj'], mh, th, stamp)
+    rec = curvature_record(curv, width)
+    rec.update(core.own_layout_fields(m, tri_src, layout_record(m, kept, None)), mesh_hash=mh, topo_hash=th,
+               baked_at=stamp)
+    entry['curvature'] = rec
+    older = prune_older(key, dict(entry.get('older') or {}), {'curv'})  # decision 57
+    entry.pop('older', None)
+    if older:
+        entry['older'] = older
+    update_index(entry)
+    log(f"  {item['name']}: curvature ({width * 1000:g} mm, {curv['edges']} sharp edges) in {curv['seconds']:.1f} s "
+        f"{curvature_words(curv)}, its layout {m['W']} x {m['H']} px "
+        f"({'kept' if kept else 'new, ' + layout_words(m.get('layout') or {})})")
+    return dict(status='updated', what=['curvature'], W=int(m['W']), H=int(m['H']), layout_kept=bool(kept),
+                total_s=round(time.time() - t0, 3))
+
+
+def curvature_guide(item, entry, mh, ao_npz):
+    """Decision 26 (hand-off 7, step 4): the curvature that guides the AO's denoise: dict(image, map, npz, same) of an
+    up-to-date curvature master (written for the AO's mesh; a bake's at the item's width, or one from a source), same
+    when its layout is the AO's (the same size, triangles and master UVs: read as it is, as before), else resampled
+    into the AO's layout in the DLL (core.denoise_master); (None, why) without one."""
+    key = item['key']
+    c = (entry or {}).get('curvature')
+    img = core.image_paths(FOLDER, key, 'curv')[0]
+    mp, npz = core.layout_paths(FOLDER, key, 'curv')
+    if not c or not all(os.path.isfile(p) for p in (img, mp, npz)):
+        return None, 'no curvature master'
+    if core.layer_mesh_record(entry, 'curv').get('mesh_hash') != mh:
+        return None, 'the curvature master was written for another mesh'
+    if c.get('baker') != 'source' and round(float(c.get('width', -1.0)), 6) != round(float(SET['curv_width']), 6):
+        return None, 'the curvature master has another width'
+    try:
+        with np.load(npz) as zc, np.load(ao_npz) as za:
+            same = (int(zc['W']) == int(za['W']) and int(zc['H']) == int(za['H'])
+                    and np.array_equal(zc['tri_src'], za['tri_src']) and np.array_equal(zc['muv'], za['muv']))
+    except (OSError, ValueError, KeyError) as exc:
+        return None, f'its layout not read ({type(exc).__name__})'
+    return dict(image=img, map=mp, npz=npz, same=bool(same)), ''
+
+
+def denoise_layer(item, notes):
+    """Decision 56 under decision 62: the AO master's denoise (or Denoise off: its raw bake restored), after its bake
+    and its curvature in the same item; the curvature guides it only when up to date (curvature_guide), else it runs
+    without the guide and the job's report says so (notes). Decision 89: the AO's vertex colour product kept."""
+    key = item['key']
+    entry = _index_entry(key)
+    if entry is None or not os.path.isfile(core.image_paths(FOLDER, key)[0]):
+        return dict(status='skipped', reason='no AO master')
+    _img, ao_map, ao_npz = core.master_paths(FOLDER, key)
+    try:
+        with np.load(ao_npz) as z:
+            tri_src = np.asarray(z['tri_src'], np.int64)
+    except (OSError, ValueError, KeyError):
+        return dict(status='skipped', reason='no AO master layout')
+    geo = GEO.pop(key, None)
+    if geo is None or not np.array_equal(geo['tri_src'], tri_src):
+        geo, why = item_geometry(item, tri_src)
+        if geo is None:
+            return dict(status='skipped', reason=why)
+    if geo['mh'] != entry.get('mesh_hash'):
+        return dict(status='skipped', reason='mesh changed since its AO bake: bake its AO')
+    done = []
+    if SET.get('denoise'):
+        opts = SET['denoise']
+        guide, why = None, ''
+        if opts.get('method', 'FILTER') == 'FILTER' and opts.get('curv_mode', 'OFF') != 'OFF':
+            guide, why = curvature_guide(item, entry, geo['mh'], ao_npz)
+            if guide is None:
+                notes.append(f'AO denoised without the curvature guide: {why}')
+                log(f"  {item['name']}: denoised without the curvature guide ({why})")
+            elif not guide['same']:
+                log(f"  {item['name']}: the curvature guide resampled from its own layout into the AO's")
+        dn = denoise(item, geo['pos'], geo['tris'], geo['cnm'], guide=guide)
+        if guide is None and why:
+            dn['guide'] = why
+    else:
+        undenoise(item)
+        dn = None
+    entry = _index_entry(key) or entry
+    entry['denoise'] = dn
+    update_index(entry)
+    done.append('denoise')
+    if multiply_product(item, entry):  # decision 89: the AO's vertex colour multiplies kept
+        done.append('vertex colour product')
+    return dict(status='updated', what=done)
+
+
+def run_layers(item, coll):
+    """Decision 62 (hand-off 7): a job item's layers one after another, each in its own layout: the AO (traced), its
+    curvature (CM), the AO's denoise (with the curvature as its guide when up to date), then the material channels
+    (and the AO from the vertex colour). A generator like bake_item."""
+    res, notes = None, []
+    ao_item = item.get('ao', True)
+    vc_ao = ao_item and 'ao' in VC  # decision 88: the AO from the vertex colour, not traced
+    traced = False
+    try:
+        if ao_item and not vc_ao:
+            res = yield from bake_item(item, coll)
+            traced = res.get('status') == 'baked'
+            if not traced:
+                return res
+        if ao_item:
+            cm_now = bool(item.get('cm', SET.get('curvature')))
+        else:
+            cm_now = bool(item.get('cm', True)) if (item.get('cm') or item.get('dn')
+                                                    or not item.get('channels')) else False
+        if cm_now:
+            cres = yield from curvature_layer(item, coll)
+            if res is None:
+                res = cres
+            elif cres.get('status') != 'updated':
+                notes.append(f"curvature: {cres.get('reason')}")
+            else:
+                res['curvature'] = dict(W=cres['W'], H=cres['H'], layout_kept=cres['layout_kept'])
+        if (traced and SET.get('denoise')) or (not ao_item and item.get('dn')):
+            dres = denoise_layer(item, notes)
+            if res is None:
+                res = dres
+            elif dres.get('status') != 'updated':
+                notes.append(f"denoise: {dres.get('reason')}")
+            elif res.get('status') == 'updated':
+                res['what'] = list(res.get('what') or ()) + dres['what']
+        if (vc_ao or item.get('channels')) and (res is None or res.get('status') in ('baked', 'updated')):
+            got = yield from channel_item(item, coll, ao=vc_ao)
+            if res is None or got.get('status') != 'baked':
+                note = '; '.join(x for x in ((res or {}).get('note'), got.get('note')) if x)
+                res = dict(got, **({'note': note} if note else {}))
+            else:
+                res['channels'] = got['channels']
+                note = '; '.join(x for x in (res.get('note'), got.get('note')) if x)
+                if note:
+                    res['note'] = note
+    finally:
+        GEO.pop(item['key'], None)
+    if res is None:
+        res = dict(status='skipped', reason='nothing to bake')
+    if notes:
+        res['note'] = '; '.join(x for x in [res.get('note')] + notes if x)
+    return res
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -2057,7 +2424,68 @@ def combine_copies(arrs, combine):
     return st.mean(axis=0)
 
 
+def multiply_rows(write_rows, cur, srgb, vc_writer=None, prev=None):
+    """Decision 89 (hand-off 7, step 6; decision 61: in C++): a writer's write_rows multiplying each row into the
+    current image cur ((H, W) uint16, rows from the top) where the map fills (the colours in linear: srgb), the
+    current value elsewhere: the DLL's source_blend in Multiply. vc_writer: the AO's product of its multiplies (prev,
+    the product so far, or 1.0), 65535 where the map does not fill."""
+    at = [0]
+    lib = core.native_copy()
+    threads = int(SET.get('threads') or 0) or None
+
+    def rows(values, codes):
+        y0, n_ = at[0], values.shape[0]
+        at[0] += n_
+        write_rows(lib.source_blend(cur[y0:y0 + n_], values, codes, 'MULTIPLY', 0.0, srgb, threads=threads), codes)
+        if vc_writer is not None:
+            one = np.full(values.shape, 65535, np.uint16)
+            pv = prev[y0:y0 + n_] if prev is not None else one
+            prod = lib.source_blend(pv, values, codes, 'MULTIPLY', 0.0, False, threads=threads)
+            vc_writer.write_rows(lib.source_blend(one, prod, codes, 'DARKEST', 0.0, False, threads=threads), None)
+    return rows
+
+
 def channel_item(item, coll, ao=False):
+    """Decisions 79 to 81, bake panel decision 62 (hand-off 7): the material channels the job asks for, each in its own
+    layout. The groups whose layout settings are the same are baked in one pass (channel_pass) into one layout (kept
+    from one of theirs, P-7d); the rule before decision 62 (core.LAYER_LAYOUTS off): one pass into the master's
+    layout. ao: the AO from the vertex colour too (its own layout, the AO's). A generator like bake_item."""
+    groups = (['ao'] if ao else []) + [g for g in core.CHANNEL_GROUPS if g in (item.get('channels') or ())]
+    if not core.LAYER_LAYOUTS:
+        return (yield from channel_pass(item, coll, ao))
+    passes = {}
+    for g in groups:
+        s_ = item_layout(item, g)
+        passes.setdefault(json.dumps(core.layout_key(s_), sort_keys=True, default=str), []).append(g)
+    res = None
+    for only in passes.values():
+        got = yield from channel_pass(item, coll, 'ao' in only, only=[g for g in only if g != 'ao'])
+        if res is None:
+            res = got
+            continue
+        if got.get('status') in ('cancelled', 'paused', 'failed'):
+            got['note'] = '; '.join(x for x in (res.get('note'), got.get('note')) if x)
+            return got
+        if got.get('status') == 'baked' and res.get('status') == 'baked':
+            res['channels'] = list(res.get('channels') or ()) + list(got.get('channels') or ())
+            res['bake_s'] = round(res.get('bake_s', 0) + got.get('bake_s', 0), 3)
+            res['total_s'] = round(res.get('total_s', 0) + got.get('total_s', 0), 3)
+            res.setdefault('layouts', [dict(W=res['W'], H=res['H'], layout_kept=res.get('layout_kept'))]).append(
+                dict(W=got['W'], H=got['H'], layout_kept=got.get('layout_kept')))
+            for k in ('vertex_color', 'custom_value'):
+                if got.get(k) and k not in res:
+                    res[k] = got[k]
+        elif got.get('status') == 'baked':
+            got['note'] = '; '.join(x for x in (res.get('note') or res.get('reason'), got.get('note')) if x)
+            res = got
+            continue
+        note = '; '.join(x for x in (res.get('note'), got.get('note') or got.get('reason')) if x)
+        if note:
+            res['note'] = note
+    return res if res is not None else dict(status='skipped', reason='nothing to bake')
+
+
+def channel_pass(item, coll, ao=False, only=None):
     """Decisions 79 to 81: the material channels the job asks for (item['channels']) baked from the object's
     material as Cycles shades it (EMIT through an Emission shader on a copy of each material), from the copy
     item['channel_object'] names (rule item 6), into the master's layout: the stored one while the mesh is unchanged,
@@ -2066,9 +2494,12 @@ def channel_item(item, coll, ao=False):
     mesh's emissive (Copies not One Instance) baked from every copy (its own material slots) and combined per pixel
     (combine_copies). Decisions 88 to 90: a group whose vertex colour source is ticked (VC) from the active colour
     attribute instead of the material, Overwrite or Multiply; ao: the AO from the vertex colour too (into the master's
-    own image). A generator like bake_item."""
+    own image). A generator like bake_item. Bake panel decision 62: only, the groups of this pass (channel_item), in
+    their own layout (layout_for of the first), nothing of the other layers touched."""
     t0 = time.time()
-    groups = (['ao'] if ao else []) + [g for g in core.CHANNEL_GROUPS if g in (item.get('channels') or ())]
+    groups = (['ao'] if ao else []) + [g for g in core.CHANNEL_GROUPS if g in (item.get('channels') or ())
+                                       and (only is None or g in only)]
+    lay_g = groups[0] if (groups and core.LAYER_LAYOUTS) else 'ao'  # the layout's layer (decision 62)
     obj = bpy.data.objects.get(item['object'])
     if obj is None or obj.type != 'MESH':
         return dict(status='skipped', reason='object not in the baked file')
@@ -2093,7 +2524,7 @@ def channel_item(item, coll, ao=False):
     tris, cnm = ev['tris'][tri_src], cn[tri_src]
     size = np.array([float(sizes[str(int(m_))]) for m_ in ev['mat'][tri_src]])
     uvpx = ev['uv'][uv_name][tri_src] * size[:, None, None]
-    D = core.layout_density(pos, tris, uvpx, item_layout(item))  # hand-off 1 (decision 38)
+    D = core.layout_density(pos, tris, uvpx, item_layout(item, lay_g))  # hand-off 1 (decision 38)
     seam, poly = core.tri_seams(ev, tri_src), ev['poly'][tri_src]
     if D <= 0:
         return dict(status='skipped', reason='no face with UV area')
@@ -2141,10 +2572,20 @@ def channel_item(item, coll, ao=False):
     kinds_of = {g: KINDS[g] + (core.CHANNEL_EXTRA.get(g, ()) if g in cv and len(np.atleast_1d(cv_vals[g])) == 4
                                else ()) for g in groups}
     tb = time.time()
-    m, kept, old = layout_for(item, mh, tri_src, pos, tris, cnm, D, uvpx, seam=seam, poly=poly)
+    m, kept, old = layout_for(item, mh, tri_src, pos, tris, cnm, D, uvpx, seam=seam, poly=poly, g=lay_g)
     t_build = time.time() - tb
     W, H = m['W'], m['H']
     src = channel_source(src_obj, dg, tri_src)
+
+    def now_in_it(g):
+        """Decision 62: the group's current image is in the layout kept (its own, or P-7a the shared one it reads),
+        so Multiply and Blend can read it texel for texel; under the old rule: a kept layout."""
+        if not kept:
+            return False
+        if not core.LAYER_LAYOUTS:
+            return True
+        here = os.path.normcase(os.path.abspath(m['stored'][1]))
+        return here == os.path.normcase(os.path.abspath(core.layout_paths(FOLDER, key, g)[1]))
     # decision 89: Multiply onto the master's current image of the group (the kept layout); without one, onto 1.0
     old_ch = (old or {}).get('channels') or {}
     old_src = (old or {}).get('ao_source') or {}
@@ -2152,7 +2593,7 @@ def channel_item(item, coll, ao=False):
     for g, mode in list(vc.items()) + list(cv.items()):  # decision 99: a Custom value as a vertex colour source
         src_name = CV_NAMES[g] if g in cv else VC_NAMES[g]
         paths = [core.image_paths(FOLDER, key, k)[0] for k in KINDS[g]]
-        have = kept and all(os.path.isfile(p_) for p_ in paths) and (g == 'ao' or g in old_ch)
+        have = now_in_it(g) and all(os.path.isfile(p_) for p_ in paths) and (g == 'ao' or g in old_ch)
         if mode == 'MULTIPLY' and have:
             # decision 111: an optional component (the albedo's alpha) without an image of it is written as it comes
             mult[g] = paths + [p_ if os.path.isfile(p_) else None
@@ -2173,7 +2614,7 @@ def channel_item(item, coll, ao=False):
             if eff.get(g) == 'MULTIPLY':
                 continue
             paths = [core.image_paths(FOLDER, key, k)[0] for k in KINDS[g]]
-            if kept and all(os.path.isfile(p_) for p_ in paths) and (g == 'ao' or g in old_ch):
+            if now_in_it(g) and all(os.path.isfile(p_) for p_ in paths) and (g == 'ao' or g in old_ch):
                 mult[g] = paths + [p_ if os.path.isfile(p_) else None
                                    for p_ in (core.image_paths(FOLDER, key, k)[0] for k in kinds_of[g][len(paths):])]
                 eff[g] = how[g] = to_bl['mode']
@@ -2209,10 +2650,12 @@ def channel_item(item, coll, ao=False):
     vc_writer = None
     group_mats, skipped = {}, {}
     finished = False
+    stored_map = m['stored'][0] if (kept and m.get('stored')) else None  # decision 62: the layout kept
     try:
         for j, (g, c, k) in enumerate(kinds):
             writers.append(core.ChannelWriter(FOLDER, key, k, W, H, threads=int(SET['threads']),
-                                              map_mode=(None if j else ('check' if kept else 'write'))))
+                                              map_mode=(None if j else ('check' if kept else 'write')),
+                                              check_path=stored_map if not j else None))
         # per group, the materials of the copy's slots routed to an Emission shader (temporary copies)
         slot_mats = [s.material for s in src_obj.material_slots]
         used_slots = sorted(set(int(v) for v in np.unique(src['mat']).tolist()))
@@ -2280,7 +2723,7 @@ def channel_item(item, coll, ao=False):
         n_threads = int(SET['threads'])
         # decision 101: a kept layout's Custom pixels are the stored map's filled ones (the pixels Apply reads, whatever
         # rasterized them); a new layout's those Cycles fills for another group of the bake, else the raster's
-        mpath = core.master_paths(FOLDER, key)[1]
+        mpath = stored_map or core.master_paths(FOLDER, key)[1]
         if dv and kept and os.path.isfile(mpath):
             map_bands = _MapBands(mpath, W, H)
 
@@ -2423,23 +2866,9 @@ def channel_item(item, coll, ao=False):
             if how.get(g, 'MULTIPLY') != 'MULTIPLY':  # hand-off 3b: Most Lit, Darkest, Average (decision 19)
                 return source_module().blend_rows(w_.write_rows, cur, how[g], to_bl['weight'],
                                                   g in ('albedo', 'emis') and c < 3)
-            at = [0]
-
-            def rows(values, codes):
-                y0, n_ = at[0], values.shape[0]
-                at[0] += n_
-                o_ = cur[y0:y0 + n_]
-                filled = core.code_filled(codes)
-                a_, b_ = o_.astype(np.float64) / 65535.0, values.astype(np.float64) / 65535.0
-                if g in ('albedo', 'emis') and c < 3:  # the colours multiplied in linear (an alpha as it is)
-                    prod = core.srgb_encode(core.srgb_decode(a_) * core.srgb_decode(b_))
-                else:
-                    prod = a_ * b_
-                w_.write_rows(np.where(filled, core.quantize16(prod), o_).astype(np.uint16), codes)
-                if g == 'ao' and vc_writer is not None:
-                    pv = prev[y0:y0 + n_].astype(np.float64) / 65535.0 if prev is not None else 1.0
-                    vc_writer.write_rows(np.where(filled, core.quantize16(pv * b_), 65535).astype(np.uint16), None)
-            return rows
+            # hand-off 7, step 6 (decision 61): the Multiply in the DLL (source_blend), as 0.197.0's numpy rows
+            return multiply_rows(w_.write_rows, cur, g in ('albedo', 'emis') and c < 3,
+                                 vc_writer if g == 'ao' else None, prev)
         tp = time.time()
         counts = yield from core.bake_paged_multi(m, tile, len(kinds), bake_tile,
                                                   [rows_of(j, g, c) for j, (g, c, _k) in enumerate(kinds)],
@@ -2451,7 +2880,14 @@ def channel_item(item, coll, ao=False):
                     **core.method_settings())
         if m.get('object_uv'):  # decision 107
             meta['object_uv'] = m['object_uv']
-        if not kept:  # light-occlusion journal decision 57: the layers not baked now kept in an older layout
+        if core.LAYER_LAYOUTS:  # decision 62: the other layers in their own layouts stay as they are
+            older = dict((_index_entry(key) or {}).get('older') or {})
+            if 'ao' in groups and not kept:  # P-7a: the layers reading the shared layout keep it as their own
+                cur_entry = _index_entry(key)
+                gone = core.detach_shared(FOLDER, key, cur_entry)
+                if gone:
+                    update_index(cur_entry)
+        elif not kept:  # light-occlusion journal decision 57: the layers not baked now kept in an older layout
             older, moved = move_aside(key, old, set(groups))
             if moved:
                 log(f"  {item['name']}: a new layout: {', '.join(moved)} kept in its older layout "
@@ -2478,6 +2914,12 @@ def channel_item(item, coll, ao=False):
             shutil.copy2(core.image_paths(FOLDER, key)[0], raw)
         for j, w_ in enumerate(writers):
             w_.commit(m, tri_src, meta)
+        if core.LAYER_LAYOUTS and groups:  # decision 62: the pass's layout, each group's own (P-7d: one link each)
+            lead = core.own_layout_paths(FOLDER, key, core.group_of(kinds[0][2]))
+            if kept and stored_map:
+                core.link_layout(m['stored'], lead)
+            for g in groups[1:]:
+                core.link_layout(lead, core.own_layout_paths(FOLDER, key, g))
         if vc_writer is not None:
             vc_writer.commit()
         for g in groups:  # decision 111: an optional component this bake did not write no longer matches the
@@ -2505,9 +2947,9 @@ def channel_item(item, coll, ao=False):
     if kept and differs:
         log(f"  {item['name']}: {differs} px of the stored map differ from this bake's coverage")
     stamp = time.strftime('%Y-%m-%d %H:%M:%S')
-    if kept:
+    if kept and not core.LAYER_LAYOUTS:
         older = dict((old or {}).get('older') or {})
-    entry = _index_entry(key) if kept else None
+    entry = _index_entry(key) if (kept or core.LAYER_LAYOUTS) else None
     if entry is None:  # a new layout: an entry of the layout and the channels only (AO missing, decision 81)
         entry = dict(key=key, kind=item['kind'], name=item['name'], object=obj.name, mesh=obj.data.name,
                      mesh_hash=mh, topo_hash=th, density=float(m['density']), W=int(W), H=int(H),
@@ -2529,6 +2971,8 @@ def channel_item(item, coll, ao=False):
             ch[g]['source'] = dict(material=True, mode=eff[g])
         if len(kinds_of[g]) > len(KINDS[g]) or (eff.get(g) == 'MULTIPLY' and (old_ch.get(g) or {}).get('alpha')):
             ch[g]['alpha'] = True  # decision 111: the albedo's alpha
+        if core.LAYER_LAYOUTS:  # decision 62: its own layout's record
+            ch[g].update(core.own_layout_fields(m, tri_src, layout_record(m, kept, None)))
     if 'ao' in groups:  # rule item 4: the AO from the vertex colour
         attrs = (list(old_src.get('attributes') or ()) if 'ao' in mult else []) + [vc_attr]
         # hand-off 3b: Most Lit, Darkest or Average onto a traced AO keeps its grades and denoise record (its raw bake
@@ -2542,6 +2986,9 @@ def channel_item(item, coll, ao=False):
         if not ao_traced and not other:
             entry['denoise'] = None
         entry.update(mesh_hash=mh, topo_hash=th, baked_at=stamp)
+        if core.LAYER_LAYOUTS:  # decision 62: the AO's layout is the entry's
+            entry.update(density=float(m['density']), W=int(W), H=int(H), tris=int(len(tri_src)),
+                         islands=int(m['n_islands']), layout=layout_record(m, kept, None))
         entry.pop('ao_blends', None)  # light-occlusion journal decision 70: a new AO, the blends gone
     if 'emis' in groups and combine and 'emis' not in vc and 'emis' not in cv:  # decision 87: how it was combined
         ch['emis'].update(combine=combine,
@@ -2648,6 +3095,8 @@ def run_item(item, coll):
         return (yield from source_module().to_master_item(item, coll))
     if item.get('layer') == 'LO':  # light-occlusion journal decision 16
         return (yield from lo_module().lo_item(item))
+    if core.LAYER_LAYOUTS:  # bake panel decision 62 (hand-off 7): each layer in its own layout
+        return (yield from run_layers(item, coll))
     res = None
     vc_ao = item.get('ao', True) and 'ao' in VC  # decision 88: the AO from the vertex colour, not traced
     if item.get('ao', True) and not vc_ao:

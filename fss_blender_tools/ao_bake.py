@@ -1222,6 +1222,23 @@ for _k in NORMAL_LAYOUT_KEYS:
     _a = FSS_AOBakeSettings.__annotations__[_k]
     FSS_AOBakeSettings.__annotations__[f'normal_{_k}'] = _a.function(**_a.keywords)
 
+# bake panel redesign decision 62 (hand-off 7): every layer's own layout settings, <layer>_<key> (the Normal's above,
+# one scheme for all); the same definitions as the master layout's of hand-off 1, which General no longer shows (kept
+# for the files saved before: migrate_layouts copies them into every layer once). LO and GI: one layout for both, its
+# density in px/cm like every other layer's, starting at a quarter of the AO's (the LO Density of 1/4 before)
+LAYER_LAYOUT_PREFIXES = ('ao', 'curv', 'lo', 'albedo', 'rough', 'metal', 'emis')
+LO_LAYOUT_DEFAULTS = dict(density_px_cm=81.92 / 4, density_factor=1.0)
+for _p in LAYER_LAYOUT_PREFIXES:
+    for _k in NORMAL_LAYOUT_KEYS:
+        _a = FSS_AOBakeSettings.__annotations__[_k]
+        _kw = dict(_a.keywords)
+        if _p == 'lo' and _k in LO_LAYOUT_DEFAULTS:
+            _kw['default'] = LO_LAYOUT_DEFAULTS[_k]
+        FSS_AOBakeSettings.__annotations__[f'{_p}_{_k}'] = _a.function(**_kw)
+FSS_AOBakeSettings.__annotations__['layouts_split'] = bpy.props.BoolProperty(
+    name='Layouts per Layer', default=False, options={'HIDDEN'},
+    description='Decision 62: the master layout settings of General copied into every layer (migrate_layouts)')
+
 # bake-panel redesign hand-off 3a (decisions 6, 48, 52): the per-mesh and per-object values with Default
 FSS_AOMeshSettings.__annotations__.update(values.annotations(FSS_AOBakeSettings, 'MESH'))
 FSS_AOObjectSettings.__annotations__.update(values.annotations(FSS_AOBakeSettings, 'OBJECT'))
@@ -3738,9 +3755,68 @@ def _drop_flatten_auto():
     return moved
 
 
+def migrate_layouts():
+    """Bake panel decision 62, P-7a: a file saved before every layer had its own layout: General's master layout
+    settings (and a mesh's own) copied into every layer's (AO, Curvature, LO and GI, the channels; the Normal kept its
+    own since hand-off 6), LO's density its LO Density's share of the AO's; once per scene (layouts_split), and never
+    over a layer value already set. Returns (scenes, meshes) changed."""
+    keys = NORMAL_LAYOUT_KEYS
+    n_sc = n_me = 0
+    for scene in bpy.data.scenes:
+        s = getattr(scene, 'fss_ao_bake', None)
+        if s is None or scene.library is not None or s.layouts_split:
+            continue
+        own = any(s.is_property_set(f'{p}_{k}') for p in LAYER_LAYOUT_PREFIXES for k in keys)
+        general = [k for k in keys if s.is_property_set(k)]
+        if not own and (general or s.is_property_set('lo_density')):
+            frac = int(s.lo_density)
+            for p in LAYER_LAYOUT_PREFIXES:
+                for k in keys:
+                    v = getattr(s, k)
+                    if p == 'lo' and k == 'master_layout' and v == 'OBJECT_UV':
+                        v = 'AUTO'  # LO was laid out by Fold Unwrap for an Object UV master
+                    elif p == 'lo' and k in ('density_px_cm', 'density_factor'):
+                        v = v / frac
+                    elif k not in general:
+                        continue
+                    setattr(s, f'{p}_{k}', v)
+            n_sc += 1
+        s.layouts_split = True
+    for me in bpy.data.meshes:
+        sh = getattr(me, 'fss_ao_shared', None)
+        if sh is None or me.library is not None:
+            continue
+        if any(values.own(f'{p}_{k}', sh) is not None for p in LAYER_LAYOUT_PREFIXES for k in keys):
+            continue
+        general = [k for k in keys if values.own(k, sh) is not None]
+        lo_own = values.own('lo_density', sh) is not None
+        if not general and not lo_own:
+            continue
+        for p in LAYER_LAYOUT_PREFIXES:
+            for k in general:
+                if p != 'lo' or k not in ('density_px_cm', 'density_factor'):
+                    values.copy_raw(sh, k, f'{p}_{k}')
+        if lo_own or any(k in general for k in ('density_px_cm', 'density_factor')):
+            scene = bpy.context.scene
+            frac = int(values.resolve(scene, 'lo_density', mesh=me))
+            for k in ('density_px_cm', 'density_factor'):
+                setattr(sh, f'v_lo_{k}_mode', 'MANUAL')
+                setattr(sh, f'v_lo_{k}', float(values.resolve(scene, k, mesh=me)) / frac)
+        if values.own('master_layout', sh) == 'OBJECT_UV':
+            sh.v_lo_master_layout = 'AUTO'
+        n_me += 1
+    return n_sc, n_me
+
+
 @persistent
 def _on_load_post(*_args):
     store._state.update(items={}, by_object={}, excluded={}, sets={}, refreshed=None, folder=None)
+    try:
+        n_sc, n_me = migrate_layouts()  # bake panel decision 62
+        if n_sc or n_me:
+            print(f'FSS Bake: the master layout settings copied into every layer ({n_sc} scene(s), {n_me} mesh(es))')
+    except (AttributeError, KeyError, RuntimeError, TypeError, ValueError) as exc:
+        print(f'FSS Bake: the master layout settings could not be copied into the layers ({exc})')
     try:
         moved = _drop_flatten_auto()
         if moved:
