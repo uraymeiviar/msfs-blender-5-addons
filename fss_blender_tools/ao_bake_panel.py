@@ -55,13 +55,15 @@ PREVIEW_OF = {'AO': 'AO', 'LO': 'LO', 'CURV': 'CURV', 'ALBEDO': 'ALBEDO', 'ROUGH
 PREVIEW_CHOICES = {'AO': ('AO', 'AO_LO_MIX', 'AO_BASE_LOM'), 'LO': ('LO', 'GI', 'ALBEDO_GI')}
 
 # the masters' states (decision 28): their names, and their rank for a Layer filter of All (the worst counts)
+# (hand-off 8: no Needs an AO Master: under decision 62 no layer needs another's master; the store's NEEDS_AO grade
+# is the rule before it, kept for the tests' recorded values)
 STATE_NAMES = dict(UP_TO_DATE='Up to Date', SURROUNDINGS='Surroundings Changed', SETTINGS='Settings Changed',
-                   SHAPE='Shape Changed', MESH='Mesh Changed', MISSING='Missing', NEEDS_AO='Needs an AO Master',
+                   SHAPE='Shape Changed', MESH='Mesh Changed', MISSING='Missing',
                    WIDTH='Curvature Other Width', DENOISE='AO Denoise to Re-run', LAYOUT='Layout Changed',
                    FLATTEN='Flatten LO Changed', WHITE='Flatten LO White', EXCLUDED='Excluded')
-STATE_ORDER = ('UP_TO_DATE', 'SURROUNDINGS', 'SETTINGS', 'SHAPE', 'MESH', 'MISSING', 'NEEDS_AO', 'WIDTH', 'DENOISE',
+STATE_ORDER = ('UP_TO_DATE', 'SURROUNDINGS', 'SETTINGS', 'SHAPE', 'MESH', 'MISSING', 'WIDTH', 'DENOISE',
                'LAYOUT', 'FLATTEN', 'WHITE')
-RANK = dict(MISSING=9, MESH=8, NEEDS_AO=7, SHAPE=6, SURROUNDINGS=5, SETTINGS=5, WIDTH=4, FLATTEN=3, LAYOUT=2,
+RANK = dict(MISSING=9, MESH=8, SHAPE=6, SURROUNDINGS=5, SETTINGS=5, WIDTH=4, FLATTEN=3, LAYOUT=2,
             DENOISE=2, WHITE=0, UP_TO_DATE=0)
 FILTERS = (('ALL', 'All', 'Every layer: an object counts under its worst layer (of the layers its master has)'),
            ('AO', 'Ambient Occlusion', ''), ('CURV', 'Curvature', ''), ('LO', 'Lights Occlusion', ''),
@@ -97,8 +99,10 @@ def layer_state(item, layer):
 
     def own(g, grade):
         return 'LAYOUT' if grade == 'UP_TO_DATE' and lay.get(g) else grade
-    if layer == 'CURV':
-        return None if item.get('channels_only') else own('curv', item.get('cm_grade', 'MISSING'))
+    if layer == 'CURV':  # decision 25: a master of the material channels alone has its curvature too
+        if item.get('channels_only') and not store.core.LAYER_LAYOUTS:
+            return None
+        return own('curv', item.get('cm_grade', 'MISSING'))
     if layer in ('LO', 'GI'):
         if item.get('channels_only'):
             return None
@@ -305,6 +309,8 @@ def assigned(obj, layer):
 
 
 def state_line(obj, item, layer):
+    if item is None:  # before a Refresh, every layer (the LO's too, hand-off 8)
+        return 'Refresh to see the state', 'BLANK1'
     st = layer_state(item, layer)
     if layer == 'LO':
         a, b = layer_state(item, 'LO'), layer_state(item, 'GI')
@@ -313,8 +319,6 @@ def state_line(obj, item, layer):
         if a == b:
             return STATE_NAMES.get(a, a), 'CHECKMARK' if a in ('UP_TO_DATE', 'WHITE') else 'ERROR'
         return f'LO {STATE_NAMES.get(a, a)}, GI {STATE_NAMES.get(b, b)}', 'ERROR'
-    if item is None:
-        return 'Refresh to see the state', 'BLANK1'
     if st is None:
         return 'Not baked (material channels only)', 'BLANK1'
     if st == 'MISSING' and layer != 'CURV':
@@ -692,10 +696,6 @@ def enqueue_problem(context, layer, tab):
                 probs = ao_bake.target_problems(context, mat, gs)
                 if probs:
                     return f'{name}: {probs[0]}'
-    if layer == 'CURV' and tab == 'BAKE' and store._state['refreshed'] is not None:
-        items = [item_of(o) for o in sel]
-        if items and all(it is not None and it.get('cm_grade') == 'NEEDS_AO' for it in items):
-            return 'Needs an AO master first (its layout)'
     return ''
 
 
@@ -968,8 +968,6 @@ def draw_layer(layout, context, layer):
     elif layer == 'CURV':
         if tab == 'BAKE':
             value_row(layout, 'curv_width', obj, sel)
-            if store._state['refreshed'] is not None and (item or {}).get('cm_grade') == 'NEEDS_AO':  # old rule
-                layout.label(text='Bakes into the AO master\'s layout: an AO master first', icon='INFO')
         elif tab == 'TO' and context.mode != 'EDIT_MESH':  # Edit Mode paints; the curvature is not painted
             draw_source(layout, context, obj, sel, 'curv')
         else:
@@ -1176,6 +1174,7 @@ def draw_lo_from(layout, context, obj, sel):
     draw_write(layout, context, a)
     col = layout.column(align=True)
     col.prop(s, 'output_folder')
+    shared_line(col, 'output_folder', 'LO')
     for g in to_groups(context, 'LO'):
         col.label(text=f'{apply_mod.channel_name(material, g)}', icon='FILE')
     for problem in ao_bake.target_problems(context, material, set(to_groups(context, 'LO'))):
@@ -1183,6 +1182,7 @@ def draw_lo_from(layout, context, obj, sel):
     adv = section(layout, 'fss_bake_lo_from_advanced', 'Advanced')
     if adv is not None:
         adv.prop(s, 'padding')
+        shared_line(adv, 'padding', 'LO')
 
 
 def draw_lo_bake(layout, context, obj, sel, item):
@@ -1284,6 +1284,28 @@ def draw_channel_to(layout, context, obj, sel, item, layer):
         value_row(adv, 'channel_samples', obj, sel, 'Samples')
 
 
+# P-8c (hand-off 8): From Master's settings that stay shared between layers, and the layers sharing them
+SHARED = {'target': ('AO', 'Roughness', 'Metal'),  # one ORM texture per texture set
+          'padding': ('AO', 'Roughness', 'Metal', 'LO', 'GI'),
+          'output_folder': ('AO', 'Roughness', 'Metal', 'LO', 'GI', 'Normal')}
+SHARED_OWN = {'AO': ('AO',), 'ROUGH': ('Roughness',), 'METAL': ('Metal',), 'LO': ('LO', 'GI'), 'NORMAL': ('Normal',)}
+
+
+def words_and(words):
+    words = list(words)
+    return ' and '.join(words) if len(words) < 3 else ', '.join(words[:-1]) + ' and ' + words[-1]
+
+
+def shared_text(prop, layer):
+    """The line under a shared row (P-8c): the other layers it is shared with."""
+    others = [w for w in SHARED[prop] if w not in SHARED_OWN.get(layer, ())]
+    return f'Shared with {words_and(others)}'
+
+
+def shared_line(layout, prop, layer):
+    layout.label(text=shared_text(prop, layer), icon='LINKED')
+
+
 def draw_from(layout, context, obj, layer):
     """From Master over today's Apply and Fetch (decisions 14, 15, 93): Write Into the texture set (its targets) or
     the vertex colour; the set named with how many objects share it."""
@@ -1321,6 +1343,7 @@ def draw_from(layout, context, obj, layer):
         r = col.row(align=True)
         r.label(text='Target')
         r.prop(a, 'target', expand=True)
+        shared_line(col, 'target', layer)  # P-8c: one ORM texture per texture set
         if g == 'ao' and any((it.get('lo_base') or {}).get('lo', 'MISSING') not in ('MISSING', 'WHITE')
                              for it in store._state['items'].values() if material.name in it['sets']):
             col.prop(s, 'apply_occlusion', text='Occlusion')
@@ -1331,6 +1354,7 @@ def draw_from(layout, context, obj, layer):
             col.prop(a, 'dither')
         if a.target == 'FILE':
             col.prop(s, 'output_folder')
+            shared_line(col, 'output_folder', layer)
             if g == 'ao':
                 col.prop(a, 'file_name')
             else:
@@ -1350,6 +1374,7 @@ def draw_from(layout, context, obj, layer):
         r.prop(a, 'normal_space', expand=True)
         if a.normal_target == 'FILE':
             col.prop(s, 'output_folder')
+            shared_line(col, 'output_folder', layer)
             col.label(text=nm_apply.normal_file_name(material), icon='FILE')
     else:
         ao_bake._draw_channel_target(col, context, s, a, material, g)
@@ -1360,7 +1385,8 @@ def draw_from(layout, context, obj, layer):
         return
     col = adv.column(align=True)
     if g == 'ao':
-        ao_bake.draw_ao_target_advanced(col, context, s, a, material)
+        ao_bake.draw_ao_target_advanced(col, context, s, a, material,
+                                        shared=lambda lay, prop: shared_line(lay, prop, layer))
     elif g == 'curv':
         ao_bake._draw_size(col, a, 'curv_resolution', os.path.join(apply_mod.output_folder(context.scene, 'curv'),
                                                                    apply_mod.curvature_name(material)))
@@ -1369,22 +1395,21 @@ def draw_from(layout, context, obj, layer):
         ao_bake._draw_channel_advanced(col, context, s, a, material, g)
     elif g == 'normal':
         from . import ao_bake_normal_apply as nm_apply
-        if a.normal_target == 'FILE':
-            ao_bake._draw_size(col, a, 'resolution', os.path.join(apply_mod.output_folder(context.scene),
-                                                                  nm_apply.normal_file_name(material)))
+        if a.normal_target == 'FILE':  # P-8b: the Normal's own Resolution
+            ao_bake._draw_size(col, a, 'normal_resolution', os.path.join(apply_mod.output_folder(context.scene),
+                                                                         nm_apply.normal_file_name(material)))
         col.prop(s, 'normal_padding')
     else:
         col.prop(s, 'padding')
+        shared_line(col, 'padding', layer)
 
 
 def draw_write(layout, context, a):
-    """Decision 60: the texture set's Write (Default: Default Settings')."""
+    """Decision 60: the texture set's Write; its Default names Default Settings' value ("Default (Selected Objects
+    Only)", decision 17)."""
     row = layout.row(align=True)
     row.label(text='Write')
     row.prop(a, 'write', text='')
-    if a.write == 'DEFAULT':
-        s = context.scene.fss_ao_bake
-        row.label(text=dict(SELECTED='Selected Objects Only', ALL='All Objects')[s.apply_write])
 
 
 def draw_add_job(layout, context, layer, tab):

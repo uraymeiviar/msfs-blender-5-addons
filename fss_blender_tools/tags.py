@@ -288,8 +288,8 @@ class FSS_OT_TagToggleKeep(bpy.types.Operator):
 class FSS_OT_TagToggleAONoOccluder(bpy.types.Operator):
     bl_idname = 'fss.tag_toggle_ao_no_occluder'
     bl_label = 'Non-AO-Occluder Tag'
-    bl_description = ("Objects with this tag never darken other objects in the AO auto-bake. They can still get AO of "
-                      "their own. No auto-bake exists yet: this only records the setting for it")
+    bl_description = ("Objects with this tag never darken other objects in the AO bake (Bake panel), and block no "
+                      "light in its LO and GI. They still get a master of their own")
     bl_options = {'REGISTER', 'UNDO'}
 
     tag: bpy.props.StringProperty(name='Tag')
@@ -317,8 +317,8 @@ class FSS_OT_TagToggleNonLightOccluder(bpy.types.Operator):
 class FSS_OT_TagToggleAOSkipBake(bpy.types.Operator):
     bl_idname = 'fss.tag_toggle_ao_skip_bake'
     bl_label = 'Skip-AO-Bake Tag'
-    bl_description = ("Objects with this tag get no AO in the AO auto-bake. They can still darken other objects. No "
-                      "auto-bake exists yet: this only records the setting for it")
+    bl_description = ("Objects with this tag get no AO, LO or GI in the bake (Bake panel): their master holds the "
+                      "material channels, the curvature and the normal alone. They still darken other objects")
     bl_options = {'REGISTER', 'UNDO'}
 
     tag: bpy.props.StringProperty(name='Tag')

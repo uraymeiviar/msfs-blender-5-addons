@@ -14,11 +14,16 @@ copies), baked through the panel's operators in hidden second Blenders. Checked 
   value; Blender's Copy to Selected on a mesh value checked and reported;
 - the panels draw (FL 8) without an error and without writing for: nothing selected, one object, a shared mesh's copy,
   43 objects selected, Edit Mode with faces selected, a running queue, a paused queue, a failed job.
+Hand-off 8 (Session 33's finish lines 1 to 6): a Skip-AO-Bake object's curvature (Bake Master, To Master, From
+Master); Set for All Selected on Occluders with the Custom list; the LO row before a Refresh; Undo Blend on a job's
+entry; From Master's targets, the Normal's own Resolution, the shared rows and the Write row's Default; Frame Blending
+Darkest on a mover of two frames.
 
     C:\\Users\\uray\\.claude\\tools\\cpucap\\cpucap.exe 50 G:\\e-jets-e2\\tools\\blender\\blender.exe -b
         --factory-startup --python tests\\test_bake_panel.py [-- only=test_draw]
 """
 import json
+import os
 import shutil
 import sys
 import time
@@ -31,9 +36,15 @@ import test_ao_bake as tb  # noqa: E402  (the deployed add-ons purged, this repo
 from test_ao_bake import bpy, store  # noqa: E402
 import test_ao_bake_queue as tq  # noqa: E402  (main's runner for the comparisons: tq.old_runner)
 
+import numpy as np  # noqa: E402
+
 queue = sys.modules['fss_blender_tools.ao_bake_queue']
 panel = sys.modules['fss_blender_tools.ao_bake_panel']
 values = sys.modules['fss_blender_tools.ao_bake_values']
+ao_bake = sys.modules['fss_blender_tools.ao_bake']
+apply_mod = sys.modules['fss_blender_tools.ao_bake_apply']
+core = sys.modules['fss_blender_tools.ao_bake_core']
+tags = sys.modules['fss_blender_tools.tags']
 WORK = tb.REPO_ROOT / 'tests' / '_work' / 'bake_panel'
 BLEND = WORK / 'panel.blend'
 FOLDER = WORK / 'panel.bake'
@@ -229,7 +240,8 @@ def test_draw():
     assert len(bpy.context.selected_objects) == 43
     case('43 objects selected')
     for tab_set in (('AO', 'BAKE'), ('AO', 'TO'), ('AO', 'FROM'), ('ALBEDO', 'TO'), ('ALBEDO', 'FROM'),
-                    ('CURV', 'FROM'), ('ROUGH', 'FROM')):
+                    ('CURV', 'FROM'), ('ROUGH', 'FROM'), ('METAL', 'FROM'), ('EMIS', 'FROM'), ('LO', 'FROM'),
+                    ('NORMAL', 'FROM')):
         setattr(bpy.context.window_manager.fss_bake_panel, f'tab_{tab_set[0]}', tab_set[1])
         case(f'43 objects, {tab_set[0]} {tab_set[1]}')
     # Edit Mode with faces selected
@@ -559,8 +571,314 @@ def test_layer_tabs():
           f"{seen['from']}; LO: {seen['lo']})")
 
 
+# ---------------------------------------------------------------------------------------------------------------------
+# Hand-off 8 (bake panel journal Session 33): the code brought to the decisions
+# ---------------------------------------------------------------------------------------------------------------------
+
+def _entry(name):
+    stem = store._state['by_object'][name]
+    return store.read_index(str(FOLDER), use_cache=False).get('masters', {}).get(stem), stem
+
+
+def test_skip_curvature():
+    """Hand-off 8, FL 1 (decision 25): C tagged Skip AO Bake gets a curvature master from Bake Master and from To
+    Master, no AO master, its Curvature Up to Date after each; From Master writes it into C's texture set (a set of
+    Skip-AO-Bake objects alone)."""
+    t0 = time.time()
+    build()
+    scene = bpy.context.scene
+    scene.fss_ao_skip_bake_tags = 'skip'
+    c = bpy.data.objects['C']
+    skip_mat = tb.material('SET_SKIP')
+    c.data.materials[0] = skip_mat  # C alone in its texture set
+    tags.set_tags(c, ['skip'])
+    bpy.ops.wm.save_mainfile()
+    tb.refresh()
+    item = store._state['items'][store._state['by_object']['C']]
+    assert item['channels_only'], item.get('channels_only')
+    assert panel.layer_state(item, 'AO') is None and panel.layer_state(item, 'CURV') == 'MISSING', \
+        (panel.layer_state(item, 'AO'), panel.layer_state(item, 'CURV'))
+    seen = {}
+    c.fss_ao_bake.v_curv_source = 'CUSTOM'
+    c.fss_ao_bake.curv_value = 0.3
+    for tab, baker in (('BAKE', 'curvature'), ('TO', 'source')):
+        enqueue(['C'], 'CURV', tab)
+        run_queue()
+        tb.refresh()
+        entry, stem = _entry('C')
+        item = store._state['items'][stem]
+        rec = (entry or {}).get('curvature') or {}
+        ao_file = Path(core.image_paths(str(FOLDER), stem)[0])
+        curv_file = Path(core.image_paths(str(FOLDER), stem, 'curv')[0])
+        assert rec and curv_file.is_file(), (tab, entry)
+        assert (rec.get('baker') == 'source') == (baker == 'source'), (tab, rec.get('baker'))
+        assert not ao_file.is_file() and panel.layer_state(item, 'AO') is None, (tab, ao_file)
+        assert item['cm_grade'] == 'UP_TO_DATE' and panel.layer_state(item, 'CURV') == 'UP_TO_DATE', \
+            (tab, item['cm_grade'])
+        text = panel.state_line(c, item, 'CURV')[0]
+        assert text == 'Up to Date', (tab, text)
+        seen[tab] = f"{rec.get('baker')}, {curv_file.stat().st_size} bytes, no AO, {text}"
+    assert store._state['sets']['SET_SKIP']['channels_only']
+    path = Path(apply_mod.output_folder(scene, 'curv')) / apply_mod.curvature_name(skip_mat)
+    if path.exists():
+        path.unlink()
+    enqueue(['C'], 'CURV', 'FROM')
+    run_queue()
+    vals, _bits, _ct = apply_mod.read_texture(str(path))
+    n_val = int((vals[:, :, 0] == vals[0, 0, 0]).sum())
+    assert path.is_file() and n_val < vals.shape[0] * vals.shape[1], (path, n_val)
+    seen['FROM'] = f'{path.name} {vals.shape[1]} x {vals.shape[0]}'
+    scene.fss_ao_skip_bake_tags = ''
+    RESULTS['fl1_skip_curvature'] = seen
+    print(f'PASS: test_skip_curvature ({time.time() - t0:.1f} s; Bake Master: {seen["BAKE"]}; To Master: '
+          f'{seen["TO"]}; From Master: {seen["FROM"]})')
+
+
+def test_occluder_list():
+    """Hand-off 8, FL 2 (Session 15 item 5): Set for All Selected on Occluders copies the Custom list (and Scene as
+    Occluders) to two objects; a differing list is marked before and not after."""
+    build()
+    a, b, c = (bpy.data.objects[n] for n in 'ABC')
+    sel = [a, b, c]
+    for o in sel:
+        o.fss_ao_bake.occluders = 'CUSTOM'
+    for name, ignore in (('OA', False), ('OB', True)):
+        r = c.fss_ao_bake.custom.add()
+        r.object, r.ignore = bpy.data.objects[name], ignore
+    c.fss_ao_bake.custom_scene = True
+
+    def marked():
+        _p, labels, _o = tab_draw('AO', 'BAKE', ['A', 'B', 'C'], active='C')
+        return [t for t in labels if (t or '').startswith('Occluders')]
+    assert values.differs('occluders', sel), 'the lists differ'
+    before = marked()
+    assert before == ['Occluders (mixed)'], before
+    assert bpy.ops.fss.bake_value_to_selected(key='occluders', source='C') == {'FINISHED'}
+    want = values.stored('custom', c)
+    got = {o.name: values.stored('custom', o) for o in (a, b)}
+    assert all(v == want for v in got.values()) and len(want) == 2, (want, got)
+    assert a.fss_ao_bake.custom_scene and b.fss_ao_bake.custom_scene
+    assert not values.differs('occluders', sel)
+    after = marked()
+    assert after == ['Occluders'], after
+    RESULTS['fl2_occluders'] = dict(list=want, before=before, after=after)
+    print(f'PASS: test_occluder_list (C\'s list {want} and Scene as Occluders copied to A and B; the row {before} '
+          f'before, {after} after)')
+
+
+def test_lo_before_refresh():
+    """Hand-off 8, FL 3: before any Refresh the LO row reads "Refresh to see the state" (every layer's row and the LO
+    panel's header)."""
+    build()
+    tb.select(['A'])
+    assert store._state['refreshed'] is None
+    got = draw_all()
+    labels = [kw.get('text') for n, _a, kw in got['FSS_PT_bake_selected'] if n == 'label']
+    i = labels.index('Lights Occlusion and GI')
+    assert labels[i + 1] == 'Refresh to see the state', labels[i:i + 2]
+    rows = [labels[labels.index(t) + 1] for _k, t, _g, _tabs in panel.LAYERS]
+    assert all(r == 'Refresh to see the state' for r in rows), rows
+    head = [kw.get('text') for n, _a, kw in got['FSS_PT_bake_sel_lo'] if n == 'label'][0]
+    assert head == 'Refresh to see the state', head
+    RESULTS['fl3_lo_row'] = labels[i + 1]
+    print(f'PASS: test_lo_before_refresh (the LO row and header "{labels[i + 1]}", the {len(rows)} layer rows the '
+          f'same)')
+
+
+def test_undo_job():
+    """Hand-off 8, FL 4: Undo Blend on a finished Blend job's entry restores that job's objects' masters byte for
+    byte with another object selected (which has a blend of its own to undo), and leaves the selected one's files
+    byte for byte."""
+    t0 = time.time()
+    build()
+    s = bpy.context.scene.fss_ao_bake
+    s.run_kind = 'REPLACE'
+    enqueue(['A', 'B'], 'AO', 'BAKE')
+    run_queue()
+    tb.refresh()
+    before_a, entry_a = master_files('A'), _entry('A')[0]
+    for name in ('OA', 'OB'):  # the surroundings changed, so a blend changes the masters
+        bpy.data.objects[name].location.z += 0.02
+    s.run_kind, s.blend_mode, s.blend_weight = 'BLEND', 'AVERAGE', 0.5
+    try:
+        job_a = enqueue(['A'], 'AO', 'BAKE')
+        run_queue()
+        enqueue(['B'], 'AO', 'BAKE')
+        run_queue()
+    finally:
+        s.run_kind = 'REPLACE'
+    assert job_a['blend'], job_a
+    tb.refresh()
+    blended_a, blended_b = master_files('A'), master_files('B')
+    assert blended_a != before_a, 'the blend left A as it was'
+    tb.select(['B'])
+    stem_b = store._state['by_object']['B']
+    assert ao_bake.blend_undo_stems(bpy.context) == [stem_b], 'B has no blend to undo (the case needs one)'
+    got = draw_all()
+    ops = [a_[0] for n, a_, _kw in got['FSS_PT_ao_queue'] if n == 'operator']
+    assert ops.count('fss.ao_blend_undo') == 2, ops
+    assert bpy.ops.fss.ao_blend_undo(job=job_a['id']) == {'FINISHED'}
+    tb.refresh()
+    now_a, now_b = master_files('A'), master_files('B')
+    same_a = now_a == before_a
+    same_entry = json.dumps(_entry('A')[0], sort_keys=True) == json.dumps(entry_a, sort_keys=True)
+    same_b = now_b == blended_b
+    RESULTS['fl4_undo'] = dict(a_files=sorted(now_a), a_restored=same_a, a_record=same_entry, b_kept=same_b)
+    assert same_a and same_b, RESULTS['fl4_undo']
+    assert [o.name for o in bpy.context.selected_objects] == ['B']
+    print(f'PASS: test_undo_job ({time.time() - t0:.1f} s; with B selected, job {job_a["id"]}\'s Undo Blend gave A\'s '
+          f'{len(now_a)} files byte for byte (its record {"the same" if same_entry else "differs"}); B\'s files byte '
+          f'for byte)')
+
+
+def _material_values():
+    out = {}
+    for m in bpy.data.materials:
+        sp = m.bl_system_properties_get()
+        g = sp.get('fss_ao_apply') if sp is not None else None
+        if g is not None and g.to_dict():
+            out[m.name] = json.dumps(g.to_dict(), sort_keys=True, default=str)
+    return out
+
+
+def test_from_targets():
+    """Hand-off 8, FL 5 (P-8a to P-8c, decisions 17 and 60): every From Master Target offers Separate File and
+    Texture Set; the Normal's own Resolution (its file's size: tests/test_normal_layer.py test_from_master) starts at
+    the AO's and stays its own; a shared row says what it is shared with; the Write row's Default names its value; the
+    panels draw without writing."""
+    build()
+    tb.refresh()
+    scene = bpy.context.scene
+    st = bpy.context.window_manager.fss_bake_panel
+    for layer in ('AO', 'ROUGH', 'METAL', 'ALBEDO', 'EMIS', 'LO'):  # Write Into the texture set
+        setattr(st, f'into_{layer}', 'TEXTURE')
+    mat = bpy.data.materials['SET_P1']
+    a = mat.fss_ao_apply
+    names = {p: [i.name for i in a.bl_rna.properties[p].enum_items]
+             for p in ('target', 'albedo_target', 'emis_target', 'normal_target')}
+    assert all(v == ['Separate File', 'Texture Set'] for v in names.values()), names
+    tips = {p: [i.description for i in a.bl_rna.properties[p].enum_items][1] for p in names}
+    for p, slot in (('target', 'ORM'), ('albedo_target', 'Base Color'), ('emis_target', 'Emissive'),
+                    ('normal_target', 'Normal')):
+        assert slot in tips[p], (p, tips[p])
+    # P-8b: the Normal's Resolution starts at the AO's (a file's stored value copied once), then is its own
+    a.resolution = '512'
+    sp = mat.bl_system_properties_get()['fss_ao_apply']
+    if 'normal_resolution' in sp.keys():
+        del sp['normal_resolution']
+    moved = ao_bake.migrate_normal_resolution()
+    assert 'SET_P1' in moved and a.normal_resolution == '512', (moved, a.normal_resolution)
+    a.resolution = '1024'
+    assert a.normal_resolution == '512' and not ao_bake.migrate_normal_resolution()
+    # decision 17's Default of the Write row
+    assert ao_bake.write_items(a, bpy.context)[0][1] == 'Default (Selected Objects Only)'
+    scene.fss_ao_bake.apply_write = 'ALL'
+    assert ao_bake.write_items(a, bpy.context)[0][1] == 'Default (All Objects Sharing the Material)'
+    scene.fss_ao_bake.apply_write = 'SELECTED'
+    want = {'AO': ['Shared with Roughness and Metal', 'Shared with Roughness, Metal, LO, GI and Normal',
+                   'Shared with Roughness, Metal, LO and GI'],
+            'ROUGH': ['Shared with AO and Metal', 'Shared with AO, Metal, LO, GI and Normal',
+                      'Shared with AO, Metal, LO and GI'],
+            'METAL': ['Shared with AO and Roughness', 'Shared with AO, Roughness, LO, GI and Normal',
+                      'Shared with AO, Roughness, LO and GI'],
+            'LO': ['Shared with AO, Roughness, Metal and Normal', 'Shared with AO, Roughness and Metal'],
+            'NORMAL': ['Shared with AO, Roughness, Metal, LO and GI'],
+            'ALBEDO': [], 'EMIS': []}
+    target_prop = dict(AO='target', ROUGH='target', METAL='target', ALBEDO='albedo_target', EMIS='emis_target',
+                       NORMAL='normal_target')
+    before = (_stored(), _material_values())
+    seen = {}
+    for layer, lines in want.items():
+        props, labels, _ops = tab_draw(layer, 'FROM', ['A'])
+        shared = [t for t in labels if (t or '').startswith('Shared with')]
+        assert shared == lines, (layer, shared)
+        if layer in target_prop:
+            assert target_prop[layer] in props, (layer, props)
+        assert 'write' in props and 'Selected Objects Only' not in labels, (layer, labels)
+        seen[layer] = len(shared)
+    assert (_stored(), _material_values()) == before, 'a From Master draw wrote a value'
+    RESULTS['fl5_targets'] = dict(items=names, shared=want)
+    print(f'PASS: test_from_targets (Separate File and Texture Set for {sorted(names)}; the Normal\'s Resolution 512 '
+          f'from the AO\'s, kept when the AO\'s became 1024; "Default (Selected Objects Only)"; shared lines {seen}; '
+          f'no value written by the draws)')
+
+
+def test_frames_darkest():
+    """Hand-off 8, FL 6 (decision 18): Frame Blending Darkest on A (a static plane with the cube OA moving against
+    it) in two frames gives each texel the darkest of the frames: within one 16-bit step of the minimum of A baked
+    alone at each frame (Frames 1, the scene at that frame), each with the seeds of its pose in the two-frame bake
+    (FSS_AO_BAKE_SEED_OFFSET: pose p adds core.POSE_SEED x p). With FSS OptiX (FSS_AO_BAKE_TEST_BAKER=OPTIX) the
+    views' noise is the baker's own, so the differences are measured against Most Lit's, not one step."""
+    t0 = time.time()
+    build()
+    _animate('OA')
+    bpy.ops.wm.save_mainfile()
+    scene = bpy.context.scene
+    s = scene.fss_ao_bake
+    s.curvature, s.run_kind = False, 'REPLACE'
+    a = bpy.data.objects['A']
+    a.fss_ao_bake.poses = 2
+    a.fss_ao_bake.pose_combine = 'DARKEST'
+    assert [n for _k, n, _d, _i in ao_bake.object_pose_combine_items(a.fss_ao_bake, bpy.context)] == \
+        ['Default (Most Lit)', 'Most Lit', 'Average', 'Darkest']
+    tb.refresh()
+    item = store._state['items'][store._state['by_object']['A']]
+    frames = item['poses']
+    assert frames and len(frames) == 2 and item['pose_combine'] == 'DARKEST', (frames, item.get('pose_combine'))
+
+    def image():
+        m = core.load_master(str(FOLDER), store._state['by_object']['A'])
+        return m['image'].astype(np.int64), m['filled']
+    enqueue(['A'], 'AO', 'BAKE')
+    run_queue()
+    tb.refresh()
+    entry = _entry('A')[0]
+    assert entry['pose_combine'] == 'DARKEST' and entry['n_poses'] == 2, (entry.get('pose_combine'), entry['n_poses'])
+    dark, filled = image()
+    native_ = s.baker != 'CYCLES'
+    alone = []
+    keep = os.environ.get('FSS_AO_BAKE_SEED_OFFSET')
+    a.fss_ao_bake.poses = 1
+    try:
+        for p, f in enumerate(frames):
+            os.environ['FSS_AO_BAKE_SEED_OFFSET'] = str(core.POSE_SEED * p)
+            scene.frame_set(int(f))
+            enqueue(['A'], 'AO', 'BAKE')
+            run_queue()
+            tb.refresh()
+            img, fl = image()
+            assert np.array_equal(fl, filled), 'another layout'
+            alone.append(img)
+    finally:
+        if keep is None:
+            os.environ.pop('FSS_AO_BAKE_SEED_OFFSET', None)
+        else:
+            os.environ['FSS_AO_BAKE_SEED_OFFSET'] = keep
+        scene.frame_set(1)
+        a.fss_ao_bake.poses = 0
+    lo, hi = np.minimum(*alone), np.maximum(*alone)
+    m = filled
+    d = np.abs(dark - lo)[m]
+    apart = (hi - lo)[m]
+    clear = apart > 16384  # the frames a quarter apart: far beyond the noise of 16 samples
+    nearer_min = (d < np.abs(dark - hi)[m])[clear]
+    res = dict(baker=s.baker, frames=frames, texels=int(m.sum()), max_step=int(d.max()), over_1=int((d > 1).sum()),
+               frames_apart=int((apart > 0).sum()), frames_apart_max=int(apart.max()),
+               clear_apart=int(clear.sum()), clear_nearer_min=int(nearer_min.sum()))
+    RESULTS['fl6_darkest'] = res
+    print(f'  {res}')
+    if not native_:
+        assert res['over_1'] == 0 and res['frames_apart'] > 0, res
+    else:  # FSS OptiX: each view's own noise; where the frames are clearly apart the darkest is taken
+        assert res['clear_apart'] > 0 and res['clear_nearer_min'] >= 0.99 * res['clear_apart'], res
+    print(f'PASS: test_frames_darkest ({time.time() - t0:.1f} s; {res["baker"]}: frames {frames}, {res["texels"]} '
+          f'texels, the Darkest master within {res["max_step"]} 16-bit step(s) of the minimum of the frames baked '
+          f'alone; the frames apart on {res["frames_apart"]} texels, by up to {res["frames_apart_max"]} steps)')
+
+
 TESTS = [test_defaults, test_draw, test_mixed, test_shared_value, test_layer_tabs, test_default_grading,
-         test_per_object, test_shared_occluders]
+         test_per_object, test_shared_occluders, test_skip_curvature, test_occluder_list, test_lo_before_refresh,
+         test_undo_job, test_from_targets, test_frames_darkest]
 
 
 if __name__ == '__main__':

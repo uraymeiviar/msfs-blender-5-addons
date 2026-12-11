@@ -14,7 +14,7 @@ repository are in [../AGENTS.md](../AGENTS.md).
 | `tools.py` | **General** (tab FSS Tools) | Scene helpers: **Add Parent** (one empty above the selected siblings, at the active object; Manual / Suffix / Prefix / `@MERGE_` / `@NOMERGE_` / `@ZONE_` naming rules), **Origin to Bounding Box** (minimum-volume OBB orientation with 8 corners, 6 face centers and 12 edge centers), **Rename Meshes** (`MESH_<object>` or `MESH_SHARED_<first object>` for the selection and everything below it) |
 | `empty_bounds.py` | **Empty Bounds** (tab FSS Tools) | Draws the bounds of empties' subtrees (`All` / `Selected` / `Off`, `In Front`) and a clickable hierarchy text in the viewport |
 | `lod.py`, `lod_model.py`, `lod_rules.py` | **Object LOD**, **Viewport LOD**, **LOD Settings** (with **Hints** and **Export Settings**) | Auto size culling (objects and loose mesh pieces); Object LOD: Auto / Keep / Hidden from / Visible from marks of the selection with the **Visible in** row (the pending choice in `WindowManager.fss_lod_pending`, not saved, set by `fss.lod_pending`); Viewport LOD: the membership preview; LOD Settings: Refresh LOD Counts, the table of what MSFS does at the current view, the per-LOD vertex contributors, and the scene export settings |
-| `tags.py` | **Tags** | Generic object tags (`fss_tags`, semicolon-separated), per-row `[-]`/`[+]` assignment, selection by the tag name (filled when a selected object has the tag), and per-tag skip-merge, Keep, Non-AO-Occluder, Skip-AO-Bake (stored for a later bake), Invisible and Animated (marks read by the stray counts), Whole (the LOD export keeps all loose pieces), No Texture and No Export (`merge.py`'s `gather_tree_filter_tag_hook` drops the tagged objects with their subtrees from every export, and the merge leaves them out) toggles |
+| `tags.py` | **Tags** | Generic object tags (`fss_tags`, semicolon-separated), per-row `[-]`/`[+]` assignment, selection by the tag name (filled when a selected object has the tag), and per-tag skip-merge, Keep, Non-AO-Occluder and Non-Light-Occluder (read by the bake's occluders and light blockers), Skip-AO-Bake (the bake gives no AO, LO or GI: `ao_bake_store.channels_only`), Invisible (a mark read by the stray counts and the bake), Light Portal and Decal (read by the bake), Whole (the LOD export keeps all loose pieces), No Texture and No Export (`merge.py`'s `gather_tree_filter_tag_hook` drops the tagged objects with their subtrees from every export, and the merge leaves them out) toggles |
 | `merge.py` | **Zones & Merge Tree** | Export-time merge groups (`@MERGE_<name>` / `@NOMERGE_<name>`), New Merge Group, tree preview of zones (`@ZONE_<NAME>`), groups and `@NOMERGE_` nodes with Unzoned and nesting warnings, console details; the zone row edits the zone empty's own density mark (`uv_marks`); `nearest_zone()` finds an object's zone |
 | `materials.py` | **Materials** with **By Texture Need** | Read-only overview of every material (phase 1 of the material-management journal): Refresh fills `Scene.fss_materials` from the view layer (objects with faces using each material, hidden users, shared meshes, zones by `merge.nearest_zone`, world 3D area per zone, an area-based texture size estimate at the top of the density range, with visibility); the active material's Keep UVs checkbox (`Material.fss_uv_keep_uvs`, as in Packing; the only control that changes data), a kept material shows kept instead of the estimate; warnings never used and shared across zones; kind marks transparent (`msfs_alpha_mode` Blend) and emissive (`msfs_emissive_texture`), read with `getattr`; Select Objects (all zones or one, holders only for a material never used); Check All of Packing; By Texture Need compares the materials' estimates with their texture sizes, without materials never used, not rendered, or used only by No Texture objects |
 | `texture_sets.py` | **Texture Sets** (sub-panel of **Materials**) | Per used material its texture slots with role, channels and bit depth from the PNG header, warnings and **Check Data Depth** (material journal Session 33); the texture XML list of what the MSFS 2024 export writes (Sessions 34, 35): one row per texture file of the exported objects (enabled multi-exporter presets, else the visible objects) with its BitmapSlot (`BITMAP_SLOTS`, mirroring the exporter's `texture_lib/gltf_material.py`), a slot conflict warning, the six `image.msfs_flags` and the XML state in `Scene.msfs_fss_texture_folder`; **Write XMLs** (`fss.texture_xml_write`); Refresh reads never-read XMLs once (`texture_folder.read_xml_once`) |
@@ -228,12 +228,13 @@ read Default everywhere. Default is the scene's `fss_ao_bake` (Default Settings)
 resolved values under the scene properties' names, so the store and the runner read an object's values as they read
 the scene's. The per-object values older than the redesign (AO Occluders and their list, Frames, Frame Blending, LO
 Frames, Flatten LO, the Light Occluders, Shared Mesh Blending, Bake Copy) keep their own properties (`values.OLD`). A
-value that differs across the selection: `values.differs`, set for all by `fss.bake_value_to_selected`. The Custom
+value that differs across the selection: `values.differs`, set for all by `fss.bake_value_to_selected`; Occluders
+compares and copies its Scene as Occluders and Custom list with it (`values.LINKED`, Session 15 item 5). The Custom
 values (`<g>_value`, `albedo_alpha`) are the object's own, without Default.
 
 **Grades** (`store.refresh`, `regrade`): per master the AO's `grade` (`UP_TO_DATE`, `SURROUNDINGS`, `SHAPE`, `MESH`,
 `MISSING`) and `dn_grade`; `curv_grade` (its own layout: `MISSING`, `MESH`, `SHAPE`, `WIDTH`; `NEEDS_AO` only under
-the old rule); `lo_grades` (`SETTINGS`, `FLATTEN`, `WHITE` besides the mesh's); `channel_grades`; `normal_grade`;
+the old rule, which the panel no longer names); `lo_grades` (`SETTINGS`, `FLATTEN`, `WHITE` besides the mesh's); `channel_grades`; `normal_grade`;
 `lay_changed` per layer. `SHAPE` is bake decision 117 (the same triangles, `core.mesh_state`). Decision 59: a layer
 written from a source (`store.from_source`: its record's `baker` is `source`) is graded by its mesh and its layout
 alone, never by a bake setting. The panel maps the grades to its states (`ao_bake_panel.layer_state`, `STATE_NAMES`);
@@ -278,9 +279,12 @@ C++ DLL (`ao_bake_copy.py`, `lib/ao_copy/`, source `native/ao_copy/`, interface 
 a fold over 30 degrees the padding continues its own face; decision 118: every texel a face touches is filled, the
 covered centre first), Soften, Strength, the Edge Filter and the per-object rule (P47). Decision 60: each texture set's
 `fss_ao_apply.write` (Default: the scene's `apply_write`, Selected Objects Only): All Objects Sharing the Material passes
-no objects to `apply_steps`, so the whole set is written. The targets are the set's: `target` (AO, Roughness and Metal:
-Separate File or ORM Texture), `albedo_target`, `emis_target`, `normal_target`; Curvature, LO and GI are separate files
-only. A Shape Changed layer is copied and listed, a Mesh Changed one skipped in the queue (its texels kept), a missing
+no objects to `apply_steps`, so the whole set is written; its Default item names that value (`ao_bake.write_items`,
+decision 17). The targets are the set's, each Separate File or Texture Set (P-8a; the slot in the item's tooltip):
+`target` (AO, Roughness and Metal, one ORM texture), `albedo_target`, `emis_target`, `normal_target`; Curvature, LO and
+GI are separate files only. The Normal's Separate File has its own `normal_resolution` (P-8b; `migrate_normal_resolution`
+starts it at the AO's on load); `target`, the Output Folder and the Padding stay shared (P-8c), and the panel says with
+which layers under each such row (`ao_bake_panel.SHARED`). A Shape Changed layer is copied and listed, a Mesh Changed one skipped in the queue (its texels kept), a missing
 AO written white. Apply AO's Occlusion (`apply_occlusion`, light-occlusion journal decisions 38 and 39): the AO, or one
 of the Preview's two LO and AO mixes with the Preview's M Level, Contrast, Pivot and B, combined per texel in the DLL
 (`fss_ao_occlusion`); GI is not written into the occlusion. The occlusion's Dither (`fss_ao_apply.dither`,
@@ -292,7 +296,8 @@ each object's Read names (the second, `FSS_Bake` added beside an only one, or th
 metal in red, green, blue), Albedo, Emissive, LO (its component) or GI. **Blend** (`ao_bake_blend.py`): Bake Master's
 Blend of the AO and LO (the current frame as one view, mixed into the masters; refused for a Shape Changed master) and
 To Master's Blend with Master of every layer but the Normal (Most Lit, Darkest, Multiply, Average), each with one undo
-step per master in the bake folder's undo folder (`fss.ao_blend_undo`, on the selected objects). **Preview**
+step per master in the bake folder's undo folder (`fss.ao_blend_undo` on a finished blend job's entry: that job's
+objects, whatever is selected; without `job`, the selected objects). **Preview**
 (`ao_bake_preview.py`, `ao_bake_preview_files.py`): a layer copied as Apply would write it into preview images shown by
 the materials' nodes, stored copies updated for changed objects only.
 
@@ -300,7 +305,8 @@ the materials' nodes, stored copies updated for changed objects only.
 shows (`ao_bake_store.shown`: the collections' exclude and hide flags, the object's `hide_viewport` and `hide_get`),
 not `visible_get`, which follows the local view of the 3D view an operator runs in. A bake started in local view thus
 takes the same objects as one started outside it. Tags (`store.bake_exclusion`, `is_occluder`, `is_lo_blocker`):
-Skip-AO-Bake gives a master of the material channels only (`channels_only`, decision 110); No Texture, Invisible,
+Skip-AO-Bake gives a master without AO, LO or GI (`channels_only`, decision 110), its curvature as any master's
+(bake panel decision 25: `bake_choice`, `_plan_to_master`, From Master and the Preview); No Texture, Invisible,
 Light Portal and Decal give none; No Export changes nothing in the bake.
 
 **Required libraries:** `fss_ao_copy.dll` and libjxl (`lib/jxl/`); without them the panel says why and its operators
@@ -366,7 +372,10 @@ leave them out):
   master stale. The runner (`setup_copies`) makes one view per copy and pose: the target placed at the copy (relative
   to the first copy, whose world positions it has), with only that copy's occluders rendered (each occluder built
   once, shared between copies' lists; other copies of the same mesh occlude like any object). Per tile, a copy's
-  poses are averaged, then the copies are combined per pixel: their average, the lightest (Most Lit) or the darkest.
+  poses are combined (averaged, Most Lit or Darkest, Frame Blending), then the copies are combined per pixel: their
+  average, the lightest (Most Lit) or the darkest. FSS OptiX takes Darkest frames as copies of their own combined
+  Darkest (`ao_bake_runner.frames_native`); a shared mesh with a copy's frames Darkest and its copies combined
+  otherwise bakes with Cycles.
   Each view has its own seed. Cost: one bake per copy and pose.
 - **Soften Sharp Edges** (decision 46; scene setting, off by default, Width 0.3 mm): Apply treats convex sharp edges
   as slightly rounded. `ao_bake_core.soften_context` finds, once per master, the welded edges whose faces differ by

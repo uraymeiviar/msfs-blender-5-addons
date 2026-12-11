@@ -897,7 +897,9 @@ AO_OPERATORS = {'ao_bake_refresh', 'ao_run', 'ao_object_step', 'ao_bake_start', 
                 'ao_bake_detect', 'ao_bake_tree_fold', 'ao_bake_tree_select', 'ao_bake_tree_highlight',
                 'ao_bake_tree_select_all', 'ao_bake_tree_highlight_all', 'ao_bake_tree_toggle',
                 'ao_bake_custom_occluders', 'ao_apply', 'ao_fetch_vertex_color',
-                'ao_preview', 'ao_preview_update'}  # all but the two Cancels and Preview Off
+                'ao_preview', 'ao_preview_update',
+                'ao_blend_undo'}  # all but the two Cancels and Preview Off (bake panel hand-off 8: Undo Blend's poll
+# no longer reads the selection's undo records, its queue entry is greyed instead, so its poll follows availability)
 
 
 def _drawn():

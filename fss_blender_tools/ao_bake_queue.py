@@ -1015,7 +1015,9 @@ class FSS_PT_AOQueue(bpy.types.Panel):
             for line in job['lines'][-4:] if job['state'] in (FAILED, CANCELLED, DONE) else ():
                 box.label(text=line, icon='INFO' if job['state'] == DONE else 'ERROR')
             if job['state'] == DONE and job['kind'] == BAKE and (job['blend'] or job.get('to_blend')):  # decision 29
-                box.operator('fss.ao_blend_undo', icon='LOOP_BACK')
+                row = box.row()  # hand-off 8: this job's objects' last blend, whatever is selected
+                row.enabled = bool(ao_bake.blend_undo_stems(context, ao_bake.job_undo_objects(job['id']) or []))
+                row.operator('fss.ao_blend_undo', icon='LOOP_BACK').job = job['id']
             if job['open']:
                 col = box.column(align=True)
                 for r in job['objects']:

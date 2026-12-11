@@ -43,7 +43,9 @@ decision 35); then the scene goes back to the current frame. Each tile is baked 
 the target and its bake pieces are placed by the pose's matrix, the posed occluders of the other poses are hidden from
 rendering, and the pose's red channel is summed per pixel in the tile's own buffers (float64 and a count, 12 bytes
 per tile pixel); the mean is quantized once. With Pose Combine Most Lit (decision 116, the default) each pixel keeps
-its lightest pose instead, and every pose gets all the samples (FSS OptiX: the views carry VIEW_POSES_MOST_LIT). So
+its lightest pose instead, and every pose gets all the samples (FSS OptiX: the views carry VIEW_POSES_MOST_LIT); with
+Darkest (bake panel decision 18) its darkest, every pose with all the samples (FSS OptiX: each pose a copy of its own,
+the copies combined Darkest; a shared mesh's copies combined otherwise bake with Cycles, frames_native). So
 memory does not grow with N; time grows N times (the Cycles bakes).
 Pose p's seeds add core.POSE_SEED x p (pose 0 keeps the one-pose seeds). A mover whose evaluated mesh deforms between
 poses is baked in the current frame only, said in the log and the report.
@@ -559,6 +561,7 @@ def setup_copies(item, first, dg, shift, coll, temps, poses):
             vis.append(static[oc.name].name)
         got = None
         most_lit = c.get('pose_combine') == 'LIGHTEST'  # decision 116: this copy's poses
+        darkest = c.get('pose_combine') == 'DARKEST'  # bake panel decision 18
         if c.get('poses'):
             ref_co = core.evaluated_triangles(o, dg)['co']
             got = pose_setup(o, c['poses'], ref_co, shift, posed_occ)
@@ -570,7 +573,7 @@ def setup_copies(item, first, dg, shift, coll, temps, poses):
                 temps.append(t)
                 vis.append(t.name)
             views.append(dict(mat=Matrix(X.tolist()), vis=set(vis), copy=ci, name=o.name, cpose=1, cposes=1,
-                              most_lit=False))
+                              most_lit=False, darkest=False))
         else:
             mats, meshes = got
             for p, mes in enumerate(meshes):
@@ -578,21 +581,35 @@ def setup_copies(item, first, dg, shift, coll, temps, poses):
                 temps.extend(objs)
                 M = np.array(mats[p], dtype=np.float64) @ X
                 views.append(dict(mat=Matrix(M.tolist()), vis=set(vis) | {t.name for t in objs}, copy=ci, name=o.name,
-                                  cpose=p + 1, cposes=len(meshes), most_lit=most_lit and len(meshes) > 1))
+                                  cpose=p + 1, cposes=len(meshes), most_lit=most_lit and len(meshes) > 1,
+                                  darkest=darkest and len(meshes) > 1))
     order = {c: k + 1 for k, c in enumerate(dict.fromkeys(v['copy'] for v in views))}
     combine = item.get('combine') or 'AVERAGE'
     for v in views:
         v['n'] = order[v['copy']]
         # decision 49: samples in proportion to the view's weight in the result: the average of copies weighs each
         # view 1 / (copies x its copy's poses); lightest and darkest keep each copy whole, split over its poses only;
-        # decision 116: Most Lit poses keep every pose whole
-        share = (1 if v['most_lit'] else v['cposes']) * (len(order) if combine in ('AVERAGE', 'ONE') else 1)
+        # decision 116: Most Lit poses keep every pose whole (bake panel decision 18: Darkest too)
+        share = ((1 if v['most_lit'] or v['darkest'] else v['cposes'])
+                 * (len(order) if combine in ('AVERAGE', 'ONE') else 1))
         v['samples'] = core.view_samples(SET['samples'], share, SPLIT)
     poses['n_copies'] = len(order)
     poses['views'] = views
     poses['occ_all'] = [t for t in temps if t.name.startswith('FSS_AO_OCC')]
     poses['combine'] = combine
     return len(views), notes
+
+
+def frames_native(item):
+    """Bake panel decision 18: whether FSS OptiX can combine the master's frames. It combines a copy's frames by their
+    mean or their lightest (VIEW_POSES_MOST_LIT), and the copies by their mean, lightest or darkest; Darkest frames
+    go to it as copies of their own, combined Darkest (native_scene). That is exact for an object alone and for a
+    shared mesh whose copies are combined Darkest or One Instance; a shared mesh with a copy's frames Darkest and the
+    copies combined otherwise bakes with Cycles."""
+    copies = item.get('copies')
+    if not copies or not any(c.get('poses') and c.get('pose_combine') == 'DARKEST' for c in copies):
+        return True
+    return (item.get('combine') or 'AVERAGE') in ('DARKEST', 'ONE')
 
 
 def native_scene(item, obj, dg, shift, frames, ref_co, samples):
@@ -667,23 +684,28 @@ def native_scene(item, obj, dg, shift, frames, ref_co, samples):
                 vis.append(static[oc.name])
             got = None
             most_lit = c.get('pose_combine') == 'LIGHTEST'  # decision 116
+            darkest = c.get('pose_combine') == 'DARKEST'  # bake panel decision 18 (frames_native: as copies)
             if c.get('poses'):
                 got = poses_of(o, c['poses'], core.evaluated_triangles(o, dg)['co'], posed)
                 if got is None:
                     notes.append(f"{o.name}: its mesh deforms between poses: baked in the current frame")
             if got is None:
                 views.append(dict(transform=X, copy=ci, occluders=vis + [add(oc, skip) for oc, skip in posed],
-                                  cposes=1, most_lit=False))
+                                  cposes=1, most_lit=False, darkest=False))
             else:
-                for M, idx in got:
-                    views.append(dict(transform=M @ X, copy=ci, occluders=vis + idx, cposes=len(got),
-                                      most_lit=most_lit and len(got) > 1))
+                for p, (M, idx) in enumerate(got):
+                    # bake panel decision 18: Darkest's poses each a copy of its own (frames_native)
+                    views.append(dict(transform=M @ X, copy=(ci, p) if darkest else ci, occluders=vis + idx,
+                                      cposes=len(got), most_lit=most_lit and len(got) > 1,
+                                      darkest=darkest and len(got) > 1))
         order = {c: k for k, c in enumerate(dict.fromkeys(v['copy'] for v in views))}
         for v in views:
             v['copy'] = order[v['copy']]
-            share = ((1 if v['most_lit'] else v['cposes'])  # decisions 49 and 116
+            share = ((1 if v['most_lit'] or v['darkest'] else v['cposes'])  # decisions 49 and 116; 18 (Darkest)
                      * (len(order) if combine in ('AVERAGE', 'ONE') else 1))
             v['samples'] = core.view_samples(samples, share, SPLIT)
+        if any(v['darkest'] for v in views):
+            combine = 'DARKEST'  # frames_native allowed it: every copy's poses and the copies the darkest
         pose_note = '; '.join(notes)
         lines.append(f"    {len(item['copies'])} copies ({combine.lower()}), {len(views)} views")
     else:
@@ -702,9 +724,14 @@ def native_scene(item, obj, dg, shift, frames, ref_co, samples):
             frames = None
             static += [add(o, skip) for o, skip in posed]
         if got:
-            lit = (item.get('pose_combine') or 'AVERAGE') == 'LIGHTEST' and len(got) > 1  # decision 116
-            vs = int(samples) if lit else core.view_samples(samples, len(got), SPLIT)
-            views = [dict(transform=M, copy=0, samples=vs, occluders=static + idx, most_lit=lit) for M, idx in got]
+            pc = item.get('pose_combine') or 'AVERAGE'
+            lit = pc == 'LIGHTEST' and len(got) > 1  # decision 116
+            dark = pc == 'DARKEST' and len(got) > 1  # bake panel decision 18: each pose a copy, combined Darkest
+            vs = int(samples) if lit or dark else core.view_samples(samples, len(got), SPLIT)
+            views = [dict(transform=M, copy=p if dark else 0, samples=vs, occluders=static + idx, most_lit=lit)
+                     for p, (M, idx) in enumerate(got)]
+            if dark:
+                combine = 'DARKEST'
             lines.append(f"    {len(frames)} poses at frames {', '.join(f'{f:g}' for f in frames)}"
                          + (f'; {len(posed)} occluder(s) posed with it' if posed else ''))
         else:
@@ -738,6 +765,10 @@ def bake_item(item, coll):
     if obj is None or obj.type != 'MESH':
         return dict(status='skipped', reason='object not in the baked file')
     bk = NATIVE['baker']  # FSS OptiX, or None: Cycles
+    if bk is not None and not frames_native(item):  # bake panel decision 18
+        bk = None
+        log(f"  {item['name']}: Darkest frames of copies combined {item.get('combine') or 'AVERAGE'}: baked with "
+            f"Cycles")
     samples = OPTIX_SAMPLES if bk is not None else int(SET['samples'])
     nat = None
     dist = float(item.get('ao_distance', SET['ao_distance']))  # decision 51: Auto Distance gives small objects less
@@ -874,7 +905,9 @@ def bake_item(item, coll):
         x0, y0, w, h = rect
         npose = len(poses['mats'])
         lit = pose_combine == 'LIGHTEST'
-        spv = int(SET['samples']) if lit else core.view_samples(SET['samples'], npose, SPLIT)  # decisions 49, 116
+        dark = pose_combine == 'DARKEST'  # bake panel decision 18
+        spv = (int(SET['samples']) if lit or dark  # decisions 49, 116; 18
+               else core.view_samples(SET['samples'], npose, SPLIT))
         csum, ccnt = np.zeros((h, w), np.float64), np.zeros((h, w), np.int32)
         ssum, scnt = np.zeros((h, w), np.float64), np.zeros((h, w), np.int32)
         for p in range(npose):
@@ -886,8 +919,8 @@ def bake_item(item, coll):
             for X, s_, c_ in ((A, csum, ccnt), (B, ssum, scnt)):
                 if X is not None:
                     ok = X >= 0
-                    if lit:  # decision 116: the lightest pose kept (a count of 1)
-                        s_[ok] = np.where(c_[ok] > 0, np.maximum(s_[ok], X[ok]), X[ok])
+                    if lit or dark:  # decision 116: the lightest pose kept (a count of 1); 18: the darkest
+                        s_[ok] = np.where(c_[ok] > 0, (np.maximum if lit else np.minimum)(s_[ok], X[ok]), X[ok])
                         c_[ok] = 1
                     else:
                         s_[ok] += X[ok]
@@ -941,12 +974,12 @@ def bake_item(item, coll):
             set_view(v)
             A, B = bake_both(pcs, img, px, [core.tile_seed(core.pose_seed(sd + SEED_OFFSET, v), i, n)
                                             for sd in core.SEEDS[:2]], views[v]['mat'], views[v]['samples'])
-            lit = views[v]['most_lit']
+            lit, dark = views[v]['most_lit'], views[v].get('darkest')
             for X, s_, c_ in ((A, csum, ccnt), (B, ssum, scnt)):
                 if X is not None:
                     ok = X >= 0
-                    if lit:  # decision 116: the lightest pose kept (a count of 1)
-                        s_[ok] = np.where(c_[ok] > 0, np.maximum(s_[ok], X[ok]), X[ok])
+                    if lit or dark:  # decision 116: the lightest pose kept (a count of 1); 18: the darkest
+                        s_[ok] = np.where(c_[ok] > 0, (np.maximum if lit else np.minimum)(s_[ok], X[ok]), X[ok])
                         c_[ok] = 1
                     else:
                         s_[ok] += X[ok]
@@ -1218,7 +1251,7 @@ def bake_item(item, coll):
     else:
         n_poses = len(poses['views']) if poses['views'] else (len(frames) if frames else 1)
         view_samples = sorted({v['samples'] for v in poses['views']}) if poses['views'] else (
-            [int(SET['samples']) if pose_combine == 'LIGHTEST'  # decision 116
+            [int(SET['samples']) if pose_combine in ('LIGHTEST', 'DARKEST')  # decision 116; 18
              else core.view_samples(SET['samples'], len(frames), SPLIT)] if frames else [int(SET['samples'])])
         baker = dict(name='Cycles', version=bpy.app.version_string, device=SET['device'],
                      why=NATIVE['why'] or None)

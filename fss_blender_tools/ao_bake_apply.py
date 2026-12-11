@@ -1554,7 +1554,7 @@ def outdated_layers(context, materials, objects=None):
             entry = masters.get(stem)
             got = []
             for g in kinds:
-                if g in ('ao', 'curv') and row.get('channels_only'):
+                if row.get('channels_only') and (g == 'ao' or (g == 'curv' and not core.LAYER_LAYOUTS)):
                     continue
                 aid, rec = core.layer_source(folder, stem, entry, g)
                 if rec is None:
@@ -1584,9 +1584,11 @@ def apply_steps(context, materials, objects=None, outdated='APPLY', faces=None, 
     reports = []
     n = len(materials)
     kinds = apply_kinds(context.scene)
-    # decision 110: a set of Skip-AO-Bake objects only (decision 112) takes the material channels alone
+    # decision 110: a set of Skip-AO-Bake objects only (decision 112) takes the material channels alone, and (bake
+    # panel decision 25) its curvature
+    no_ao = ('ao', 'lo', 'gi') if core.LAYER_LAYOUTS else ('ao', 'curv', 'lo', 'gi')
     jobs = [(m, k) for m in materials for k in kinds
-            if not (k in ('ao', 'curv', 'lo', 'gi') and (store._state['sets'].get(m.name) or {}).get('channels_only'))]
+            if not (k in no_ao and (store._state['sets'].get(m.name) or {}).get('channels_only'))]
     n = len(jobs)
     ctx_cache = {}  # decision 82: a master's copy_context once for a texture set's channels
     for i, (material, kind) in enumerate(jobs):

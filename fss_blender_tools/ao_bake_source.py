@@ -18,8 +18,9 @@ the pixel's barycentric weights (the skirt's: through its corners' weights of th
 bilinearly at that UV (texel centres at (i + 0.5) / size, repeated outside 0..1). A texture's values go into the master
 as they are stored (an sRGB albedo stays sRGB-encoded, as the master keeps it); a vertex colour's linear values are
 sRGB-encoded for Albedo and Emissive, as the bake from the vertex colour does. The composition (the gutter's fill and
-the map) is the bake's (ao_bake_core.bake_paged_multi). LO and GI go into the LO layout (ao_bake_lo.lo_layout), the
-others into the master's layout (the runner's layout_for).
+the map) is the bake's (ao_bake_core.bake_paged_multi). Each layer goes into its own layout (bake panel decision
+62): LO and GI into theirs (ao_bake_lo.lo_layout), every other layer into its own (the runner's layout_for with the
+layer's group), kept or built at that layer's density and method; no layer needs another layer's master.
 
 The material channels' Material, Vertex Color and Custom sources and the AO's vertex colour stay the runner's
 (channel_item, with the blend methods of decision 19 added there); this module writes the rest.

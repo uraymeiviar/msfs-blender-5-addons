@@ -427,7 +427,8 @@ def test_from_master():
     a.normal_target = 'FILE'
     a.write = 'ALL'
     size = 256
-    a.resolution = str(size)
+    a.resolution = '512'  # bake panel P-8b (hand-off 8): the AO's Resolution no longer sizes the normal's file
+    a.normal_resolution = str(size)  # the Normal's own
     path = Path(apply_mod.output_folder(bpy.context.scene)) / f'{apply_mod.safe_name(mat)}.normal.png'
     out = {}
     for space in ('TANGENT', 'OBJECT'):
@@ -471,7 +472,9 @@ def test_from_master():
             out[f'{space} {name}'] = r
             assert r['over'] == 0, (space, name, r)
     RESULTS['from_master'] = out
-    print(f'PASS: test_from_master ({time.time() - t0:.1f} s; max off in 1/255 '
+    RESULTS['normal_resolution'] = f"AO {a.resolution}, Normal {a.normal_resolution}: the file {size} x {size}"
+    print(f'PASS: test_from_master ({time.time() - t0:.1f} s; the file at the Normal\'s own Resolution {size} with '
+          f'the AO\'s {a.resolution}; max off in 1/255 '
           + ', '.join(f"{k} {v['max']} on {v['compared']} of {v['texels']}" for k, v in out.items()) + ')')
 
 

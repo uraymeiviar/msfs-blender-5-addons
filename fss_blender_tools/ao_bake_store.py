@@ -521,8 +521,8 @@ def lo_recorded(entry):
 
 
 def pose_combine(obj, scene):
-    """Decision 116: how the object's poses are combined, 'LIGHTEST' (Most Lit) or 'AVERAGE': its override, else the
-    scene's Pose Combine."""
+    """Decision 116: how the object's poses are combined, 'LIGHTEST' (Most Lit), 'AVERAGE' or (bake panel decision
+    18) 'DARKEST': its override, else the scene's Frame Blending."""
     mode = getattr(getattr(obj, 'fss_ao_bake', None), 'pose_combine', 'DEFAULT') or 'DEFAULT'
     return scene.fss_ao_bake.pose_combine if mode == 'DEFAULT' else mode
 
@@ -1660,8 +1660,9 @@ def refresh(context, relink=True, instances=None, blend_copies=None):
         if frames:
             key['poses'] = frames
             key['posed'] = posed
-            if pose_combine(obj, scene) == 'LIGHTEST':  # decision 116: a key only for Most Lit, so Average's stay
-                key['pose_combine'] = 'LIGHTEST'
+            pc = pose_combine(obj, scene)
+            if pc in ('LIGHTEST', 'DARKEST'):  # decision 116 (bake panel decision 18: Darkest): a key only for
+                key['pose_combine'] = pc  # Most Lit and Darkest, so Average's stay
             elif split:  # decision 49: the poses share the samples
                 key['samples_per_view'] = core.view_samples(samples, len(frames), True)
         return mode, occ, frames, pose_note, posed, key, against, rng
@@ -2051,7 +2052,9 @@ def dn_counts():
 def curv_counts():
     c = {g: 0 for g in CURV_GRADES}
     for item in _state['items'].values():
-        if not item.get('channels_only'):  # decision 110
+        # decision 110; bake panel decision 25: a master of the material channels alone has a curvature of its own
+        # layout (under the rule before decision 62 it needed the AO's layout: none)
+        if core.LAYER_LAYOUTS or not item.get('channels_only'):
             c[item.get('cm_grade', 'MISSING')] += 1
     return c
 
@@ -2065,11 +2068,14 @@ def bake_choice(stems, want_ao, want_cm, selected, denoise=None):
     curvature is written first, CM ticked or not. Bake panel decision 62 (hand-off 7): the curvature is a layer of its
     own, in its own layout: baked when ticked and not up to date (Selected: when ticked), never because the AO is or
     because it guides the denoise (the denoise uses an up-to-date curvature when there is one), never waiting for an
-    AO master."""
+    AO master. Bake panel decision 25 (hand-off 8): a master of the material channels alone (a Skip-AO-Bake object,
+    decision 110) has no AO and no denoise, but its curvature as any master's (in its own layout)."""
     what, needs_ao = {}, []
     for stem in stems:
         it = _state['items'][stem]
-        if it.get('channels_only'):  # decision 110: no AO, curvature or denoise
+        if it.get('channels_only'):  # decision 110: no AO or denoise; decision 25: its curvature
+            if core.LAYER_LAYOUTS and want_cm and (selected or it.get('cm_grade') != 'UP_TO_DATE'):
+                what[stem] = (False, True, False)
             continue
         ao = want_ao and (selected or it['grade'] != 'UP_TO_DATE')
         dn = want_ao and not ao and it.get('dn_grade') == 'STALE'
