@@ -102,6 +102,14 @@ def _get_curv_resolution(self):
     return _res_get(self, 'curv_resolution')
 
 
+def _get_normal_resolution(self):
+    return _res_get(self, 'normal_resolution')
+
+
+def _set_normal_resolution(self, value):
+    self['normal_resolution'] = value
+
+
 def _set_curv_resolution(self, value):
     self['curv_resolution'] = value
 
@@ -290,6 +298,18 @@ WRITE_ITEMS = [
     ('SELECTED', 'Selected Objects Only', "Writes the texels of the selected objects (where they lie over another "
      "object of the texture set, the one Apply puts on top) and their padding; every other texel stays", 1),
     ('ALL', 'All Objects Sharing the Material', "Writes every object of the texture set", 2)]
+_write_items = []  # Blender keeps no reference to a dynamic enum's strings: kept here
+
+
+def write_items(self, context):
+    """Decision 60's Write of a texture set; Default first, naming Default Settings' Write (decision 17's form,
+    "Default (Selected Objects Only)"). The numbers are the static list's, so stored values keep their meaning."""
+    scene = getattr(context, 'scene', None) if context is not None else None
+    s = getattr(scene if scene is not None else bpy.context.scene, 'fss_ao_bake', None)
+    names = {k: n for k, n, _d, _i in WRITE_ITEMS}
+    name = names.get(getattr(s, 'apply_write', 'SELECTED'), names['SELECTED'])
+    _write_items[:] = [('DEFAULT', f'Default ({name})', "Default Settings' Write", 0)] + WRITE_ITEMS
+    return _write_items
 COMPONENT_ITEMS = [('R', 'Red', 'The red component'), ('G', 'Green', 'The green component'),
                    ('B', 'Blue', 'The blue component'), ('A', 'Alpha', 'The alpha (a file without one: 1)')]
 
@@ -675,8 +695,9 @@ class FSS_AOBakeSettings(bpy.types.PropertyGroup):
                                                "processors uses them all")
     padding: bpy.props.IntProperty(name="Padding", default=8, min=0, max=64, subtype='PIXEL',
                                    update=preview.on_copy_setting,
-                                   description="Pixels written around each island by Apply, in the AO, the "
-                                   "roughness and the metal")
+                                   description="Pixels written around each island by From Master, in the AO, the "
+                                   "roughness and the metal, and in the LO and GI files: one value shared by AO, "
+                                   "Roughness, Metal, LO and GI")
     curv_padding: bpy.props.IntProperty(name="Padding", default=8, min=0, max=64, subtype='PIXEL',
                                         update=preview.on_copy_setting,
                                         description="Pixels written around each island by Apply, in the curvature "
@@ -714,7 +735,9 @@ class FSS_AOBakeSettings(bpy.types.PropertyGroup):
         "0.0 none (white). Every value moves toward white by the same share; the masters are not changed, so a new "
         "value needs only Apply")
     output_folder: bpy.props.StringProperty(name="Output Folder", default='', subtype='DIR_PATH',
-                                            description="Where Apply writes separate AO files. Empty: a folder "
+                                            description="Where From Master writes the separate files of AO, "
+                                            "Roughness, Metal, LO, GI and Normal (one folder shared by them; Albedo, "
+                                            "Emissive and Curvature have their own, empty: this one). Empty: a folder "
                                             "<blend name>_ao beside the .blend")
     curv_output_folder: bpy.props.StringProperty(
         name="Output Folder", subtype='DIR_PATH', get=_get_curv_folder, set=_set_curv_folder,
@@ -1290,26 +1313,27 @@ def _set_file_name(self, value):
 class FSS_AOApplySettings(bpy.types.PropertyGroup):
     use: bpy.props.BoolProperty(name="Apply", default=True,
                                 description="From Master writes this texture set (unticked: it is left as it is)")
-    write: bpy.props.EnumProperty(name="Write", default='DEFAULT', items=[  # decision 60
-        ('DEFAULT', 'Default', "As Default Settings' Write (Selected Objects Only unless changed)", 0)] + WRITE_ITEMS,
-        description="What From Master writes into this texture set")
+    write: bpy.props.EnumProperty(name="Write", default=0, items=write_items,  # decision 60; decision 17's Default
+                                  description="What From Master writes into this texture set")
     normal_target: bpy.props.EnumProperty(name="Target", default='FILE', items=[  # bake panel hand-off 6
-        ('FILE', 'Separate File', "<material>.normal.png in the Output Folder, 16-bit RGB"),
-        ('SLOT', 'Texture Set', "The texture in the material's Normal slot, in place, at its own size and bit depth; "
-         "alpha stays")], description="Where From Master writes the normal")
+        ('FILE', 'Separate File', "<material>.normal.png in the Output Folder, 16-bit RGB, at the Normal's own "
+         "Resolution"),
+        ('SLOT', 'Texture Set', "The texture set's Normal texture (the material's Normal slot), in place, at its own "
+         "size and bit depth; alpha stays")], description="Where From Master writes the normal")
     normal_space: bpy.props.EnumProperty(name="Space", items=NORMAL_SPACES, default='TANGENT',
                                          description="The space From Master writes the normal in: tangent space of "
                                          "the texture set's UV map (DirectX, the MSFS kind) or object space")
-    target: bpy.props.EnumProperty(name="Target", default='FILE', items=[
+    target: bpy.props.EnumProperty(name="Target", default='FILE', items=[  # bake panel P-8a: one word per target
         ('FILE', 'Separate File', 'A file of its own in the output folder (Roughness and Metal: '
          '<material>.roughness.png and <material>.metal.png beside it)'),
-        ('ORM', 'ORM Texture', "The texture in the material's ORM slot: the AO into its red, Roughness into its "
-         "green, Metal into its blue; the channels not applied stay")],
-        description="Where Apply writes the AO, the roughness and the metal")
+        ('ORM', 'Texture Set', "The texture set's ORM texture (the material's ORM slot), in place: the AO into its "
+         "red, Roughness into its green, Metal into its blue; the channels not written stay")],
+        description="Where From Master writes the AO, the roughness and the metal. Shared by AO, Roughness and Metal: "
+        "one ORM texture per texture set, so a change in one of their tabs changes the other two")
     albedo_target: bpy.props.EnumProperty(name="Target", default='FILE', items=[  # decision 96
         ('FILE', 'Separate File', 'A file of its own in its output folder'),
-        ('SLOT', 'Base Color Texture', "The texture in the material's base colour slot, in place: its red, green "
-         "and blue, and its alpha with Alpha on")], description="Where Apply writes the albedo")
+        ('SLOT', 'Texture Set', "The texture set's Base Color texture (the material's base colour slot), in place: "
+         "its red, green and blue, and its alpha with Alpha on")], description="Where From Master writes the albedo")
     albedo_alpha: bpy.props.BoolProperty(  # decision 111
         name="Alpha", default=False,
         description="This texture set's albedo has an alpha channel: Apply writes the albedo's alpha (a Custom "
@@ -1317,8 +1341,8 @@ class FSS_AOApplySettings(bpy.types.PropertyGroup):
         "alpha of an existing texture stays")
     emis_target: bpy.props.EnumProperty(name="Target", default='FILE', items=[  # decision 96
         ('FILE', 'Separate File', 'A file of its own in its output folder'),
-        ('SLOT', 'Emissive Texture', "The texture in the material's emissive slot, in place: its red, green and "
-         "blue; alpha stays")], description="Where Apply writes the emissive")
+        ('SLOT', 'Texture Set', "The texture set's Emissive texture (the material's emissive slot), in place: its "
+         "red, green and blue; alpha stays")], description="Where From Master writes the emissive")
     albedo_file_name: bpy.props.StringProperty(name="File", get=_get_albedo_file_name, set=_set_albedo_file_name,
                                                description="The albedo file's name in its output folder; cleared, "
                                                "it goes back to <material>_ALBD_RGB16.png, or _ALBD_RGBA16.png "
@@ -1337,7 +1361,12 @@ class FSS_AOApplySettings(bpy.types.PropertyGroup):
                                         "<material>_COMP_RGB16.png")
     resolution: bpy.props.EnumProperty(name="Resolution", items=resolution_items, get=_get_resolution,
                                        set=_set_resolution, description="A new AO file's size (an existing file "
-                                       "keeps its own)")
+                                       "keeps its own); the roughness and metal files beside it take the AO file's")
+    # bake panel P-8b (hand-off 8): the Normal's Separate File its own size (decision 62), at the AO's until set
+    # (migrate_normal_resolution copies a file's stored AO value once)
+    normal_resolution: bpy.props.EnumProperty(name="Resolution", items=resolution_items, get=_get_normal_resolution,
+                                              set=_set_normal_resolution, description="A new normal file's size (an "
+                                              "existing file keeps its own)")
     curv_file_name: bpy.props.StringProperty(name="File", get=_get_curv_file_name, set=_set_curv_file_name,
                                              description="The curvature file's name in its output folder; cleared, "
                                              "it goes back to <material>_curvature.png")
@@ -3676,10 +3705,10 @@ def _target_block(layout, title):
     return ind.column(align=True)
 
 
-def draw_ao_target_advanced(col, context, s, a, material):
+def draw_ao_target_advanced(col, context, s, a, material, shared=None):
     """Decision 115: the AO target's rows under Advanced (bake-panel redesign: the Ambient Occlusion panel's From
     Master): the ORM texture or the new file's size, its channels, green and blue, the padding, Soften Sharp Edges,
-    Strength, Edge Filter."""
+    Strength, Edge Filter. shared(layout, prop): the line under a row shared with other layers (P-8c)."""
     orm = apply_mod.orm_image(material)
     if a.target == 'ORM':
         if orm is not None:
@@ -3706,6 +3735,8 @@ def draw_ao_target_advanced(col, context, s, a, material):
                     col.label(text="Another size: roughness and metallic are resampled", icon='ERROR')
                     col.prop(a, 'sampling')
     col.prop(s, 'padding')  # the scene's, shown where it is used
+    if shared is not None:
+        shared(col, 'padding')
     row = col.row(align=True)
     row.prop(s, 'soften_edges')
     cell = row.row(align=True)
@@ -3779,6 +3810,25 @@ def _drop_flatten_auto():
     return moved
 
 
+def migrate_normal_resolution():
+    """Bake panel P-8b (hand-off 8): the Normal's Separate File has its own Resolution per texture set, starting at
+    the AO file's: a material whose AO Resolution is stored and whose Normal Resolution is not gets the AO's value,
+    as stored (no update callback). Returns the materials' names."""
+    moved = []
+    for mat in bpy.data.materials:
+        if mat.library is not None:
+            continue
+        try:
+            grp = mat.bl_system_properties_get().get('fss_ao_apply')
+        except (AttributeError, TypeError):
+            continue
+        if grp is None or 'resolution' not in grp.keys() or 'normal_resolution' in grp.keys():
+            continue
+        grp['normal_resolution'] = grp['resolution']
+        moved.append(mat.name)
+    return moved
+
+
 def migrate_layouts():
     """Bake panel decision 62, P-7a: a file saved before every layer had its own layout: General's master layout
     settings (and a mesh's own) copied into every layer's (AO, Curvature, LO and GI, the channels; the Normal kept its
@@ -3841,6 +3891,12 @@ def _on_load_post(*_args):
             print(f'FSS Bake: the master layout settings copied into every layer ({n_sc} scene(s), {n_me} mesh(es))')
     except (AttributeError, KeyError, RuntimeError, TypeError, ValueError) as exc:
         print(f'FSS Bake: the master layout settings could not be copied into the layers ({exc})')
+    try:
+        moved = migrate_normal_resolution()  # bake panel P-8b
+        if moved:
+            print(f"FSS Bake: the Normal's Resolution set to the AO's in {len(moved)} texture set(s)")
+    except (AttributeError, KeyError, RuntimeError, TypeError) as exc:
+        print(f"FSS Bake: the Normal's Resolution could not be set to the AO's ({exc})")
     try:
         moved = _drop_flatten_auto()
         if moved:

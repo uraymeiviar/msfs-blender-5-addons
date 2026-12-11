@@ -84,7 +84,8 @@ class NormalTarget:
                     vals = np.repeat(vals[:, :, :1], 3, axis=2)
                 vals = vals[:, :, :3]
             else:
-                res = settings.resolution
+                # bake panel P-8b: the Normal's own Resolution (a script's settings without it: the AO's)
+                res = getattr(settings, 'normal_resolution', None) or settings.resolution
                 if res == 'ORM':
                     size = apply_mod.orm_size(material)
                     W, H = size if size is not None else (store.texture_size(material),) * 2

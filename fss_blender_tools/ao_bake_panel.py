@@ -1178,6 +1178,7 @@ def draw_lo_from(layout, context, obj, sel):
     draw_write(layout, context, a)
     col = layout.column(align=True)
     col.prop(s, 'output_folder')
+    shared_line(col, 'output_folder', 'LO')
     for g in to_groups(context, 'LO'):
         col.label(text=f'{apply_mod.channel_name(material, g)}', icon='FILE')
     for problem in ao_bake.target_problems(context, material, set(to_groups(context, 'LO'))):
@@ -1185,6 +1186,7 @@ def draw_lo_from(layout, context, obj, sel):
     adv = section(layout, 'fss_bake_lo_from_advanced', 'Advanced')
     if adv is not None:
         adv.prop(s, 'padding')
+        shared_line(adv, 'padding', 'LO')
 
 
 def draw_lo_bake(layout, context, obj, sel, item):
@@ -1286,6 +1288,28 @@ def draw_channel_to(layout, context, obj, sel, item, layer):
         value_row(adv, 'channel_samples', obj, sel, 'Samples')
 
 
+# P-8c (hand-off 8): From Master's settings that stay shared between layers, and the layers sharing them
+SHARED = {'target': ('AO', 'Roughness', 'Metal'),  # one ORM texture per texture set
+          'padding': ('AO', 'Roughness', 'Metal', 'LO', 'GI'),
+          'output_folder': ('AO', 'Roughness', 'Metal', 'LO', 'GI', 'Normal')}
+SHARED_OWN = {'AO': ('AO',), 'ROUGH': ('Roughness',), 'METAL': ('Metal',), 'LO': ('LO', 'GI'), 'NORMAL': ('Normal',)}
+
+
+def words_and(words):
+    words = list(words)
+    return ' and '.join(words) if len(words) < 3 else ', '.join(words[:-1]) + ' and ' + words[-1]
+
+
+def shared_text(prop, layer):
+    """The line under a shared row (P-8c): the other layers it is shared with."""
+    others = [w for w in SHARED[prop] if w not in SHARED_OWN.get(layer, ())]
+    return f'Shared with {words_and(others)}'
+
+
+def shared_line(layout, prop, layer):
+    layout.label(text=shared_text(prop, layer), icon='LINKED')
+
+
 def draw_from(layout, context, obj, layer):
     """From Master over today's Apply and Fetch (decisions 14, 15, 93): Write Into the texture set (its targets) or
     the vertex colour; the set named with how many objects share it."""
@@ -1323,6 +1347,7 @@ def draw_from(layout, context, obj, layer):
         r = col.row(align=True)
         r.label(text='Target')
         r.prop(a, 'target', expand=True)
+        shared_line(col, 'target', layer)  # P-8c: one ORM texture per texture set
         if g == 'ao' and any((it.get('lo_base') or {}).get('lo', 'MISSING') not in ('MISSING', 'WHITE')
                              for it in store._state['items'].values() if material.name in it['sets']):
             col.prop(s, 'apply_occlusion', text='Occlusion')
@@ -1333,6 +1358,7 @@ def draw_from(layout, context, obj, layer):
             col.prop(a, 'dither')
         if a.target == 'FILE':
             col.prop(s, 'output_folder')
+            shared_line(col, 'output_folder', layer)
             if g == 'ao':
                 col.prop(a, 'file_name')
             else:
@@ -1352,6 +1378,7 @@ def draw_from(layout, context, obj, layer):
         r.prop(a, 'normal_space', expand=True)
         if a.normal_target == 'FILE':
             col.prop(s, 'output_folder')
+            shared_line(col, 'output_folder', layer)
             col.label(text=nm_apply.normal_file_name(material), icon='FILE')
     else:
         ao_bake._draw_channel_target(col, context, s, a, material, g)
@@ -1362,7 +1389,8 @@ def draw_from(layout, context, obj, layer):
         return
     col = adv.column(align=True)
     if g == 'ao':
-        ao_bake.draw_ao_target_advanced(col, context, s, a, material)
+        ao_bake.draw_ao_target_advanced(col, context, s, a, material,
+                                        shared=lambda lay, prop: shared_line(lay, prop, layer))
     elif g == 'curv':
         ao_bake._draw_size(col, a, 'curv_resolution', os.path.join(apply_mod.output_folder(context.scene, 'curv'),
                                                                    apply_mod.curvature_name(material)))
@@ -1371,22 +1399,21 @@ def draw_from(layout, context, obj, layer):
         ao_bake._draw_channel_advanced(col, context, s, a, material, g)
     elif g == 'normal':
         from . import ao_bake_normal_apply as nm_apply
-        if a.normal_target == 'FILE':
-            ao_bake._draw_size(col, a, 'resolution', os.path.join(apply_mod.output_folder(context.scene),
-                                                                  nm_apply.normal_file_name(material)))
+        if a.normal_target == 'FILE':  # P-8b: the Normal's own Resolution
+            ao_bake._draw_size(col, a, 'normal_resolution', os.path.join(apply_mod.output_folder(context.scene),
+                                                                         nm_apply.normal_file_name(material)))
         col.prop(s, 'normal_padding')
     else:
         col.prop(s, 'padding')
+        shared_line(col, 'padding', layer)
 
 
 def draw_write(layout, context, a):
-    """Decision 60: the texture set's Write (Default: Default Settings')."""
+    """Decision 60: the texture set's Write; its Default names Default Settings' value ("Default (Selected Objects
+    Only)", decision 17)."""
     row = layout.row(align=True)
     row.label(text='Write')
     row.prop(a, 'write', text='')
-    if a.write == 'DEFAULT':
-        s = context.scene.fss_ao_bake
-        row.label(text=dict(SELECTED='Selected Objects Only', ALL='All Objects')[s.apply_write])
 
 
 def draw_add_job(layout, context, layer, tab):
