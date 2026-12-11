@@ -62,7 +62,7 @@ import numpy as np
 
 LIB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'lib', 'ao_copy', 'windows-x64')
 DLL = 'fss_ao_copy.dll'
-VERSION = 17  # the interface this module expects (fss_ao_copy_version)
+VERSION = 18  # the interface this module expects (fss_ao_copy_version)
 CPUS = os.cpu_count() or 2  # the PC's logical processors
 THREADS = max(2, CPUS // 2)  # Threads 0, Auto (apply-native-copy decision 5): half the logical processors, at least 2
 MAX_LEVEL = 64  # sub-samples per pixel axis the DLL takes at most (copy_master's kmax is 16)
@@ -162,7 +162,7 @@ class NormalPartStruct(Structure):
     """fss_ao_normal_part: one object's triangles of a texture set, every field 8 bytes."""
     _fields_ = [('n_tris', c_int64), ('uv', c_void_p), ('normal', c_void_p), ('tangent', c_void_p), ('sign', c_void_p),
                 ('muv', c_void_p), ('master', c_void_p), ('mW', c_int64), ('mH', c_int64), ('write', c_int64),
-                ('label', c_int64)]
+                ('label', c_int64), ('tile', c_int64), ('tiles_x', c_int64)]  # interface 18: the master paged
 
 
 class MapStats(Structure):
@@ -292,6 +292,10 @@ def load():
             'fss_ao_normal_apply': (c_int32, [POINTER(NormalTargetStruct), p, i64, i64, p]),
             'fss_ao_dither': (c_int32, [p, i64, i64, i64, p, i64, i64, p]),
             'fss_ao_dither_model': (c_int32, [p, p, i64, i64, i64, i64, p, i64, i64, p]),
+            'fss_ao_normal_open': (c_int32, [c_wchar_p, c_wchar_p, c_wchar_p, i64, i64, i64, i64, POINTER(OpenStats),
+                                             c_char_p, i64]),
+            'fss_ao_resample': (c_int32, [POINTER(MasterStruct), POINTER(MasterStruct), p, i64, c_uint16, i64, p,
+                                          p]),
         }
         for name, (res, args) in sig.items():
             fn = getattr(dll, name)
@@ -1656,11 +1660,79 @@ def normal_read(path, threads=None):
     return out
 
 
+class PagedNormal:
+    """Interface 18 (bake panel hand-off 7): a normal master decoded by fss_ao_normal_open into a tiled page file
+    (12 bytes a texel, tiles of `tile` px), memory-mapped read-only for normal_apply; close() unmaps it and removes
+    the file. Never held whole in memory: the system pages in the tiles From Master reads."""
+
+    def __init__(self, path, page, threads=None, tile=256):
+        import mmap
+        dll = loaded()
+        W, H = normal_size(path)
+        st = OpenStats()
+        msg = ctypes.create_string_buffer(MESSAGE_BYTES)
+        rc = dll.fss_ao_normal_open(_jxl().LIB_DIR, str(path), str(page), int(W), int(H), int(tile),
+                                    threads_of(threads), byref(st), msg, MESSAGE_BYTES)
+        if rc != 0:
+            raise OpenError(f"opening the normal master: {msg.value.decode('utf-8', 'replace') or ERRORS.get(rc, rc)}")
+        self.path, self.page, self.W, self.H, self.tile = path, page, int(W), int(H), int(tile)
+        self.tiles_x = -(-self.W // self.tile)
+        self.stats = dict(seconds=round(st.seconds, 3), decode_threads=int(st.decode_threads),
+                          most_open_tile_rows=int(st.most_open_tile_rows))
+        self._f = open(page, 'rb')
+        self._mm = mmap.mmap(self._f.fileno(), 0, access=mmap.ACCESS_READ)
+        self._arr = np.frombuffer(self._mm, np.uint8)
+
+    def address(self):
+        return self._arr.ctypes.data
+
+    def texel(self, y, x):
+        """The master's normal at texel (y, x) (tests)."""
+        T = self.tile
+        i = ((y // T) * self.tiles_x + x // T) * T * T + (y % T) * T + x % T
+        return np.frombuffer(self._mm, np.float32, 3, i * 12).copy()
+
+    def close(self):
+        if self._mm is not None:
+            self._arr = None
+            self._mm.close()
+            self._mm = None
+            self._f.close()
+            try:
+                os.remove(self.page)
+            except OSError:
+                pass
+
+
+def normal_size(path, threads=None):
+    """(W, H) of a normal master's file (fss_ao_normal_read without a buffer: nothing decoded)."""
+    dll = loaded()
+    msg = ctypes.create_string_buffer(MESSAGE_BYTES)
+    W, H = c_int64(0), c_int64(0)
+    rc = dll.fss_ao_normal_read(_jxl().LIB_DIR, str(path), byref(W), byref(H), None, 0, threads_of(threads), msg,
+                                MESSAGE_BYTES)
+    if rc != E_SPACE:
+        raise CopyError(f"normal_size: {msg.value.decode('utf-8', 'replace') or ERRORS.get(rc, rc)}")
+    return int(W.value), int(H.value)
+
+
+def resample(src, dst, face_map, fill, out, threads=None):
+    """fss_ao_resample (interface 18): src's values (a MasterStruct) read for every filled texel of dst's map (a
+    MasterStruct) at its point on face face_map[f] of src, written into out (an address of uint16 in dst's layout:
+    its tiles for a paged dst); fill elsewhere. Returns the counts (filled, read, without a source face)."""
+    dll = loaded()
+    fm = np.ascontiguousarray(face_map, np.int64)
+    cnt = np.zeros(3, np.int64)
+    _check(dll.fss_ao_resample(byref(src), byref(dst), _addr(fm), len(fm), int(fill), threads_of(threads), out,
+                               _addr(cnt)), 'resample')
+    return dict(filled=int(cnt[0]), read=int(cnt[1]), no_face=int(cnt[2]))
+
+
 class NormalPart:
     """One object's triangles of a texture set for normal_apply: uv (T, 3, 2) the target's UV map, normal (T, 3, 3)
     corner normals, tangent (T, 3, 3) and sign (T, 3) of the target's UV map (tangent space), muv (T, 3, 2) master px
     (NaN rows: a face without a master), master (mH, mW, 3) float32 or None; write: its texels written; label: the
-    owner value it writes."""
+    owner value it writes. Interface 18: master a PagedNormal (fss_ao_normal_open's page file, read in its tiles)."""
 
     def __init__(self, uv, normal, tangent=None, sign=None, muv=None, master=None, write=True, label=0):
         uv_ = np.ascontiguousarray(uv, np.float64)
@@ -1671,12 +1743,18 @@ class NormalPart:
         tg = None if tangent is None else np.ascontiguousarray(tangent, np.float64)
         sg = None if sign is None else np.ascontiguousarray(sign, np.float64)
         mu = None if muv is None else np.ascontiguousarray(muv, np.float64)
-        ms = None if master is None else np.ascontiguousarray(master, np.float32)
+        tile = tiles_x = 0
+        if isinstance(master, PagedNormal):
+            ms, addr = master, master.address()
+            mH, mW, tile, tiles_x = master.H, master.W, master.tile, master.tiles_x
+        else:
+            ms = None if master is None else np.ascontiguousarray(master, np.float32)
+            addr = None if ms is None else _addr(ms)
+            mH, mW = (ms.shape[0], ms.shape[1]) if ms is not None else (0, 0)
         self._keep = [uv_, nm, tg, sg, mu, ms]
-        mH, mW = (ms.shape[0], ms.shape[1]) if ms is not None else (0, 0)
         self.struct = NormalPartStruct(T, _addr(uv_), _addr(nm), None if tg is None else _addr(tg),
                                        None if sg is None else _addr(sg), None if mu is None else _addr(mu),
-                                       None if ms is None else _addr(ms), mW, mH, int(bool(write)), int(label))
+                                       addr, mW, mH, int(bool(write)), int(label), int(tile), int(tiles_x))
 
 
 def normal_apply(pixels, parts, maxv, padding, space, written=None, missing=None, owner=None, threads=None):

@@ -564,6 +564,78 @@ FSS_AO_COPY_API int32_t fss_ao_copy_read(const fss_ao_master *master, int64_t n,
     return FSS_AO_COPY_OK;
 }
 
+FSS_AO_COPY_API int32_t fss_ao_resample(const fss_ao_master *src, const fss_ao_master *dst, const int64_t *face_map,
+                                        int64_t n_faces, uint16_t fill, int64_t threads, uint16_t *out,
+                                        int64_t *counts) {
+    if (!master_ok(src) || !dst || !dst->code || !dst->muv || dst->W <= 0 || dst->H <= 0 || !out || !face_map ||
+        n_faces != dst->n_tris || threads < 1 || threads > 1024)
+        return FSS_AO_COPY_E_ARGS;
+    if (dst->tile < 0 || (dst->tile > 0 && ((dst->tile & (dst->tile - 1)) != 0 || dst->tiles_x * dst->tile < dst->W)))
+        return FSS_AO_COPY_E_ARGS;
+    for (int64_t f = 0; f < n_faces; f++)
+        if (face_map[f] < -1 || face_map[f] >= src->n_tris) return FSS_AO_COPY_E_ARGS;
+    if (counts) counts[0] = counts[1] = counts[2] = 0;
+    try {
+        Master sm(src);
+        Master dm(dst);
+        const int64_t W = dst->W, H = dst->H;
+        std::atomic<int64_t> n_fill(0), n_read(0), n_none(0);
+        int32_t rc = parallel(H, threads, [&](int64_t r0, int64_t r1, int64_t) {
+            int64_t cf = 0, cr = 0, cn = 0;
+            for (int64_t y = r0; y < r1; y++)
+                for (int64_t x = 0; x < W; x++) {
+                    const size_t i = dm.at(y, x);
+                    const int32_t code = dst->code[i];
+                    if ((code & 1) == 0) {
+                        out[i] = fill;
+                        continue;
+                    }
+                    cf++;
+                    const int64_t f = (int64_t)((code >> 1) - 1);
+                    const int64_t t = (f >= 0 && f < n_faces) ? face_map[f] : -1;
+                    if (t < 0) {
+                        out[i] = fill;
+                        cn++;
+                        continue;
+                    }
+                    // the texel centre's barycentric weights on dst's triangle f
+                    const double *mu = dst->muv + 6 * f;
+                    const double px = (double)x + 0.5, py = (double)y + 0.5;
+                    const double v0x = mu[2] - mu[0], v0y = mu[3] - mu[1];
+                    const double v1x = mu[4] - mu[0], v1y = mu[5] - mu[1];
+                    const double v2x = px - mu[0], v2y = py - mu[1];
+                    const double den = v0x * v1y - v1x * v0y;
+                    double b0 = 1.0 / 3.0, b1 = 1.0 / 3.0, b2 = 1.0 / 3.0;
+                    if (std::fabs(den) > 1e-12) {
+                        b1 = (v2x * v1y - v1x * v2y) / den;
+                        b2 = (v0x * v2y - v2x * v0y) / den;
+                        b0 = 1.0 - b1 - b2;
+                    }
+                    bool clamped = false;
+                    double v = sm.read(t, b0, b1, b2, true, clamped);
+                    if (!(v >= 0.0)) v = 0.0;  // NaN too
+                    if (v > 1.0) v = 1.0;
+                    out[i] = (uint16_t)(int32_t)std::nearbyint(v * 65535.0);
+                    cr++;
+                }
+            n_fill += cf;
+            n_read += cr;
+            n_none += cn;
+        });
+        if (rc != FSS_AO_COPY_OK) return rc;
+        if (counts) {
+            counts[0] = n_fill.load();
+            counts[1] = n_read.load();
+            counts[2] = n_none.load();
+        }
+    } catch (const std::bad_alloc &) {
+        return FSS_AO_COPY_E_MEMORY;
+    } catch (...) {
+        return FSS_AO_COPY_E_INTERNAL;
+    }
+    return FSS_AO_COPY_OK;
+}
+
 FSS_AO_COPY_API int32_t fss_ao_copy_raster(const double *uvpx, int64_t n_tris, int64_t gx, int64_t gy, int64_t gw,
                                            int64_t gh, int64_t level, int64_t *owner) {
     if (!uvpx || !owner || n_tris < 0 || gw <= 0 || gh <= 0 || level < 1 || level > FSS_AO_COPY_MAX_LEVEL)

@@ -423,8 +423,11 @@ struct Runner {
 };
 
 // The master's bilinear read at (mx, my) master px (texel centres at i + 0.5), its texels without a normal (zero
-// length: outside the map) left out and the others' weights renormalized; false when none has one
-inline bool master_read(const float *m, int64_t mW, int64_t mH, double mx, double my, V3 &out) {
+// length: outside the map) left out and the others' weights renormalized; false when none has one. Interface version
+// 18: tile > 0, the master in square tiles of tile px (fss_ao_normal_open's page file), tile (ty, tx) at ty * tiles_x
+// + tx, its texels row-major
+inline bool master_read(const float *m, int64_t mW, int64_t mH, int64_t tile, int64_t tiles_x, double mx, double my,
+                        V3 &out) {
     const double x = mx - 0.5, y = my - 0.5;
     const double fx0 = std::floor(x), fy0 = std::floor(y);
     const double fx = x - fx0, fy = y - fy0;
@@ -438,7 +441,10 @@ inline bool master_read(const float *m, int64_t mW, int64_t mH, double mx, doubl
         for (int i = 0; i < 2; i++) {
             const double wt = wx[i] * wy[j];
             if (!(wt > 0.0)) continue;
-            const float *p = m + 3 * (ys[j] * mW + xs[i]);
+            const int64_t at = tile > 0 ? ((ys[j] / tile) * tiles_x + xs[i] / tile) * tile * tile +
+                                              (ys[j] % tile) * tile + xs[i] % tile
+                                        : ys[j] * mW + xs[i];
+            const float *p = m + 3 * at;
             if (p[0] == 0.0f && p[1] == 0.0f && p[2] == 0.0f) continue;
             acc = acc + wt * V3{(double)p[0], (double)p[1], (double)p[2]};
             wsum += wt;
@@ -820,6 +826,7 @@ FSS_AO_COPY_API int32_t fss_ao_normal_apply(const fss_ao_normal_target *target, 
         const fss_ao_normal_part &q = parts[p];
         if (q.n_tris < 0 || (q.n_tris > 0 && (!q.uv || !q.normal))) return FSS_AO_COPY_E_ARGS;
         if (q.write && q.master && (!q.muv || q.mW < 1 || q.mH < 1)) return FSS_AO_COPY_E_ARGS;
+        if (q.master && (q.tile < 0 || (q.tile > 0 && q.tiles_x * q.tile < q.mW))) return FSS_AO_COPY_E_ARGS;
         if (q.write && q.master && t.space == 0 && q.n_tris > 0 && (!q.tangent || !q.sign)) return FSS_AO_COPY_E_ARGS;
     }
     if (counts) std::memset(counts, 0, 4 * sizeof(int64_t));
@@ -925,7 +932,7 @@ FSS_AO_COPY_API int32_t fss_ao_normal_apply(const fss_ao_normal_target *target, 
                     if (ok) {
                         const double mx = w[0] * mu[0] + w[1] * mu[2] + w[2] * mu[4];
                         const double my = w[0] * mu[1] + w[1] * mu[3] + w[2] * mu[5];
-                        if (!master_read(q.master, q.mW, q.mH, mx, my, nm)) {  // no texel of it there: the mesh's
+                        if (!master_read(q.master, q.mW, q.mH, q.tile, q.tiles_x, mx, my, nm)) {  // no texel of it there: the mesh's
                             nm = interp3(q.normal + 9 * k, w);
                             ok = normalize(nm);
                         }

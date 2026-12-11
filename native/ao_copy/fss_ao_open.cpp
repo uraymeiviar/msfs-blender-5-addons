@@ -49,7 +49,7 @@ const char MAP_MAGIC[8] = {'F', 'S', 'S', 'A', 'O', 'M', 'A', 'P'};
 
 const int JXL_DEC_SUCCESS = 0, JXL_DEC_ERROR = 1, JXL_DEC_NEED_MORE_INPUT = 2, JXL_DEC_NEED_IMAGE_OUT_BUFFER = 5;
 const int JXL_DEC_BASIC_INFO = 0x40, JXL_DEC_FULL_IMAGE = 0x1000;
-const int JXL_TYPE_UINT16 = 3, JXL_LITTLE_ENDIAN = 1;
+const int JXL_TYPE_FLOAT = 0, JXL_TYPE_UINT16 = 3, JXL_LITTLE_ENDIAN = 1;
 
 struct JxlPixelFormat {
     uint32_t num_channels;
@@ -344,6 +344,7 @@ struct ImageJob {
     int64_t W, H, runner_threads;
     Failure *fail;
     double seconds = 0;
+    int64_t rgbf = 0;  // interface version 18: 1 a normal master (float32 RGB, 12 bytes a texel), 0 a 16-bit grey one
 };
 
 void image_out(void *opaque, size_t /*thread_id*/, size_t x, size_t y, size_t n, const void *pixels) {
@@ -383,7 +384,8 @@ void run_image(ImageJob &job) {
             std::vector<uint8_t> buf;
             size_t have = 0;
             bool given = false, eof = false;
-            const JxlPixelFormat format = {1, JXL_TYPE_UINT16, JXL_LITTLE_ENDIAN, 0};
+            const JxlPixelFormat format = job.rgbf ? JxlPixelFormat{3, JXL_TYPE_FLOAT, JXL_LITTLE_ENDIAN, 0}
+                                                   : JxlPixelFormat{1, JXL_TYPE_UINT16, JXL_LITTLE_ENDIAN, 0};
             for (;;) {
                 int status = L.DecoderProcessInput(dec);
                 if (fail.any.load()) break;
@@ -415,7 +417,13 @@ void run_image(ImageJob &job) {
                         fail.set(FSS_AO_COPY_E_FORMAT, job.name + ": JxlDecoderGetBasicInfo failed");
                         break;
                     }
-                    if (info.num_color_channels != 1 || info.num_extra_channels || info.bits_per_sample != 16) {
+                    if (job.rgbf && (info.num_color_channels != 3 || info.num_extra_channels ||
+                                     info.bits_per_sample != 32 || info.exponent_bits_per_sample != 8)) {
+                        fail.set(FSS_AO_COPY_E_FORMAT, job.name + ": not a float32 RGB normal master");
+                        break;
+                    }
+                    if (!job.rgbf &&
+                        (info.num_color_channels != 1 || info.num_extra_channels || info.bits_per_sample != 16)) {
                         fail.set(FSS_AO_COPY_E_FORMAT,
                                  fmt("%s: %u colour channel(s), %u extra, %u bits: not a 16-bit grey master",
                                      job.name.c_str(), info.num_color_channels, info.num_extra_channels,
@@ -661,6 +669,46 @@ FSS_AO_COPY_API int32_t fss_ao_copy_open_master(const wchar_t *jxl_dir, const wc
     if (fail.code != FSS_AO_COPY_OK) {
         pimg.remove();
         pmap.remove();
+        rc = fail.code;
+        message_out(message, message_size, fail.text);
+    }
+    if (stats) stats->seconds = now() - t0;
+    return rc;
+}
+
+FSS_AO_COPY_API int32_t fss_ao_normal_open(const wchar_t *jxl_dir, const wchar_t *image, const wchar_t *page, int64_t W,
+                                           int64_t H, int64_t tile, int64_t threads, fss_ao_open_stats *stats,
+                                           char *message, int64_t message_size) {
+    if (message && message_size > 0) message[0] = 0;
+    if (stats) std::memset(stats, 0, sizeof(*stats));
+    if (!jxl_dir || !image || !page || W <= 0 || H <= 0 || W > (1 << 30) || H > (1 << 30) || tile <= 0 ||
+        (tile & (tile - 1)) != 0 || tile > 4096 || threads < 1 || threads > 1024) {
+        message_out(message, message_size, "fss_ao_normal_open: bad arguments");
+        return FSS_AO_COPY_E_ARGS;
+    }
+    const double t0 = now();
+    Failure fail;
+    PageFile pimg;
+    int32_t rc = FSS_AO_COPY_OK;
+    try {
+        Jxl lib;
+        ImageJob ij{&lib, image, utf8(image), &pimg, W, H, threads, &fail};
+        ij.rgbf = 1;
+        if (load_jxl(jxl_dir, lib, fail) && pimg.create(page, W, H, tile, 12, fail)) run_image(ij);
+        if (stats) {
+            stats->image_seconds = ij.seconds;
+            stats->decode_threads = threads;
+            stats->threads = threads;
+            stats->most_open_tile_rows = pimg.most_open;
+        }
+        pimg.close();
+    } catch (const std::bad_alloc &) {
+        fail.set(FSS_AO_COPY_E_MEMORY, "out of memory");
+    } catch (...) {
+        fail.set(FSS_AO_COPY_E_INTERNAL, "internal error");
+    }
+    if (fail.code != FSS_AO_COPY_OK) {
+        pimg.remove();
         rc = fail.code;
         message_out(message, message_size, fail.text);
     }
