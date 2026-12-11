@@ -18,7 +18,8 @@ repository's enabled). The light comes in through objects tagged Light Portal (t
    ordinary plane darkens it; a Decal on the floor leaves the LO under it as without it within the noise, tints the
    floor's GI next to it, gets no master of any layer and casts no AO;
 6. a shared mesh's two copies combined as the AO's setting says (Average, Most Lit, Darkest) and a mover's poses as
-   Most Lit, against each view's own bake (FSS_LO_BAKE_DUMP, denoise off); Most Lit never darker than any pose;
+   Most Lit, against each view's own bake (FSS_LO_BAKE_DUMP, denoise off); Most Lit never darker than any pose; a
+   static plate the mover shades has the mover's LO poses (decision 68), Most Lit, none at the scene's LO Poses 1;
 7. staleness: the mesh, Bounces, the grey, Bounce Surfaces, LO Samples and LO Density make LO and GI stale (Mesh
    Changed, Settings Changed), a bake makes them up to date;
 8. the Preview: LO, GI Tint, the two LO and AO combinations (decision 38) and Albedo + GI offered once their masters
@@ -781,17 +782,38 @@ def test_copies_poses():
     below_any = float((lum(np.clip(E, 0.0, 1.0)) - r['lo'][None])[:, ok].max())
     spread = float((Y.max(0) - Y.min(0))[ok].max())
     assert under <= 5e-4 and below_any <= 5e-4 and spread > 0.05, (under, below_any, spread)
-    # decision 34: the plate does not move, MV moves against it (its AO's poses): its LO in one view, MV no blocker
+    # the plate does not move, MV moves against it (its AO's poses). Decision 68 (replacing decision 34's one view, made
+    # when a moving part blocked no light; since decision 63 MV blocks where it stands): every object has its LO Poses,
+    # spread over the animation of what moves and blocks light, so the plate's LO comes in the scene's 5 poses, MV's
+    # frames, the most lit kept; with the scene's LO Poses 1 it has none
     item_p = store._state['items'][store._state['by_object']['PLATE']]
     assert item_p.get('poses') and not item_p.get('mover'), (item_p.get('poses'), item_p.get('mover'))
-    del env['FSS_LO_BAKE_DUMP']
+    assert item_p.get('lo_poses') == item['lo_poses'], (item_p.get('lo_poses'), item['lo_poses'])
+    dump = WORK / 'copies_dump_plate'
+    if dump.exists():
+        shutil.rmtree(dump)
+    env['FSS_LO_BAKE_DUMP'] = str(dump)
     bake(['PLATE'], env=env)
-    lay_p = lo_read('PLATE')['entry']['lo']['layers']['lo']
-    assert lay_p['views'] == 1, lay_p
+    del env['FSS_LO_BAKE_DUMP']
+    r_p = lo_read('PLATE')
+    lay_p = r_p['entry']['lo']['layers']['lo']
+    assert lay_p['views'] == 5 and lay_p['most_lit'], lay_p
+    views_p = dumps(dump, r_p['stem'])
+    E_p = np.stack([views_p[v][0].astype(np.float64) for v in sorted(views_p)])
+    ok_p = (E_p[..., 0] >= 0).all(0) & r_p['inside']
+    under_p = float(np.abs(combined(E_p, 'LIGHTEST') - r_p['lo'])[ok_p].max())
+    spread_p = float((lum(E_p).max(0) - lum(E_p).min(0))[ok_p].max())
+    assert len(views_p) == 5 and under_p <= 5e-4, (sorted(views_p), under_p)
+    s.lo_poses = 1
+    tb.refresh()
+    one = store._state['items'][store._state['by_object']['PLATE']].get('lo_poses')
+    assert one is None, one
     FOUND['6'] = (f"copies (2 views): {'; '.join(f'{k}: {v}' for k, v in seen.items())}; mover {len(views)} poses: "
                   f"the master within {under:.1e} of the per-texel lightest pose, never darker than a pose by more "
                   f"than {max(below_any, 0):.1e} (poses differ up to {spread:.3f}); views stored clipped to 0..1; "
-                  f"the static plate with the AO's {len(item_p['poses'])} poses: LO in 1 view")
+                  f"the static plate (the AO's {len(item_p['poses'])} poses) with MV's 5 LO poses (decision 68): the "
+                  f"master within {under_p:.1e} of their per-texel lightest (views differ up to {spread_p:.3f}); at the "
+                  f"scene's LO Poses 1 no LO poses")
     s.lo_samples, s.bake_gi, s.shared_combine, s.lo_poses = 1024, True, 'AVERAGE', 1
     print(f"PASS: test_copies_poses ({time.time() - t0:.1f} s; {FOUND['6']})")
 
