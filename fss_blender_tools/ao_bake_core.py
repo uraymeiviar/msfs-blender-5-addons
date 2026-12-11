@@ -2629,8 +2629,15 @@ def memory_status():
         return None, None
 
 
-def process_memory():
-    """(working set, peak working set) of this process in bytes (Windows: GetProcessMemoryInfo), or (None, None)."""
+def process_private():
+    """(private bytes, peak private bytes) of this process (Windows: PagefileUsage and PeakPagefileUsage of
+    GetProcessMemoryInfo: the memory the process holds itself, a mapped file's pages not counted), or (None, None)."""
+    got = _process_counters()
+    return (got['PagefileUsage'], got['PeakPagefileUsage']) if got else (None, None)
+
+
+def _process_counters():
+    """GetProcessMemoryInfo's counters as a dict (Windows), else None."""
     try:
         import ctypes
         from ctypes import wintypes
@@ -2649,9 +2656,17 @@ def process_memory():
         k32.K32GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(PMC), wintypes.DWORD]
         k32.K32GetProcessMemoryInfo.restype = wintypes.BOOL
         if k32.K32GetProcessMemoryInfo(k32.GetCurrentProcess(), ctypes.byref(pmc), pmc.cb):
-            return int(pmc.WorkingSetSize), int(pmc.PeakWorkingSetSize)
-    except (AttributeError, OSError, ImportError, ctypes.ArgumentError):
+            return {k: int(getattr(pmc, k)) for k, _t in PMC._fields_}
+    except Exception:  # noqa: BLE001  (no Windows: no ctypes.windll; a failed call)
         pass
+    return None
+
+
+def process_memory():
+    """(working set, peak working set) of this process in bytes (Windows: GetProcessMemoryInfo), or (None, None)."""
+    got = _process_counters()
+    if got:
+        return got['WorkingSetSize'], got['PeakWorkingSetSize']
     try:
         import resource
         peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024

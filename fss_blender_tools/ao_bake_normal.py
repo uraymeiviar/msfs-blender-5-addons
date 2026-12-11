@@ -19,10 +19,17 @@ Replace only (P-6c: Most Lit, Darkest, Multiply and Average are rules for values
 alone (decision 59). Every per-texel step is the DLL's (decision 61): the coverage of each tile
 (ao_bake_copy.source_window with a constant, the To Master texels of hand-off 3b), the composition's map
 (ao_bake_core.bake_paged_multi, the face of every texel), the texel values (normal_master: each filled texel's face at
-its centre; normal_tile and normal_grow for a Cycles bake), the file (normal_write). This module plans, reads Blender's
-data (UVs, corner normals, tangents) and keeps the records."""
+its centre; normal_tile and normal_grow for a Cycles bake), the file (normal_write_tiles). This module plans, reads
+Blender's data (UVs, corner normals, tangents) and keeps the records.
+
+Paged (review of hand-off 7): the master's map, its values and (Material) the baked texels live in page files of the
+bake folder (<stem>.normal.*.page, memory-mapped, removed when the item ends), and the file is written in libjxl's
+groups (normal_write_tiles, streamed): no array of the master's size is held in memory. The job's test_normal_write
+(tests) asks for the path before it: 'WHOLE' (arrays in memory, normal_write) or 'CHUNKED' (paged, libjxl's chunked
+input without its streaming: the same bytes as 'WHOLE')."""
 
 import os
+import tempfile
 import time
 
 import bpy
@@ -33,6 +40,27 @@ core = None
 WORDS = {'TEXTURE_SLOT': 'Texture Slot', 'TEXTURE_FILE': 'Texture File', 'MATERIAL': 'Material', 'MESH': 'Mesh'}
 SPACE_WORDS = {'TANGENT': 'tangent space', 'OBJECT': 'object space'}
 GROW = 8  # Material: the steps a Cycles bake's texels grow into the map's other filled texels (the gutter's fill)
+
+
+class _Pages:
+    """Arrays of the master's size: memory-mapped page files in the bake folder (paged), or in memory (whole).
+    A page file is a temporary file deleted when its last handle closes (close(), or the process's end)."""
+
+    def __init__(self, folder, stem, paged):
+        self.folder, self.stem, self.paged = folder, stem, paged
+        self.files = []
+
+    def zeros(self, name, shape, dtype):
+        if not self.paged:
+            return np.zeros(shape, dtype)
+        f = tempfile.TemporaryFile(dir=self.folder, prefix=f'{self.stem}.normal.{name}.', suffix='.page')
+        self.files.append(f)
+        return np.memmap(f, dtype, 'w+', shape=tuple(shape))  # a new file's bytes are zero
+
+    def close(self):
+        for f in self.files:
+            f.close()
+        self.files = []
 
 
 class _Globals:
@@ -197,10 +225,10 @@ class _MapOnly:
     at commit), a kept layout's compared with the stored map (map_differs, as ChannelWriter's 'check'); the codes kept
     whole (H, W), row 0 the bottom, for the texel values."""
 
-    def __init__(self, folder, stem, W, H, mode, threads):
+    def __init__(self, folder, stem, W, H, mode, threads, codes):
         _img, self.map_path, self.npz = core.master_paths(folder, stem, core.NORMAL)
         self.W, self.H, self.mode, self.map_differs = int(W), int(H), mode, 0
-        self.codes = np.zeros((self.H, self.W), np.int32)
+        self.codes = codes  # (H, W) int32 of zeros, row 0 the bottom: a page file's when paged
         self.at = 0
         self.map = self._rows = self._buf = None
         if mode == 'write':
@@ -371,8 +399,11 @@ def normal_item(item, coll):
     Bs = np.ascontiguousarray(Bs, np.float64)
     cover = [nat.Source('CONSTANT', 1, value=[0.0])]  # the coverage: the To Master texels of hand-off 3b
     material = kind == 'MATERIAL'
-    vals = np.zeros((H, W, 3), np.float32) if material else None
-    have = np.zeros((H, W), np.uint8) if material else None
+    how = R.JOB.get('test_normal_write') or 'TILES'  # tests: 'WHOLE' or 'CHUNKED' (the module's doc)
+    pages = _Pages(R.FOLDER, key, how != 'WHOLE')
+    mem0 = core.process_private()
+    vals = pages.zeros('vals', (H, W, 3), np.float32) if material else None
+    have = pages.zeros('have', (H, W), np.uint8) if material else None
     done = [0]
     times = dict(bake=0.0)
     mats_made, temps = [], []
@@ -441,7 +472,8 @@ def normal_item(item, coll):
     finished = False
     path = core.normal_path(R.FOLDER, key)
     try:
-        writer = _MapOnly(R.FOLDER, key, W, H, 'check' if kept else 'write', threads)
+        writer = _MapOnly(R.FOLDER, key, W, H, 'check' if kept else 'write', threads,
+                          pages.zeros('codes', (H, W), np.int32))
         tp = time.time()
         yield from core.bake_paged_multi(m, tile, 1, bake_tile, [writer.write_rows], threads=threads)
         t_compose = time.time() - tp - times['bake']
@@ -456,11 +488,18 @@ def normal_item(item, coll):
             if left:
                 notes.append(f'Normal: {left} px of the map without a baked texel near, from the mesh')
         else:
-            out, cnt = nat.normal_master(source, muv, writer.codes, threads=threads)
+            out, cnt = nat.normal_master(source, muv, writer.codes, out=pages.zeros('out', (H, W, 3), np.float32),
+                                         threads=threads)
         t_values = time.time() - tv
         tw = time.time()
-        nbytes = nat.normal_write(path + '.tmp', out, threads=threads)
+        if how == 'WHOLE':
+            nbytes = nat.normal_write(path + '.tmp', out, threads=threads)
+        else:
+            nbytes = nat.normal_write_tiles(path + '.tmp', out, threads=threads, stream=how != 'CHUNKED')
         t_write = time.time() - tw
+        out = vals = have = None
+        writer.codes = None
+        mem1 = core.process_private()
         meta = dict(schema=core.SCHEMA, key=key, kind=item['kind'], name=item['name'], object=obj.name, mesh_hash=mh,
                     layer=core.NORMAL, **core.method_settings())
         if m.get('object_uv'):
@@ -482,7 +521,19 @@ def normal_item(item, coll):
         for img in temps:
             if img.name in bpy.data.images:
                 bpy.data.images.remove(img)
+        out = vals = have = None
+        if writer is not None:
+            writer.codes = None
+        pages.close()
     differs = writer.map_differs if kept else 0
+    # the private bytes (not the page files' mapped ones) this item held at its peak; the peak is the process's, so a
+    # peak reached before the item (Blender's start) bounds it from above
+    mb = 2 ** 20
+    memory = dict(paged=how != 'WHOLE', write=how, private_before_mb=round((mem0[0] or 0) / mb, 1),
+                  peak_before_mb=round((mem0[1] or 0) / mb, 1), peak_after_mb=round((mem1[1] or 0) / mb, 1),
+                  master_mb=round(W * H * 12 / mb, 1), tile=int(tile), tiles=int(n))
+    memory['item_peak_mb'] = (round(memory['peak_after_mb'] - memory['private_before_mb'], 1)
+                              if mem1[1] and mem1[1] > (mem0[1] or 0) else None)
     stamp = time.strftime('%Y-%m-%d %H:%M:%S')
     entry = R._index_entry(key)
     if entry is None:  # decision 62: no master yet: an entry of the Normal alone (the other layers missing)
@@ -495,16 +546,17 @@ def normal_item(item, coll):
                            source=dict(kind=kind, words=words, space=spec.get('space') if kind in (
                                'TEXTURE_FILE', 'TEXTURE_SLOT') else None, mode='OVERWRITE'),
                            samples=NORMAL_SAMPLES if material else 0, bytes=int(nbytes),
-                           map_differs_px=int(differs), texels=cnt)
+                           map_differs_px=int(differs), texels=cnt, memory=memory)
     R.update_index(entry)
     if kept and differs:
         R.log(f"  {item['name']}: {differs} px of the stored map differ from this write's coverage")
     R.log(f"  {item['name']}: Normal in {time.time() - t0:.2f} s (composed {t_compose:.2f} s"
           + (f", Cycles {times['bake']:.2f} s" if material else '')
-          + f", values {t_values:.2f} s, written {t_write:.2f} s, {nbytes} bytes); {cnt}")
+          + f", values {t_values:.2f} s, written {t_write:.2f} s, {nbytes} bytes"
+          + (', paged' if memory['paged'] else '') + f", peak private {memory['peak_after_mb']} MB); {cnt}")
     res = dict(status='baked', W=W, H=H, tile=int(tile), n_tiles=int(n), bake_s=round(times['bake'], 3),
                total_s=round(time.time() - t0, 3), baker='Cycles' if material else 'source', channels=['normal'],
-               layers=['normal'], layout_kept=bool(kept), map_differs_px=int(differs),
+               layers=['normal'], layout_kept=bool(kept), map_differs_px=int(differs), memory=memory,
                sources=dict(normal=dict(words=words, mode='OVERWRITE')))
     if notes:
         res['note'] = '; '.join(notes)

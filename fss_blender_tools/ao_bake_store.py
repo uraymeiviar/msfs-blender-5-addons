@@ -57,6 +57,7 @@ from . import ao_bake_values as values
 from . import lod_model, tags
 
 RUNNER = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'ao_bake_runner.py')
+TEST_JOB = {}  # tests: keys added to every job (tile_px, test_normal_write: ao_bake_normal's doc)
 # decision 117: SHAPE, the mesh's triangles as baked, moved or with other normals or UVs (copied, re-bake recommended)
 GRADES = ('UP_TO_DATE', 'SURROUNDINGS', 'SHAPE', 'MESH', 'MISSING')
 # decision 55: a master's curvature: up to date, baked at another width, missing, or waiting for an AO bake (no AO
@@ -2270,6 +2271,7 @@ def make_job(context, stems, test_delay_s=0.0, tile_px=0, test_tile_delay_s=0.0,
                tile_px=int(tile_px), test_tile_delay_s=float(test_tile_delay_s), baker_window=bool(baker_window),
                pause_folder=pause_folder(), resume=bool(resume),
                layer_layouts=bool(core.LAYER_LAYOUTS))  # bake panel decision 62 (off: the tests' old rule)
+    job.update(TEST_JOB)
     path = os.path.join(folder, 'job.json')
     core.write_json(path, job)  # light-occlusion journal decision 50: safe against a crash
     return path
