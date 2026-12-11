@@ -13,7 +13,7 @@ FSS Blender Tools has two tabs in the 3D Viewport sidebar (`N`).
 - **Object LOD**, **Viewport LOD** and **LOD Settings**, their own page [lod.md](lod.md)
 - **UV Auto Seam**, closed at first: proposes UV seams (the full guide is on its own page, [uv.md](uv.md))
 - **UV Auto Packing**, closed at first: the UV marks and the packer per texture set, with the section **Visibility Scoring** inside
-- **Bake**, with its sub-panel **Run**: bakes AO, curvature and the material channels and applies them to the textures, its own page [bake.md](bake.md)
+- **Bake**, with its sub-panels **Masters**, **Selected Objects**, **Default Settings** and **Jobs Queue**: makes the masters (AO, curvature, LO and GI, the material channels, the normal) and writes them into the textures, its own page [bake.md](bake.md)
 
 **FSS Tools**, its panels from top to bottom, all closed at first:
 
@@ -99,16 +99,19 @@ A tag is a free label you put on objects, for example `SCREEN` or `KEEP_LOD`. An
   - **Tag name:** select the visible objects with this tag (**Shift + click** adds to the selection). Hidden objects are counted but not selected. The name has a blue fill when at least one selected object has this tag.
   - **Don't Merge** (merge icon): objects with this tag, and everything below them, stay out of merge groups (see [Zones & Merge Tree](#zones--merge-tree)).
   - **Keep** (pin icon, pinned and blue when on): objects with this tag are never hidden for being small. The automatic LOD size rule leaves them, and the Auto objects above them, in every LOD, like the **Keep** mark (see [Object LOD](lod.md#object-lod)). They cost vertices in the far LODs. A **Hidden from** or **Visible from** mark on the object or a parent still wins.
-  - **Non-AO-Occluder** (ghost icon, blue when on): objects with this tag never darken other objects in the [bake](bake.md#tags). They still get a master of their own.
-  - **Skip-AO-Bake** (render icon, crossed out and blue when on): objects with this tag get no master in the [bake](bake.md#tags): no AO, curvature or material channels of their own. They can still darken other objects.
-  - **Invisible** (eye icon, blue when on): marks objects that MSFS does not draw. They no longer count as **Stray**. Only a mark: the model and the export do not change. The bake makes no master for them, and they darken nothing.
+  - **Non-AO-Occluder** (ghost icon, blue when on): objects with this tag never darken other objects in the [bake](bake.md#tags), and block no light in its LO and GI. They still get a master of their own.
+  - **Non-Light-Occluder** (light icon, blue when on): objects with this tag block no light in the LO and GI of the [bake](bake.md#tags), for moving parts whose shadow would stay where they stood, such as a yoke. The AO still sees them.
+  - **Skip-AO-Bake** (render icon, crossed out and blue when on): objects with this tag get a master of the material channels only in the [bake](bake.md#tags): no AO, curvature, LO or GI of their own. They can still darken other objects.
+  - **Invisible** (eye icon, blue when on): marks objects that MSFS does not draw. They no longer count as **Stray**. Only a mark: the model and the export do not change. The bake makes no master for them, and they darken nothing and block no light.
   - **Animated** (action icon, blue when on): marks parts Blender has no animation for, because the model XML animates them. They no longer count as **Stray**, nor do the direct children of a marked empty. Only a mark: the merge does not read it, so such a part inside a group needs **Don't Merge** as well.
   - **Whole** (cube icon, blue when on): the LOD export does not drop the small loose pieces of these objects one by one. The object still leaves by the size rule or a mark, all at once (see [How Nesting Affects the Size Rule](lod.md#how-nesting-affects-the-size-rule)).
   - **No Texture** (texture icon, blue when on): for objects that need no texture, for example gauge screens. A material leaves [By Texture Need](materials.md#by-texture-need) at the next **Refresh** in **Materials** once every object using it, hidden ones too, has such a tag. The bake makes no master for them, but they can still darken others. **Pack** does not read it yet.
-  - **No Export** (export icon, blue when on): objects with this tag, and everything below them, are left out of every glTF export and out of merge groups, for example the probe lights of [Visibility Scoring](#visibility-scoring) and the empty above them. They stay in the `.blend` and in the viewport. The bake makes no master for them, and they darken nothing.
+  - **No Export** (export icon, blue when on): objects with this tag, and everything below them, are left out of every glTF export and out of merge groups, for example the probe lights of [Visibility Scoring](#visibility-scoring) and the empty above them. They stay in the `.blend` and in the viewport. The bake treats them as any other object.
+  - **Light Portal** (sun icon, blue when on): the openings the light of the bake's LO and GI comes in by, for example the windows: they shine white from both sides, get no master and never darken other objects.
+  - **Decal** (image icon, blue when on): decals. The bake makes no master of any layer for them, and they cast no AO; in LO and GI their front shows their colour and alpha, their back lets all light through.
   - **Delete** (bin): asks for confirmation, then removes the tag from every object in the file. The objects stay.
 
-The two AO toggles act in the [Bake](bake.md#tags) panel; they change nothing in the model or the export. They apply to the objects that carry the tag, not to their children. With both on, the bake ignores the object completely, which suits collision meshes, clickspots, helpers and decals.
+The bake toggles (Non-AO-Occluder, Non-Light-Occluder, Skip-AO-Bake, Light Portal, Decal) act in the [Bake](bake.md#tags) panel; they change nothing in the model or the export. They apply to the objects that carry the tag, not to their children. With Non-AO-Occluder and Skip-AO-Bake both on, the object neither darkens nor gets an AO of its own, which suits collision meshes, clickspots and helpers.
 
 Tip: to tag a whole collection, right-click it in the Outliner, **Select Objects**, then press **+** on the tag row.
 
