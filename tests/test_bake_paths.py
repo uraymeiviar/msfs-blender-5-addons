@@ -801,13 +801,93 @@ def _test_source_grades():
           f'LO Density: {density["lo"]}; a face deleted: curvature {mesh["C_curv"]}, LO {mesh["C_lo"]["lo"]})')
 
 
-TESTS = [test_sources, test_blend, test_from_master, test_draw, test_source_grades]
+WRITE_REFERENCE = HERE / 'data' / 'write_row_reference.json'  # 0.195.0's files (recorded from tests/_work/old_195)
+WRITE = {}  # hand-off 6: write_ref=<json> (record the Write row's files) or write_cmp=<json> (compare with them)
+
+
+def _apply_whole_set(mat, layer):
+    """0.195.0's Apply of the whole texture set (no Write row then): apply_steps with no objects, the layer alone."""
+    s = bpy.context.scene.fss_ao_bake
+    keep = {k: getattr(s, k) for k in dir(s) if k.startswith('apply_') and isinstance(getattr(s, k), bool)}
+    try:
+        for k in keep:
+            setattr(s, k, False)
+        s.apply_ao, s.apply_albedo = layer == 'AO', layer == 'ALBEDO'
+        gen = sys.modules['fss_blender_tools.ao_bake_apply'].apply_steps(bpy.context, [mat], None)
+        while True:
+            try:
+                next(gen)
+            except StopIteration as stop:
+                reps = stop.value
+                break
+        assert not any(r.get('error') for r in reps), reps
+    finally:
+        for k, v in keep.items():
+            setattr(s, k, v)
+
+
+def test_write_row():
+    """Hand-off 6, finish line 5 (decision 60) for AO into the ORM texture and Albedo into the Base Color texture (T1,
+    in place), object B selected: Write Selected Objects Only and All Objects Sharing the Material. Each file's SHA-256
+    is recorded (write_ref=) or compared (write_cmp=) with 0.195.0's (run from tests/_work/old_195, an archive of
+    7ef721c, by this test): there Selected is the queued From Master, All the Apply of the whole set."""
+    build()
+    REF['mode'] = None  # its To Master jobs only make the masters (not cases of the 0.192.0 reference)
+    for n in 'ABCDE':
+        set_source(n, 'ao', 'TEXTURE_FILE', 'R', 'T2')
+        set_source(n, 'albedo', 'TEXTURE_FILE', None, 'T2')
+    run_tab(list('ABCDE'), 'AO')
+    run_tab(list('ABCDE'), 'ALBEDO')
+    mat = bpy.data.materials['SET_A']
+    a = mat.fss_ao_apply
+    a.target, a.albedo_target = 'ORM', 'SLOT'
+    pristine = WORK / 'T1.pristine.png'
+    shutil.copy2(PATHS['T1'], pristine)
+    before = core.read_png(str(pristine))[0]
+    has_write = hasattr(a, 'write')
+    out = {}
+    for layer in ('AO', 'ALBEDO'):
+        for how in ('SELECTED', 'ALL'):
+            shutil.copy2(pristine, PATHS['T1'])
+            if has_write:
+                a.write = how
+                run_tab(['B'], layer, 'FROM')
+            elif how == 'SELECTED':
+                run_tab(['B'], layer, 'FROM')
+            else:
+                _apply_whole_set(mat, layer)
+            data = Path(PATHS['T1']).read_bytes()
+            vals = core.read_png(PATHS['T1'])[0]
+            out[f'{layer} {how}'] = dict(sha256=hashlib.sha256(data).hexdigest(),
+                                         changed_px=int((vals != before).any(axis=2).sum()))
+    shutil.copy2(pristine, PATHS['T1'])
+    RESULTS['write_row'] = out
+    if WRITE.get('ref'):
+        Path(WRITE['ref']).write_text(json.dumps(out, indent=1, sort_keys=True) + '\n', encoding='utf-8')
+        print(f"RECORDED: the Write row's files into {WRITE['ref']}")
+    if WRITE.get('cmp'):
+        old = json.loads(Path(WRITE['cmp']).read_text(encoding='utf-8'))
+        old = old.get('files', old)
+        bad = {k: (old.get(k), v) for k, v in out.items() if (old.get(k) or {}).get('sha256') != v['sha256']}
+        RESULTS['write_row_vs_0_195_0'] = dict(compared=len(out), differ=bad)
+        assert not bad, bad
+    sel, whole = out['AO SELECTED']['changed_px'], out['AO ALL']['changed_px']
+    assert 0 < sel < whole, out
+    print(f'PASS: test_write_row ({json.dumps(out)}; '
+          + ('equal to 0.195.0' if WRITE.get('cmp') else 'not compared') + ')')
+
+
+TESTS = [test_sources, test_blend, test_from_master, test_draw, test_source_grades, test_write_row]
 
 
 def main():
     args = sys.argv[sys.argv.index('--') + 1:] if '--' in sys.argv else []
     only = next((a[5:].split(',') for a in args if a.startswith('only=')), None)
     keep_going = any(a == 'keep_going=1' for a in args)
+    WRITE.update(ref=next((a[10:] for a in args if a.startswith('write_ref=')), None),
+                 cmp=next((a[10:] for a in args if a.startswith('write_cmp=')), None))
+    if WRITE['ref'] is None and WRITE['cmp'] is None and WRITE_REFERENCE.is_file():
+        WRITE['cmp'] = str(WRITE_REFERENCE)
     if any(a == 'record=1' for a in args):
         REF['mode'] = 'record'
         if REF_ARRAYS.exists():

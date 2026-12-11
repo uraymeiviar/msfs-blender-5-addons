@@ -81,6 +81,17 @@ SPECS = (
     ('metal_comp', 'OBJECT', 'METAL', 'ENUM'),
     ('curv_comp', 'OBJECT', 'CURV', 'ENUM'),
     ('lo_comp', 'OBJECT', 'LO', 'ENUM'),
+    # bake panel hand-off 6: the Normal layer's To Master source and the space its normal map is read in
+    ('normal_source', 'OBJECT', 'NORMAL', 'ENUM'),
+    ('normal_map_space', 'OBJECT', 'NORMAL', 'ENUM'),
+    # decision 62: the Normal master's own layout (on the mesh, decision 48)
+    ('normal_master_layout', 'MESH', 'NORMAL', 'ENUM'),
+    ('normal_fold_angle', 'MESH', 'NORMAL', 'NUM'),
+    ('normal_shape_cut', 'MESH', 'NORMAL', 'NUM'),
+    ('normal_split_seams', 'MESH', 'NORMAL', 'BOOL'),
+    ('normal_density_mode', 'MESH', 'NORMAL', 'ENUM'),
+    ('normal_density_px_cm', 'MESH', 'NORMAL', 'NUM'),
+    ('normal_density_factor', 'MESH', 'NORMAL', 'NUM'),
 )
 SPEC = {k: dict(where=w, layer=layer, kind=kind) for k, w, layer, kind in SPECS}
 MESH_KEYS = tuple(k for k, w, _l, _k in SPECS if w == 'MESH')

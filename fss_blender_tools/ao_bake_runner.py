@@ -261,6 +261,8 @@ def update_index(entry):
     old = index.setdefault('masters', {}).get(entry['key'])
     if old and old.get('lo') and 'lo' not in entry:  # light-occlusion journal: an AO or channel bake keeps the LO
         entry['lo'] = old['lo']
+    if old and old.get('normal') and 'normal' not in entry:  # bake panel decision 62: so does the Normal (its own
+        entry['normal'] = old['normal']  # layout)
     index['masters'][entry['key']] = entry
     core.write_json(path, index, backup=True)
 
@@ -1290,7 +1292,7 @@ def move_aside(key, old, keep):
     for src, to in pairs:
         if os.path.isfile(src):
             os.replace(src, to)
-    rec = {k: v for k, v in old.items() if k not in ('older', 'channels', 'lo')}
+    rec = {k: v for k, v in old.items() if k not in ('older', 'channels', 'lo', 'normal')}
     rec.update(channels={g: v for g, v in (old.get('channels') or {}).items() if g in moved}, groups=moved,
                moved_at=time.strftime('%Y-%m-%d %H:%M:%S'))
     older[aid] = rec
@@ -2620,6 +2622,21 @@ def source_module():
         mod.init(globals(), core)
         _SRC['mod'] = mod
     return _SRC['mod']
+
+
+_NM = {}
+
+
+def normal_module():
+    """The Normal layer's To Master (bake panel redesign hand-off 6), loaded by file path like the core."""
+    if 'mod' not in _NM:
+        spec = importlib.util.spec_from_file_location('_fss_ao_bake_normal', os.path.join(HERE, 'ao_bake_normal.py'))
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules['_fss_ao_bake_normal'] = mod
+        spec.loader.exec_module(mod)
+        mod.init(globals(), core)
+        _NM['mod'] = mod
+    return _NM['mod']
 
 
 def run_item(item, coll):

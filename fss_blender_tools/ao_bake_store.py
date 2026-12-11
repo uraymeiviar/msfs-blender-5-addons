@@ -159,6 +159,27 @@ def layout_settings(scene, method='AUTO', s=None):
                 unit_scale=round(float(scene.unit_settings.scale_length), 6))
 
 
+class NormalLayoutView:
+    """Decision 62: a values.View read under the master layout's names from the Normal's own (normal_<name>)."""
+
+    def __init__(self, v):
+        self._v = v
+
+    def __getattr__(self, name):
+        return getattr(self._v, f'normal_{name}')
+
+
+def normal_layout_changed(item, entry, folder):
+    """Decision 62: the Normal master's layout was built with other settings than its own now (hand-off 1's Layout
+    Changed for the Normal's layout)."""
+    n = (entry or {}).get('normal')
+    if not n or not folder or not item.get('nm_layout'):
+        return False
+    if not os.path.isfile(core.master_paths(folder, item['key'], 'normal')[2]):
+        return False
+    return core.layout_key(core.recorded_layout(n)) != core.layout_key(item['nm_layout'])
+
+
 def layout_changed(item, entry, folder):
     """Hand-off 1, step 6 (decision 36): the master's layout was built with other settings than the panel's now (its
     recorded ones, core.layout_key). Not stale: the master stays as it is and Apply uses it; its next bake lays it out
@@ -904,11 +925,12 @@ def item_settings(scene, obj=None, mesh=None, source=None):
 # ---------------------------------------------------------------------------------------------------------------------
 
 COMPONENTS = ('R', 'G', 'B', 'A')
-SOURCE_LAYERS = ('ao', 'curv', 'lo', 'gi', 'albedo', 'rough', 'metal', 'emis')
-SLOT_PROPS = {'albedo': 'msfs_base_color_texture', 'emis': 'msfs_emissive_texture',
+SOURCE_LAYERS = ('ao', 'curv', 'lo', 'gi', 'albedo', 'rough', 'metal', 'emis', 'normal')
+SLOT_PROPS = {'albedo': 'msfs_base_color_texture', 'emis': 'msfs_emissive_texture', 'normal': 'msfs_normal_texture',
               'ao': 'msfs_occlusion_metallic_roughness_texture', 'rough': 'msfs_occlusion_metallic_roughness_texture',
               'metal': 'msfs_occlusion_metallic_roughness_texture'}  # ao_bake_apply's P_BASE, P_EMIS, P_ORM
-SLOT_WORDS = {'albedo': 'Base Color', 'emis': 'Emissive', 'ao': 'ORM', 'rough': 'ORM', 'metal': 'ORM'}
+SLOT_WORDS = {'albedo': 'Base Color', 'emis': 'Emissive', 'ao': 'ORM', 'rough': 'ORM', 'metal': 'ORM',
+              'normal': 'Normal'}
 
 
 def layer_source(scene, obj, g):
@@ -991,6 +1013,8 @@ def source_specs(scene, obj, source=None):
         comp_key = f'{g}_comp'
         if comp_key in values.SPEC:
             spec['comp'] = COMPONENTS.index(values.resolve(scene, comp_key, o))
+        if g == 'normal':  # bake panel hand-off 6: the space its normal map is read in
+            spec['space'] = str(values.resolve(scene, 'normal_map_space', o))
         if kind == 'TEXTURE_FILE':
             spec['path'], spec['uv'] = texture_file(o, g)
         elif kind == 'TEXTURE_SLOT' and g in SLOT_PROPS:
@@ -1710,6 +1734,13 @@ def refresh(context, relink=True, instances=None, blend_copies=None):
         lay_s = layout_settings(scene, layout, s=rv)  # hand-off 1: the layout settings, recorded with the master
         if lay_s.get('method') == 'AUTO' and lay_s.get('seams'):  # its marked seams (a change: Layout Changed)
             lay_s['seam_hash'] = core.seam_hash(core.tri_seams(ev, np.nonzero(np.isin(ev['mat'], set_mats))[0]))
+        # decision 62: the Normal master's own layout settings (its mesh's, else Default Settings' Normal)
+        nm_method = str(rv.normal_master_layout)
+        if nm_method == 'OBJECT_UV' and len({slots[m].name for m in set_mats}) != 1:
+            nm_method = 'AUTO'
+        nm_lay = layout_settings(scene, nm_method, s=NormalLayoutView(rv))
+        if nm_lay.get('method') == 'AUTO' and nm_lay.get('seams'):
+            nm_lay['seam_hash'] = core.seam_hash(core.tri_seams(ev, np.nonzero(np.isin(ev['mat'], set_mats))[0]))
         item = dict(key=stem, kind=kind, name=name, object=first.name, mesh=me.name, users=[o.name for o in objs],
                     uv=uv, mesh_hash=mh, topo_hash=th, tris_now=tris_now,
                     surround_hash=sur, occluders=occ, mover=mover, frame=frame,
@@ -1717,7 +1748,7 @@ def refresh(context, relink=True, instances=None, blend_copies=None):
                     pose_note=pose_note, posed=posed, copies=copies, combine=combine, ao_distance=dist,
                     falloff=falloff, falloff_curve=curve if falloff else None, against=against, pose_range=rng,
                     master_layout=layout, layout=lay_s, channels_only=chan, pose_combine=pose_combine(first, scene),
-                    lo_poses=None if shared else lo_frames(first, mover))
+                    lo_poses=None if shared else lo_frames(first, mover), nm_layout=nm_lay)
         if all_tris is not None:  # light-occlusion journal decision 75
             item['all_tris'] = all_tris
         item['tex_density'] = _texture_density(ev, uv, tex, skip)  # decision 38: the panel's ratio
@@ -1770,6 +1801,8 @@ def refresh(context, relink=True, instances=None, blend_copies=None):
         item['cm_grade'] = curv_grade(item, masters.get(stem), folder, want['curv_width'])
         item['dn_grade'] = dn_grade(item, masters.get(stem), folder, want['dn'])
         item['ch_grades'] = channel_grades(item, masters.get(stem), folder)
+        item['nm_grade'] = normal_grade(item, masters.get(stem), folder)  # bake panel hand-off 6
+        item['nm_layout_changed'] = normal_layout_changed(item, masters.get(stem), folder)  # decision 62
         item['lo_grades'] = lo_grades(item, masters.get(stem), folder, want['lo'],
                                       vl_names.get(item.get('object') or ''))
     _state.update(items=items, by_object=by_object, excluded=excluded, refreshed=time.time(), folder=folder,
@@ -1876,6 +1909,24 @@ def channel_grade(item, entry, folder, group):
         return 'MISSING'
     state = mesh_state(c, item, entry.get('tris'))  # decision 117
     if state == 'MESH' or faces_left_out(item, entry):  # decision 75: in the AO's layout
+        return 'MESH'
+    return 'SHAPE' if state == 'SHAPE' else 'UP_TO_DATE'
+
+
+def normal_grade(item, entry, folder):
+    """Bake panel hand-off 6: the normal master's grade (UP_TO_DATE, SHAPE, MESH, MISSING). Decision 59: made from
+    a source, so it follows its mesh alone, never the bake's settings; MISSING without its record or its files (the
+    image and its own layout's .normal.map and .normal.npz, decision 62). Layout Changed: normal_layout_changed."""
+    if not folder:
+        return 'MISSING'
+    n = (entry or {}).get('normal')
+    if not n:
+        return 'MISSING'
+    img, mp, npz = core.master_paths(folder, item['key'], 'normal')  # decision 62: its own layout
+    if not all(os.path.isfile(p) for p in (img, mp, npz)):
+        return 'MISSING'
+    state = mesh_state(n, item, n.get('tris'))
+    if state == 'MESH' or faces_left_out(item, n):
         return 'MESH'
     return 'SHAPE' if state == 'SHAPE' else 'UP_TO_DATE'
 
@@ -1996,6 +2047,8 @@ def regrade():
         item['cm_grade'] = curv_grade(item, masters.get(stem), folder, want['curv_width'])
         item['dn_grade'] = dn_grade(item, masters.get(stem), folder, want['dn'])
         item['ch_grades'] = channel_grades(item, masters.get(stem), folder)
+        item['nm_grade'] = normal_grade(item, masters.get(stem), folder)  # bake panel hand-off 6
+        item['nm_layout_changed'] = normal_layout_changed(item, masters.get(stem), folder)  # decision 62
         if want.get('lo') is not None:  # light-occlusion journal decision 16
             item['lo_grades'] = lo_grades(item, masters.get(stem), folder, want['lo'])
     _state['sets'] = texture_set_rows(_state['items'], masters)
@@ -2090,6 +2143,7 @@ def make_job(context, stems, test_delay_s=0.0, tile_px=0, test_tile_delay_s=0.0,
                         falloff_curve=item.get('falloff_curve') or 'LINEAR',
                         master_layout=item.get('master_layout') or 'AUTO',
                         layout=item.get('layout'),  # bake panel redesign hand-off 1
+                        nm_layout=item.get('nm_layout'),  # decision 62: the Normal master's own layout
                         pose_combine=item.get('pose_combine') or 'AVERAGE')
         ao, cm, dn = (what or {}).get(stem, (True, bool(scene.fss_ao_bake.curvature), False))
         job_item.update(ao=bool(ao), cm=bool(cm), dn=bool(dn))
