@@ -25,7 +25,7 @@ repository are in [../AGENTS.md](../AGENTS.md).
 | `uv_islands.py`, `uv_problems.py` | **UV Auto Packing** | The island list of the active object (each island as the packer forms it, its multiplier and density; a click selects its faces) and the problems of a texture set, one row each (shared meshes left out, users without a material, faces without UV area or without area) |
 | `uv_autoseam.py`, `uv_autoseam_core.py` | **UV Auto Seam** | Proposes UV seams on hard surface meshes keeping the current seams, normal splits, and distortion limits; Accept Proposed, Discard Proposed, Clear Current, Edit Mode selection, and report in Text Editor |
 | `visibility.py`, `visibility_core.py` | **UV Auto Packing > Visibility Scoring** | Probe-light visibility (UV decisions 124 to 130): included point, spot and area lights score each face by the brightness EEVEE shows (power, distance, cone, light threshold), shadows from cube maps rendered at each light, soft shadows from samples over the light's radius, the brightest of 2 to 10 animation steps; an island takes a weighted percentile of its faces, the most visible island is 1.0, every score is lifted by the Ambient (the floor Pack used to apply), and a darker touching island rises to its neighbour over the Step Limit (never lowered; UV decisions 133, 134); writes `<blend_name>.visibility`, Select Never Seen, Select Stale, report in Text Editor |
-| `ao_bake.py`, `ao_bake_store.py`, `ao_bake_apply.py`, `ao_bake_core.py`, `ao_bake_runner.py`, `ao_bake_copy.py`, `ao_bake_jxl.py`, `ao_bake_native.py` | **Bake** with **Run** | The bake of masters and their Apply into the texture sets (auto-bake journal, decisions 9 to 95): AO, curvature (CM) and the material channels Albedo, Roughness, Metal and Emissive, each from the scene (AO), the material or the vertex colour, stored per mesh in `<blend_name>.bake/` and copied into the textures by Apply. Start with [Bake: Current Design](#bake-current-design); the older sections below give the details of the options, FSS OptiX and the JPEG XL masters |
+| `ao_bake.py`, `ao_bake_panel.py`, `ao_bake_values.py`, `ao_bake_queue.py`, `ao_bake_store.py`, `ao_bake_core.py`, `ao_bake_runner.py`, `ao_bake_source.py`, `ao_bake_lo.py`, `ao_bake_lo_native.py`, `ao_bake_normal.py`, `ao_bake_normal_apply.py`, `ao_bake_apply.py`, `ao_bake_blend.py`, `ao_bake_paint.py`, `ao_bake_preview.py`, `ao_bake_preview_files.py`, `ao_bake_copy.py`, `ao_bake_jxl.py`, `ao_bake_native.py` | **Bake** with **Masters**, **Selected Objects** (a panel per layer), **Default Settings** and **Jobs Queue** | The masters of each mesh, stored in `<blend_name>.bake/`, in layers each with its own layout: AO, Curvature, LO and GI, Albedo, Roughness, Metal, Emissive and Normal; per layer Bake Master (from the geometry), To Master (from a source) and From Master (into the texture sets or the vertex colour), run as jobs of the jobs queue. Start with [Bake: Current Design](#bake-current-design); the older sections below give the details of the options, FSS OptiX and the JPEG XL masters |
 | `uv_heatmap.py` | **Heatmap** (tab FSS Tools) | Viewport heatmap: Distortion (conformal singular-value ratio), Density (relative to material median and object range), and Visibility (from `<blend_name>.visibility`), RizomUV-style diverging colours, legend, and evaluated Mirror/Array support |
 | `checks.py`, `name_check.py` | **Checks** (tab FSS Tools) | **Scan Names** (lists object and bone names that break FSS naming rules and renames them in batch; `@MERGE_` / `@NOMERGE_` allowed), **Fix Broken Bone Parents**, **Find Faces Without Area** (selects mesh objects, and their faces, with a world-space face area of at most 1e-6 cm^2) and **Find Faces Without UV Area** (selects mesh objects, and their faces, with a triangle without UV area inside an island with UV area, per texture set at its size: the needles that push islands out in packing), **Find Bent N-gons** (selects mesh objects, and their faces, with an n-gon of 5 or more corners whose split has a triangle more than 30 degrees off the face or without area: slivers that bake dark and shade wrong; auto-bake decision 104) and **Find Animations Not 0 to 100** (selects objects whose action or NLA strips break the project's frame rule, changes nothing) |
 
@@ -183,124 +183,140 @@ mesh objects.
 
 ## Bake: Current Design
 
-The entry point for an agent continuing the bake (0.107.0, auto-bake journal decisions up to 95). The decisions and
-their reasons are in [the auto-bake journal](../docs/journal/20261112.auto-bake-ao-curvature.md): read its latest
-session first, then the sessions named here. The artist's view is in [the artist guide](../docs/user/bake.md).
+The entry point for an agent continuing the bake (0.198.0: the bake-panel redesign's hand-offs 1 to 7 merged). The
+decisions and their reasons are in the journals: [the bake-panel redesign](../docs/journal/20261209.bake-panel-redesign.md)
+(decisions 1 to 62; the panel, the queue, the sources, the Normal, a layout per layer), [the auto-bake
+journal](../docs/journal/20261112.auto-bake-ao-curvature.md) (decisions 1 to 118: the master, Apply, the channels),
+the light-occlusion journal `20261128.light-occlusion-gi-bake.md` (LO and GI, the Preview, Blend) and the OptiX baker
+journal; read the latest session of each first. The artist's view is in [the artist guide](../docs/user/bake.md). The
+sections after this one describe options from before the redesign (their panel names are older); the code is the
+reference.
 
-**What it does.** A master is the baked values of one mesh (or one shared mesh) in a layout of its own, so it survives
-UV changes; Apply copies it into the texture set's textures in whatever UV layout the set has then. The layout
-(bake panel redesign journal, hand-off 1): Fold Unwrap (islands across folds up to 30 degrees, a shape cut at 0.5,
-split at marked seams), Per Face, or Object UV (decision 107, the object's UVs); its density 81.92 px/cm of surface or
-x Texture (4 x the median texel density, as before); the islands themselves placed by the FSS UV packer
-(`uv_fill.place`, the rectangle objective, quarter turns, 2 x GUTTER px apart, on whole pixels: hand-off B, 0.189.0),
-interlocked, each owning the pixels of its territory (`island_runs`: its footprint grown GUTTER steps, stored as row
-runs, `runs` in the `.ao.npz`), which the composition, the skirt's baked pixels (`skirt_ok`, the skirt's band the
-gutter) and the copy's reads use in place of the island rectangles. Masters stored before it keep their rectangles
-(hand-off 1 step 7: each rectangle packed by the FSS packer; before it on shelves), read as before; how a layout is
-packed never makes a master Layout Changed. The
-settings are recorded in the master's index entry (`layout`;
-none: the layout before them); other settings now show the master as Layout Changed, laid out anew by its next bake. Masters live in `<blend_name>.bake/` beside the `.blend`, with `index.json`
-(one entry per master: hashes, grades' inputs, the baker, the channels).
+**Masters and layers.** A master is the baked values of one mesh (one for all copies of a shared mesh), kept in
+`<blend_name>.bake/` beside the `.blend` with `index.json` (one entry per master: the hashes, each layer's record, the
+baker). Its layers (`ao_bake_core.LAYOUT_GROUPS`) are `ao`, `curv`, `lo` (LO and GI: one trace, one layout),
+`albedo`, `rough`, `metal`, `emis` and `normal`. Since decision 62 (`core.LAYER_LAYOUTS`, True) each layer is laid out,
+kept and graded on its own: its layout `<stem>.<g>.map` and `<stem>.<g>.npz` (`core.layout_paths`, `master_paths`,
+its record `core.layout_record`, written through `own_layout_fields`), its images `<stem>.<kind>.jxl`; no layer reads
+another's layout or needs its master. The layout settings are per layer, `<g>_master_layout`, `_fold_angle`,
+`_shape_cut`, `_split_seams`, `_density_mode`, `_density_px_cm`, `_density_factor` (Default Settings on the scene,
+per mesh with Default): Fold Unwrap (`AUTO`: islands across folds up to the angle, the shape cut, marked seams), Per
+Face, or Object UV; px/cm (81.92, LO 20.48) or x Texture (4, LO 1). The islands are placed by the FSS UV packer
+(`uv_fill.place`, the rectangle objective, hand-off B), each owning its territory's pixels (`island_runs`). A layer
+whose layout settings differ from its record is Layout Changed (`store.layer_layout_changed`,
+`normal_layout_changed`) and kept until it is made again. Older folders (P-7a): a curvature or channel of the shared
+`.ao.map`/`.ao.npz` of 0.195.0 reads it as its own (`core.reads_shared`) until it is written again, and
+`core.detach_shared` gives such layers the shared files as their own (hard links) before the AO's layout is rewritten;
+a layer adopts another layer's stored layout of the same mesh and settings (P-7d, hard link). Every layout file is
+written to a `.tmp` and replaced (`replace_file`), so a linked file is never changed in place. `ao_bake.migrate_layouts`
+copies the settings of General before decision 62 into every layer once per scene (`layouts_split`).
+`core.LAYER_LAYOUTS = False` keeps the rule before it for the locked references only.
 
-**Channels and their sources:**
-
-| Channel | Baked from | Files (`<stem>.<kind>.jxl`) | Apply target (in place / separate file) |
+| Layer | Made by | Images (`<stem>.<kind>.jxl`) | From Master (in place / separate file) |
 | :--- | :--- | :--- | :--- |
-| AO | the scene, traced (Cycles or FSS OptiX), poses and copies combined, denoised | `ao` (+ `ao.raw` before the denoise, `ao_vc` the vertex colour product) | ORM red / grey or ORM-layout file |
-| CM (curvature) | the geometry, in the AO's layout | `curv` | `<material>_curvature.png` (or the set's own name) in its output folder |
-| Albedo | the material (Base Color, before the MSFS `.Apply AO Group`), the vertex colour or the object's Custom colour | `albedo_r`, `albedo_g`, `albedo_b` (sRGB-encoded) | base colour slot / `<material>.albedo.png` |
-| Roughness, Metal | the material (Roughness, Metallic), the vertex colour's green, blue, or the object's Custom value | `rough`, `metal` (linear) | ORM green, blue / `<material>.roughness.png`, `.metal.png` (grey 16-bit) |
-| Emissive | the material (Emission Color, not its strength), the vertex colour or the object's Custom colour | `emis_r`, `emis_g`, `emis_b` (sRGB-encoded) | emissive slot / `<material>.emissive.png` |
+| AO | Bake Master: traced (Cycles or FSS OptiX), frames and copies combined, denoised (OIDN or the Surface Filter); To Master from a source | `ao` (+ `ao.raw` before the denoise, `ao_vc` the vertex colour product) | ORM red / `<material>_COMP_RGB16.png`, grey or ORM layout |
+| Curvature | Bake Master: from the edges, through the Glider baker (GPU, else its CPU `AoCurvature`; the add-on's Python without the exe); To Master | `curv` | `<material>_curvature.png` (16-bit grey) |
+| LO, GI | Bake Master (`ao_bake_lo.py`: Cycles DIFFUSE, or FSS OptiX through `ao_bake_lo_native.py`; the light from the Light Portals); To Master | `lo`, `gi_r`, `gi_g`, `gi_b` | `<material>.lo.png`, `.gi.png`; LO into the occlusion through Apply's Occlusion |
+| Albedo, Roughness, Metal, Emissive | To Master only: Material (Cycles `EMIT` of the Principled BSDF's socket, `channel_item`), Vertex Color, Custom (the runner), Texture Slot, Texture File (`ao_bake_source.py`) | `albedo_r/g/b`, `rough`, `metal`, `emis_r/g/b` | base colour slot, ORM green and blue, emissive slot / `<material>_ALBD_RGB16.png`, `.roughness.png`, `.metal.png`, `.emissive.png` |
+| Normal | To Master only (`ao_bake_normal.py`): Texture Slot, Texture File (tangent space DirectX or object space), Material (Cycles' Normal bake in object space), Mesh | `normal` (object space, float32 RGB, lossless; written in tiles by `fss_ao_normal_write_tiles`, read paged) | Normal slot at its size and depth / `<material>.normal.png` 16-bit RGB; Tangent (MikkTSpace of the set's UV map, DirectX) or Object (`ao_bake_normal_apply.py`) |
 
-Every channel shares the master's layout (`<stem>.ao.npz`, `<stem>.ao.map`). Decision 81: a bake keeps the layout
-while the mesh is unchanged (the mesh hash ignores UVs); a new layout (mesh changed or no master) removes the channels
-that bake does not bake.
+**Values per object** (`ao_bake_values.py`, decisions 6, 7, 16, 17, 48, 52): `SPECS` lists each value of a layer
+panel, where it lives (`MESH`: what shapes the master, `mesh.fss_ao_shared`, so every copy shares it; `OBJECT`: the
+sources, Read, `obj.fss_ao_bake`) and its kind. A number is stored as `v_<key>_mode` (Default, Manual) and `v_<key>`;
+an on/off value or a choice as one enum `v_<key>` whose item 0 is Default; nothing is stored at Default, so older files
+read Default everywhere. Default is the scene's `fss_ao_bake` (Default Settings). `values.view(scene, obj)` gives the
+resolved values under the scene properties' names, so the store and the runner read an object's values as they read
+the scene's. The per-object values older than the redesign (AO Occluders and their list, Frames, Frame Blending, LO
+Frames, Flatten LO, the Light Occluders, Shared Mesh Blending, Bake Copy) keep their own properties (`values.OLD`). A
+value that differs across the selection: `values.differs`, set for all by `fss.bake_value_to_selected`. The Custom
+values (`<g>_value`, `albedo_alpha`) are the object's own, without Default.
 
-**The flow:**
+**Grades** (`store.refresh`, `regrade`): per master the AO's `grade` (`UP_TO_DATE`, `SURROUNDINGS`, `SHAPE`, `MESH`,
+`MISSING`) and `dn_grade`; `curv_grade` (its own layout: `MISSING`, `MESH`, `SHAPE`, `WIDTH`; `NEEDS_AO` only under
+the old rule); `lo_grades` (`SETTINGS`, `FLATTEN`, `WHITE` besides the mesh's); `channel_grades`; `normal_grade`;
+`lay_changed` per layer. `SHAPE` is bake decision 117 (the same triangles, `core.mesh_state`). Decision 59: a layer
+written from a source (`store.from_source`: its record's `baker` is `source`) is graded by its mesh and its layout
+alone, never by a bake setting. The panel maps the grades to its states (`ao_bake_panel.layer_state`, `STATE_NAMES`);
+Masters counts them per layer, or with All each master under its worst (`state_counts`, `RANK`).
 
-1. **Refresh** (`ao_bake_store.refresh`): per mesh with a texture set an item with its key (stem), mesh hash,
-   surroundings hash (occluders by the scene rule in C++, poses, copies, settings), grade (`UP_TO_DATE`,
-   `SURROUNDINGS`, `MESH`, `MISSING`), the curvature's and denoise's grades and a grade per material channel
-   (decision 80: only the mesh makes one stale). Shared meshes: one item, its copies listed; One Instance bakes the
-   copy chosen from the selection (decision 77, `bake_instances`).
-2. **Bake** (`FSS_OT_AOBakeStart`, a job of the jobs queue below): a job file (`make_job`, the ticked channels,
-   the vertex colour sources) for a second Blender on a snapshot of the file (`ao_bake_runner.py`, never saved): per master the layout
-   (`layout_for`), the AO in tiles and bands (Cycles, or `aobaker.exe` through `ao_bake_native.py`), then the
-   curvature, the denoise and the channels (`channel_item`: a temporary mesh of the master's triangles with every
-   attribute of the evaluated mesh; an Emission material routed from the Principled BSDF's socket, or from a Color
-   Attribute node for a vertex colour source; Cycles `EMIT` at Channel Samples, default 64).
-3. **Apply** (`ao_bake_apply.py`, a job of the jobs queue below): per texture set and ticked channel,
-   `ao_bake_core.copy_master` in the C++ DLL (`ao_bake_copy.py`, `lib/ao_copy/`, source `native/ao_copy/`), with padding (decision 78: beyond a fold
-   over 30 degrees the padding continues its own face; decision 118: every texel a face touches is filled, a texel
-   whose centre no face covers as padding step 1 with the value of the touching face nearest its centre, the padding
-   growing from it too up to its width; between objects a covered centre first, then the smaller step, at step 1 a
-   touched texel before another's padding and the nearer face of two), Soften and the per-object rule; a channel
-   whose mesh changed is applied anyway, with a warning (decisions 73, 85); faces without a master keep their
-   pixels. Each master's
-   whole copy, its bands, Soften's folds and candidate edges and the padding's hinge included, is one DLL call
-   (`fss_ao_copy_run`, light-occlusion journal decision 46); the masters are copied on several worker threads at
-   once and written in their order (decision 44). Apply AO's
-   **Occlusion** (light-occlusion journal decisions 38 and 39, `fss_ao_bake.apply_occlusion`): AO, or one of the
-   Preview's two LO and AO combinations (B x AO + (1 - B) x LO\*M, AO x (B + (1 - B) x LO\*M)) with the Preview's M
-   Level, Contrast, Pivot and B; then the LO is copied first at the target's size into an in-memory `PreviewTarget`
-   (with Flatten LO), the AO as always, and the combination (`fss_ao_occlusion` in the DLL, the Preview nodes'
-   arithmetic) is written where the AO goes; texels without an LO value keep the AO, and the report names the
-   formula, the values and the objects whose LO was missing, stale or flattened. GI is not written.
-4. **Fetch** (`fss.ao_fetch_vertex_color`, in `ao_bake_apply.py`): the masters read at every face corner into the
-   colour attribute named by Read (decisions 93, 94).
+**The panel** (`ao_bake_panel.py`, decision 2): `FSS_PT_ao_bake` (in `ao_bake.py`: why the bake is unavailable, the
+progress of a bake started outside the queue, the reports) holds Masters, Selected Objects with one panel per layer
+(`LAYER_PANELS`, tabs per `LAYERS`: Bake Master, To Master, From Master), Default Settings (General and
+`DEFAULT_PANELS`, Reset per `DEFAULT_KEYS`) and the Jobs Queue (`ao_bake_queue.FSS_PT_AOQueue`). Each tab's Enqueue
+(`fss.bake_enqueue`) turns the tab into a job: `job_spec` gives its kind and the overrides of the scene's bake and
+apply ticks, `enqueue_problem` why it cannot. In Edit Mode the To Master of AO and the channels paints the object's
+value on the selected faces at once (`ao_bake_paint.paint`). The tabs' window-manager state is
+`WindowManager.fss_bake_panel` (not saved). The panels write nothing while drawing. `fss.ao_run` (the Run grid before
+the redesign) stays as an operator for scripts and the suites, not drawn.
 
-**The jobs queue** (`ao_bake_queue.py`, [the bake-panel journal](../docs/journal/20261209.bake-panel-redesign.md),
-hand-off 2, decisions 1, 8, 9, 13, 29, 40, 41): Run (`fss.ao_run`) adds the ticked bake and the ticked Apply as two
-jobs, the bake first, and runs the queue when it is idle. A job keeps the selected objects by name, each mesh's hash,
-the active object, the frame and copies of the stored settings at the click (the scene's Bake settings, the objects'
-and meshes' own, the texture sets' Apply settings); they replace the panel's values while the job plans and writes
-its snapshot (Apply: while each of its steps runs), then the panel's come back. A bake job runs `FSS_OT_AOBakeStart`'s
-`_plan` and `_launch` in a second Blender; an Apply job runs `apply_steps` on the queue's timer in this Blender
-(Skip for layers baked for an older mesh). An object renamed, deleted or with another mesh hash at the job's start,
-or a failed bake, fails the job and stops the queue. Pause: a `pause` file makes the runner stop after the current
-tile (FSS OptiX inside it); every tile of a master of several tiles is kept as it is baked (`TileStore`, in
-`<bake>/paused/`), a paused master keeps them with what they were baked for, and the resumed job (`resume` in the job
-file, the items not finished) reads them back at their tile size when the master, its surroundings and the settings
-are unchanged, so the composition gives the master of a bake without a pause; Apply pauses between texture set
-layers (`apply_steps(skip=)`). The queue lives in memory (cleared at a file load).
+**The jobs queue** (`ao_bake_queue.py`, hand-off 2, decisions 1, 8, 9, 13, 29, 40, 41): a job is one Enqueue click of
+kind `BAKE` (Bake Master; To Master is a bake job with `to_master`, and `to_blend` for Blend with Master), `APPLY`
+(From Master into the texture sets) or `FETCH` (From Master into the vertex colour). It keeps the selected objects by
+name, each mesh's hash, the active object, the frame and copies of the stored settings at the click (the scene's, the
+objects' and meshes' own, the texture sets' Apply settings); they replace the panel's values while the job plans and
+writes its snapshot (Apply: while each of its steps runs), then the panel's come back. A bake job runs
+`FSS_OT_AOBakeStart`'s `_plan` (Missing and Stale per master, `store.bake_auto`; To Master: `_plan_to_master`, every
+selected master) and `_launch` in a second Blender (`ao_bake_runner.py`) on a snapshot written when the job starts; an
+Apply job runs `apply_steps` on the queue's timer in this Blender, skipping a layer baked for an older mesh
+(`outdated='KEEP'`). An object renamed, deleted or with another mesh hash at the job's start, or a failed bake, fails
+the job and stops the queue; Run continues with the next pending job. Pause: a `pause` file makes the runner stop
+after the current tile (FSS OptiX inside it); the tiles of a paused master are kept (`TileStore`, `<bake>/paused/`)
+and read back by the resumed job when the master, its surroundings and its settings are unchanged; Apply pauses between
+texture sets (`apply_steps(skip=)`). The queue lives in memory (cleared at a file load).
 
-**Vertex colour sources** (decisions 88 to 95): per channel a checkbox (AO from red, Roughness from green, Metal from
-blue, Albedo and Emissive from RGB), Overwrite or Multiply (Multiply edits the master, compounds, and acts as Overwrite
-without a master), the attribute read by name in the snapshot: the mesh's second colour attribute by default (Read),
-or the active one; values linear. The exporter writes one colour attribute per mesh (the render one; the merge and
-MSFS 2020 the active one), so the second is not exported while it is neither.
+**In the second Blender** (`ao_bake_runner.py`, `run_layers`): per master the AO traced (tiles and bands, Cycles or
+`aobaker.exe` through `ao_bake_native.py`), then the curvature as its own layer, then the denoise; the material
+channels in one pass per equal layout settings (`channel_item`, `channel_pass`); LO and GI items after every other
+(`ao_bake_lo.py`); To Master's sources through `ao_bake_source.direct_item` (the texel work in the DLL: `source_window`,
+`source_blend`) and the Normal through `ao_bake_normal.normal_item`. The AO's Surface Filter takes an up-to-date
+curvature master as its guide (decision 26), resampled into the AO's layout when the two layouts differ
+(`core.resample_guide`, `fss_ao_resample`); without one it denoises without the guide and the report says so. An AO
+bake writes no curvature.
 
-**Custom values and colours** (decisions 99, 100): Albedo, Roughness, Metal and Emissive take Material, Vertex Color
-or Custom as one choice (`<g>_source`, kept in the `vc_<g>` and `cv_<g>` booleans). Custom bakes the object's own
-`fss_ao_bake.<g>_value` (a linear colour for Albedo and Emissive; the copy the channels come from, sent per job item as
-`custom_values`); Overwrite by default, Multiply as for a vertex colour source; a Custom emissive is not combined over
-a shared mesh's copies. Decision 101: a Custom channel is written straight into the master without Cycles. A kept
-layout: the value on exactly the stored map's filled pixels (the baked ones and their margins, what Apply reads), 0
-elsewhere, the stored codes kept (`_MapRows`); the map's filled pixels are not fed back as baked ones, which would grow
-the margin twice. A new layout: the pixels Cycles fills for another group of the bake, else the core's and the skirt's
-by `raster_window`, composed as a baked channel (the map is written from them). Samples 0 in the index, baker `Custom
-value` when no channel needed Cycles; `FSS_AO_BAKE_CUSTOM_CYCLES` (tests) bakes it through an Emission shader as
-before.
+**From Master** (`ao_bake_apply.py`, a job of the queue): per texture set and layer `ao_bake_core.copy_master` in the
+C++ DLL (`ao_bake_copy.py`, `lib/ao_copy/`, source `native/ao_copy/`, interface 18) with padding (decision 78: beyond
+a fold over 30 degrees the padding continues its own face; decision 118: every texel a face touches is filled, the
+covered centre first), Soften, Strength, the Edge Filter and the per-object rule (P47). Decision 60: each texture set's
+`fss_ao_apply.write` (Default: the scene's `apply_write`, Selected Objects Only): All Objects Sharing the Material passes
+no objects to `apply_steps`, so the whole set is written. The targets are the set's: `target` (AO, Roughness and Metal:
+Separate File or ORM Texture), `albedo_target`, `emis_target`, `normal_target`; Curvature, LO and GI are separate files
+only. A Shape Changed layer is copied and listed, a Mesh Changed one skipped in the queue (its texels kept), a missing
+AO written white. Apply AO's Occlusion (`apply_occlusion`, light-occlusion journal decisions 38 and 39): the AO, or one
+of the Preview's two LO and AO mixes with the Preview's M Level, Contrast, Pivot and B, combined per texel in the DLL
+(`fss_ao_occlusion`); GI is not written into the occlusion. The occlusion's Dither (`fss_ao_apply.dither`,
+`apply_dither`) belongs to the occlusion-dither journal (`20261210.occlusion-dither.md`), which holds back its artist
+guide.
+
+**Fetch** (`fetch_vertex_color`, decisions 93, 94): the masters read at every face corner into the colour attribute
+each object's Read names (the second, `FSS_Bake` added beside an only one, or the active one): ORM (AO, roughness,
+metal in red, green, blue), Albedo, Emissive, LO (its component) or GI. **Blend** (`ao_bake_blend.py`): Bake Master's
+Blend of the AO and LO (the current frame as one view, mixed into the masters; refused for a Shape Changed master) and
+To Master's Blend with Master of every layer but the Normal (Most Lit, Darkest, Multiply, Average), each with one undo
+step per master in the bake folder's undo folder (`fss.ao_blend_undo`, on the selected objects). **Preview**
+(`ao_bake_preview.py`, `ao_bake_preview_files.py`): a layer copied as Apply would write it into preview images shown by
+the materials' nodes, stored copies updated for changed objects only.
 
 **Visibility** (decision 102): the targets and occluders are the meshes the view layer shows, whatever a 3D view
 shows (`ao_bake_store.shown`: the collections' exclude and hide flags, the object's `hide_viewport` and `hide_get`),
 not `visible_get`, which follows the local view of the 3D view an operator runs in. A bake started in local view thus
-takes the same objects as the Refresh at file opening, which has no 3D view.
+takes the same objects as one started outside it. Tags (`store.bake_exclusion`, `is_occluder`, `is_lo_blocker`):
+Skip-AO-Bake gives a master of the material channels only (`channels_only`, decision 110); No Texture, Invisible,
+Light Portal and Decal give none; No Export changes nothing in the bake.
 
 **Required libraries:** `fss_ao_copy.dll` and libjxl (`lib/jxl/`); without them the panel says why and its operators
 refuse (apply-native-copy decision 6). FSS OptiX (`lib/ao_baker/`, Git LFS) is optional: Cycles bakes without it.
 Building `native/ao_copy` uses `build.cmd` under the CPU rule of the maintainer's global instructions
 (`cpucap.exe 50`, at most 12 compiler threads).
 
-**Entry sessions of the journal:** 15 (the master's design), 17 to 23 (storage, tiles, paging), 29 and 37 (poses,
-occluders, shared meshes), 50 to 52 (Run panel, apply anyway, the panel named Bake), 56 to 58 (One Instance), 60
-(padding at folds), 61 to 75 (material channels, Run grid, vertex colour sources, Fetch). Tests: `tests/test_ao_bake.py`
-(`test_material_channels`, `test_vertex_color_channels`, `test_vertex_color_fetch` for the newest work), `tests/test_panels.py`,
-`tests/test_ao_copy_native.py`, `tests/test_ao_bake_native.py`, `tests/test_ao_bake_native_job.py`; the reference
-values in `tests/data/` are locked (never record them again).
+**Tests** (one Blender at a time, see [tests/README.md](../tests/README.md)): `tests/test_bake_panel.py` and
+`tests/test_panels.py` (the panels), `tests/test_bake_paths.py` (the sources, Blend, the targets, the Write row),
+`tests/test_layer_layouts.py` (decision 62), `tests/test_normal_layer.py`, `tests/test_ao_bake_queue.py`,
+`tests/test_master_layout.py`, `tests/test_ao_copy_native.py`, `tests/test_lo_gi_bake.py` and `tests/test_ao_bake.py`
+(run under the rule before decision 62); the multi-frame bakes only by hand (`tests/multi_pose_bakes.py`, decision
+58). The reference values in `tests/data/` are locked (never record them again).
 
-**Open:** the received-light emissive (decision 83, a later hand-off); the maintainer's feedback on the material
-channels and vertex colours in a live Blender (Sessions 63, 69, 75 list what was not verified).
+**Open:** `test_copies_poses` (5 views where 1 is expected) and `test_poses`' dependence on the checkout's path
+(Session 31); the received-light emissive (auto-bake decision 83).
 
 ## AO Bake Options
 
