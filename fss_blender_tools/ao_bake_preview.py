@@ -563,7 +563,8 @@ def _master_files(folder, stem, kind):
     """The files a copy of this kind reads of a master (its images, its layout's map and npz)."""
     core = apply_mod.core
     if kind in core.CHANNEL_KINDS:
-        return core.channel_paths(folder, stem, kind, True) + list(core.master_paths(folder, stem)[1:])
+        return core.channel_paths(folder, stem, kind, True) + list(  # bake panel decision 62: its own layout
+            core.master_paths(folder, stem, core.CHANNEL_KINDS[kind][0])[1:])
     if kind == 'normal':  # bake panel hand-off 6, decision 62: its own layout
         return list(core.master_paths(folder, stem, 'normal'))
     if kind in core.LO_KINDS:

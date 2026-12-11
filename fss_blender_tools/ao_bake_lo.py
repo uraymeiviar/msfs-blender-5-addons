@@ -622,11 +622,52 @@ def native_scene(bk):
 # One master's LO and GI
 # ---------------------------------------------------------------------------------------------------------------------
 
-def lo_layout(key, mh, tri_src, pos, tris, cnm, D, s=None, seam=None, poly=None):
+def lo_layout_of(item, key, mh, tri_src, pos, tris, cnm, uvpx, seam=None, poly=None):
+    """The LO layout of an item: (m, kept, D, D_ao, frac). Bake panel decision 62 (hand-off 7): LO's own layout
+    settings (item['layouts']['lo']; its density its own, px/cm or x Texture, not a fraction of the AO's), kept while
+    the mesh and those settings are the stored layout's (a layout of 0.197.0 read by core.lo_recorded_layout); D_ao
+    and frac None. The rule before it (core.LAYER_LAYOUTS off): the AO master's islands at its density / LO Density.
+    m None: no face with UV area."""
+    if core.LAYER_LAYOUTS:
+        lay_s = R.item_layout(item, 'lo')
+        if lay_s.get('method') == 'OBJECT_UV':
+            lay_s = dict(core.LAYOUT_LEGACY, **{k: v for k, v in lay_s.items() if k != 'method'}, method='AUTO')
+        D = core.layout_density(pos, tris, uvpx, lay_s)
+        if D <= 0:
+            return None, False, D, None, None
+        m, kept = lo_layout(key, mh, tri_src, pos, tris, cnm, D, lay_s, seam=seam, poly=poly, own=True)
+        return m, kept, D, None, None
+    st = lo_set()
+    old = R._index_entry(key)
+    if old and old.get('mesh_hash') == mh and float(old.get('density') or 0) > 0:
+        D_ao, lay_s = float(old['density']), core.recorded_layout(old)  # hand-off 1: the AO master's islands
+    else:
+        lay_s = R.item_layout(item)  # hand-off 1: the layout settings of a new AO master (decision 38's density)
+        D_ao = core.layout_density(pos, tris, uvpx, lay_s)
+    if D_ao <= 0:
+        return None, False, D_ao, D_ao, None
+    frac = int(st['density'])
+    D = D_ao / frac
+    m, kept = lo_layout(key, mh, tri_src, pos, tris, cnm, D, lay_s, seam=seam, poly=poly)
+    return m, kept, D, D_ao, frac
+
+
+def lo_record_layout(m, kept, old_lo):
+    """The layout fields of an LO record: decision 62, its own (layout_own; a kept layout's recorded settings, a
+    layout of 0.197.0 translated by core.lo_recorded_layout); before it, as hand-off 1 recorded them."""
+    if core.LAYER_LAYOUTS:
+        lay = core.lo_recorded_layout(old_lo) if (kept and old_lo) else m.get('layout')
+        return dict(layout=lay, layout_own=True)
+    return dict(layout=(old_lo or {}).get('layout') if kept and old_lo else m.get('layout'))
+
+
+def lo_layout(key, mh, tri_src, pos, tris, cnm, D, s=None, seam=None, poly=None, own=False):
     """The LO layout: kept while the mesh, the LO density and the layout settings (bake panel redesign hand-off 1) are
     the stored layout's (built again at its density, or the stored islands when that differs, as the AO's decisions 81
     and 114); else a new one at density D (the AO master's islands: core.build_layout with the AO master's settings s
-    at the LO density; an Object UV AO master's LO is laid out by Fold Unwrap). Returns (m, kept)."""
+    at the LO density; an Object UV AO master's LO is laid out by Fold Unwrap). Returns (m, kept). Decision 62
+    (own): LO's own settings s, kept while the mesh and the settings are the stored layout's (decision 81: whatever
+    density the settings give now)."""
     s = dict(s or core.LAYOUT_LEGACY)
     if s.get('method') == 'OBJECT_UV':
         s = dict(core.LAYOUT_LEGACY, **{k: v for k, v in s.items() if k != 'method'})
@@ -635,9 +676,12 @@ def lo_layout(key, mh, tri_src, pos, tris, cnm, D, s=None, seam=None, poly=None)
     old = (R._index_entry(key) or {}).get('lo') or {}
     _img, mp, npz = core.master_paths(R.FOLDER, key, 'lo')
     lay = None
-    if (old.get('mesh_hash') == mh and abs(float(old.get('density') or 0.0) - D) <= 1e-9 * max(D, 1.0)
-            and core.layout_key(core.recorded_layout(old)) == core.layout_key(s)
-            and os.path.isfile(mp) and os.path.isfile(npz)):
+    if own:
+        same = core.layout_key(core.lo_recorded_layout(old)) == core.layout_key(s)
+    else:
+        same = (abs(float(old.get('density') or 0.0) - D) <= 1e-9 * max(D, 1.0)
+                and core.layout_key(core.recorded_layout(old)) == core.layout_key(s))
+    if old.get('mesh_hash') == mh and same and os.path.isfile(mp) and os.path.isfile(npz):
         try:
             with np.load(npz) as z:
                 lay = core._layout(z)
@@ -707,19 +751,17 @@ def lo_item(item):
     uvpx = ev['uv'][uv_name][tri_src] * size[:, None, None]
     old = R._index_entry(key)
     seam, poly = core.tri_seams(ev, tri_src), ev['poly'][tri_src]
-    if old and old.get('mesh_hash') == mh and float(old.get('density') or 0) > 0:
-        D_ao, d_from = float(old['density']), 'the AO master'
-        lay_s = core.recorded_layout(old)  # hand-off 1: the AO master's islands
+    if core.LAYER_LAYOUTS:
+        d_from = "LO's own layout settings"  # decision 62
+    elif old and old.get('mesh_hash') == mh and float(old.get('density') or 0) > 0:
+        d_from = 'the AO master'
     else:
-        lay_s = R.item_layout(item)  # hand-off 1: the layout settings of a new AO master (decision 38's density)
-        D_ao, d_from = core.layout_density(pos, tris, uvpx, lay_s), 'the layout settings (no AO master of this mesh)'
+        d_from = 'the layout settings (no AO master of this mesh)'
     del ev, pos_w, cn
-    if D_ao <= 0:
-        return dict(status='skipped', reason='no face with UV area')
-    frac = int(st['density'])
-    D = D_ao / frac
     tb = time.time()
-    m, kept = lo_layout(key, mh, tri_src, pos, tris, cnm, D, lay_s, seam=seam, poly=poly)
+    m, kept, D, D_ao, frac = lo_layout_of(item, key, mh, tri_src, pos, tris, cnm, uvpx, seam=seam, poly=poly)
+    if m is None:
+        return dict(status='skipped', reason='no face with UV area')
     t_build = time.time() - tb
     W, H = int(m['W']), int(m['H'])
     lo_scene()
@@ -745,7 +787,9 @@ def lo_item(item):
     tiles = core.tile_grid(W, H, tile)
     n = len(tiles)
     R.log(f"  {item['name']}: {' and '.join(core.LO_NAMES[g] for g in groups)} by {baker}, LO master {W} x {H} px "
-          f"({'its layout kept' if kept else 'a new layout'}; 1/{frac} of {D_ao:.6g} px/m from {d_from}), tile "
+          f"({'its layout kept' if kept else 'a new layout'}; "
+          + (f"{float(m['density']):.6g} px/m from {d_from}" if frac is None
+             else f"1/{frac} of {D_ao:.6g} px/m from {d_from}") + "), tile "
           f"{tile} px, {n} tile(s); {len(views)} view(s)" + (f', copies {combine.lower()}' if combine else '')
           + (', poses Most Lit' if any(v['most_lit'] for v in views) else '')
           + f"; {samples} samples, {int(st['bounces'])} bounces, bounce surfaces "
@@ -1050,9 +1094,9 @@ def lo_item(item):
                          baker_version=bk.version if bk is not None else bpy.app.version_string,
                          baker_why=(R.NATIVE['why'] or None) if bk is None and R.BAKER != 'CYCLES' else None,
                          map_differs_px=int(differs))
-    entry['lo'] = dict(W=W, H=H, density=float(D), ao_density=float(D_ao), fraction=frac, mesh_hash=mh,
-                       tris=int(len(tri_src)), islands=int(m['n_islands']), layers=layers,
-                       layout=(old.get('lo') or {}).get('layout') if kept and old else m.get('layout'),  # hand-off 1
+    entry['lo'] = dict(W=W, H=H, density=float(D), ao_density=None if D_ao is None else float(D_ao), fraction=frac,
+                       mesh_hash=mh, tris=int(len(tri_src)), islands=int(m['n_islands']), layers=layers,
+                       **lo_record_layout(m, kept, (old or {}).get('lo')),  # hand-off 1; decision 62
                        times=dict(build_s=round(t_build, 3), bake_s=round(times['bake'], 3),
                                   **(dict(trace_s=round(times['trace'], 3), native_scene_s=round(times['scene'], 3),
                                           target_s=round(times['target'], 3)) if bk is not None else {}),

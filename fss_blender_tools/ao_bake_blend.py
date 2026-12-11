@@ -87,7 +87,10 @@ def _lo_problem(folder, entry, item, g, want_density, mode):
         return 'the mesh changed since its bake'
     if gr == 'SHAPE':  # bake decision 117
         return 'the shape changed since its bake (bake it with Replace first)'
-    if int(((entry or {}).get('lo') or {}).get('fraction') or 0) != int(want_density):
+    if core.LAYER_LAYOUTS:  # bake panel decision 62: LO's own layout settings
+        if (item.get('lay_changed') or {}).get('lo'):
+            return "LO's layout settings changed since its bake"
+    elif int(((entry or {}).get('lo') or {}).get('fraction') or 0) != int(want_density):
         return 'LO Density changed since its bake'
     if g == 'gi' and mode != 'AVERAGE' and base.get('lo', 'MISSING') in ('MISSING', 'MESH'):
         return 'GI follows the LO: no LO master'
@@ -154,7 +157,8 @@ def prepare(folder, stems):
     index = dict(schema=core.SCHEMA, settings={}, masters={k: masters[k] for k in stems if k in masters})
     core.write_json(os.path.join(scratch, core.INDEX), index)
     for stem in stems:
-        for ext in ('.ao.map', '.ao.npz', '.lo.map', '.lo.npz'):
+        # bake panel decision 62: every layer's own layout (the curvature's, LO's), the shared one of 0.195.0
+        for ext in [f'.{g}.{e}' for g in ('ao', 'curv', 'lo') + core.CHANNEL_GROUPS for e in ('map', 'npz')]:
             src = os.path.join(folder, stem + ext)
             if os.path.isfile(src):
                 shutil.copyfile(src, os.path.join(scratch, stem + ext))

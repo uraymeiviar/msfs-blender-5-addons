@@ -61,7 +61,8 @@ RUNNER = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'ao_bake_runne
 GRADES = ('UP_TO_DATE', 'SURROUNDINGS', 'SHAPE', 'MESH', 'MISSING')
 # decision 55: a master's curvature: up to date, baked at another width, missing, or waiting for an AO bake (no AO
 # master or its mesh changed: the curvature is written in the AO master's layout)
-CURV_GRADES = ('UP_TO_DATE', 'WIDTH', 'MISSING', 'NEEDS_AO')
+CURV_GRADES = ('UP_TO_DATE', 'WIDTH', 'MISSING', 'NEEDS_AO', 'SHAPE', 'MESH')  # bake panel decision 62: in its own
+# layout the curvature never needs an AO master: SHAPE and MESH as every layer's (NEEDS_AO only under the old rule)
 # decision 56: a master's denoise against the panel's: as set, to re-run (from the raw bake kept beside it), or waiting
 # for an AO bake (no master, its mesh changed, or its raw bake is gone)
 DN_GRADES = ('UP_TO_DATE', 'STALE', 'NEEDS_AO')
@@ -159,14 +160,53 @@ def layout_settings(scene, method='AUTO', s=None):
                 unit_scale=round(float(scene.unit_settings.scale_length), 6))
 
 
-class NormalLayoutView:
+class NormalLayoutView(values.LayoutView):
     """Decision 62: a values.View read under the master layout's names from the Normal's own (normal_<name>)."""
 
     def __init__(self, v):
-        self._v = v
+        super().__init__(v, 'normal')
 
-    def __getattr__(self, name):
-        return getattr(self._v, f'normal_{name}')
+
+def layout_view(v, prefix):
+    """Decision 62 (hand-off 7): a layer's own layout settings (<prefix>_<key>) of v (a values.View or the scene's
+    settings); under the rule before it (core.LAYER_LAYOUTS off) the master layout's of General (the Normal its own
+    since hand-off 6)."""
+    if prefix == 'normal' or core.LAYER_LAYOUTS:
+        return values.LayoutView(v, prefix)
+    return v
+
+
+lo_recorded_layout = core.lo_recorded_layout  # decision 62
+
+
+def layer_layout_changed(item, entry, folder, g):
+    """Decision 62: a layer's own layout was built with other settings than its own now (hand-off 1's Layout Changed,
+    per layer). The AO: layout_changed; the curvature and channels: their layout's record (P-7a: the shared layout's,
+    the entry's, while they read it); LO: lo_recorded_layout; the Normal: normal_layout_changed."""
+    if g == 'ao':
+        return layout_changed(item, entry, folder)
+    if g == 'normal':
+        return normal_layout_changed(item, entry, folder)
+    want = (item.get('layouts') or {}).get(g)
+    if entry is None or not folder or not want or not core.LAYER_LAYOUTS:
+        return False
+    if g == 'lo':
+        lo = entry.get('lo') or {}
+        if not lo.get('layers') or not os.path.isfile(core.master_paths(folder, item['key'], 'lo')[2]):
+            return False
+        return core.layout_key(lo_recorded_layout(lo)) != core.layout_key(want)
+    have = entry.get('curvature') if g == 'curv' else (entry.get('channels') or {}).get(g)
+    if not have or not os.path.isfile(core.layout_paths(folder, item['key'], g)[1]):
+        return False
+    rec = core.layout_record(entry, g)
+    if rec.get('layout') is None and want.get('method') == 'OBJECT_UV':
+        return False
+    return core.layout_key(core.recorded_layout(rec)) != core.layout_key(want)
+
+
+def layers_layout_changed(item, entry, folder):
+    """{layer: True} of the layers whose own layout settings changed (decision 62)."""
+    return {g: True for g in core.LAYOUT_GROUPS if layer_layout_changed(item, entry, folder, g)}
 
 
 def normal_layout_changed(item, entry, folder):
@@ -1110,11 +1150,15 @@ def lo_grade(item, entry, folder, group, want):
         return 'MESH'
     if state == 'SHAPE':
         return 'SHAPE'
+    have = lay.get('settings')
+    if core.LAYER_LAYOUTS:  # bake panel decision 62: the LO's density is its layout's (Layout Changed), not a setting
+        have = {k: v for k, v in (have or {}).items() if k != 'density'}
+        want = {k: v for k, v in want.items() if k != 'density'}
     if from_source(lay):  # bake panel journal decision 59: made by another tool, not by the LO settings or poses
-        return 'SETTINGS' if (lay.get('settings') or {}).get('density') != want.get('density') else 'UP_TO_DATE'
-    if (lay.get('settings') or {}).get('grey', 0) is None:  # decision 25: baked with no surface using the grey
+        return 'SETTINGS' if (have or {}).get('density') != want.get('density') else 'UP_TO_DATE'
+    if (have or {}).get('grey', 0) is None:  # decision 25: baked with no surface using the grey
         want = dict(want, grey=None)
-    if lay.get('settings') != want:
+    if have != want:
         return 'SETTINGS'
     # decision 47: the LO Poses; a master baked before it holds no 'poses': up to date only when it was baked in one
     # pose (not Most Lit) and is wanted in one
@@ -1245,6 +1289,7 @@ def lo_job_items(context, lo, blend=False):
         job_item = dict(key=stem, layer='LO', lo=list(groups), kind=item['kind'], name=item['name'],
                         object=item['object'], uv=item['uv'], skip_slots=item['skip_slots'], tex_size=item['tex_size'],
                         mesh_hash=item['mesh_hash'], occluder_mode=mode, occluders=occ,
+                        layouts=item.get('layouts'),  # bake panel decision 62: LO's own layout
                         poses=item.get('lo_poses'),  # decisions 47 and 68: LO Poses
                         portals=list(names.get('portals') or ()), decals=list(names.get('decals') or ()),
                         lo_movers=len(names.get('movers') or ()),
@@ -1719,10 +1764,12 @@ def refresh(context, relink=True, instances=None, blend_copies=None):
         # decision 107: an Object UV master for an object whose baked faces are in one texture set; its key holds the
         # UVs of those faces and the texture size, so a UV change makes it stale
         layout = 'AUTO'
+        ao_v = layout_view(rv, 'ao')  # bake panel decision 62: the AO's own layout settings
+        one_set = len({slots[m].name for m in set_mats}) == 1
         # decision 62: the first user's own sets, as before (other users' materials leave the master's key alone)
-        if rv.master_layout == 'PER_FACE':  # hand-off 1: every polygon its own island
+        if ao_v.master_layout == 'PER_FACE':  # hand-off 1: every polygon its own island
             layout = 'PER_FACE'
-        if rv.master_layout == 'OBJECT_UV' and len({slots[m].name for m in set_mats}) == 1:
+        if ao_v.master_layout == 'OBJECT_UV' and one_set:
             layout = 'OBJECT_UV'
             sel_t = np.isin(ev['mat'], np.array(set_mats))
             uvh = hashlib.sha1(np.ascontiguousarray(ev['uv'][uv][sel_t], np.float32).tobytes()).hexdigest()
@@ -1731,16 +1778,33 @@ def refresh(context, relink=True, instances=None, blend_copies=None):
                 sur = _hash(dict(sur=sur, **lay_key))
             else:
                 sur = _hash(dict(key, **lay_key))
-        lay_s = layout_settings(scene, layout, s=rv)  # hand-off 1: the layout settings, recorded with the master
-        if lay_s.get('method') == 'AUTO' and lay_s.get('seams'):  # its marked seams (a change: Layout Changed)
-            lay_s['seam_hash'] = core.seam_hash(core.tri_seams(ev, np.nonzero(np.isin(ev['mat'], set_mats))[0]))
+        seam_h = []  # the marked seams' hash, computed once for the layers that split at them
+
+        def with_seams(d):
+            if d.get('method') == 'AUTO' and d.get('seams'):  # its marked seams (a change: Layout Changed)
+                if not seam_h:
+                    seam_h.append(core.seam_hash(core.tri_seams(ev, np.nonzero(np.isin(ev['mat'], set_mats))[0])))
+                d['seam_hash'] = seam_h[0]
+            return d
+        lay_s = with_seams(layout_settings(scene, layout, s=ao_v))  # hand-off 1: recorded with the master
+
+        def layer_lay(p):
+            """Decision 62: a layer's own layout settings (its mesh's, else Default Settings' of the layer); Object
+            UV for one texture set only, never for LO (laid out by Fold Unwrap, as before)."""
+            v = layout_view(rv, p)
+            meth = str(v.master_layout)
+            if meth == 'OBJECT_UV' and (not one_set or p == 'lo'):
+                meth = 'AUTO'
+            d = with_seams(layout_settings(scene, meth, s=v))
+            if p == 'lo' and not core.LAYOUT_RULE:  # the tests' recorded values: the rule before hand-off 1 at LO
+                d['density'] = core.DENSITY_FACTOR / int(rv.lo_density)  # Density's share
+            return d
         # decision 62: the Normal master's own layout settings (its mesh's, else Default Settings' Normal)
-        nm_method = str(rv.normal_master_layout)
-        if nm_method == 'OBJECT_UV' and len({slots[m].name for m in set_mats}) != 1:
-            nm_method = 'AUTO'
-        nm_lay = layout_settings(scene, nm_method, s=NormalLayoutView(rv))
-        if nm_lay.get('method') == 'AUTO' and nm_lay.get('seams'):
-            nm_lay['seam_hash'] = core.seam_hash(core.tri_seams(ev, np.nonzero(np.isin(ev['mat'], set_mats))[0]))
+        nm_lay = layer_lay('normal')
+        layouts = dict(ao=lay_s, normal=nm_lay)  # hand-off 7: every layer's own (under the old rule the AO's)
+        for p in ('curv', 'albedo', 'rough', 'metal', 'emis'):
+            layouts[p] = layer_lay(p) if core.LAYER_LAYOUTS else lay_s
+        layouts['lo'] = layer_lay('lo') if core.LAYER_LAYOUTS else None
         item = dict(key=stem, kind=kind, name=name, object=first.name, mesh=me.name, users=[o.name for o in objs],
                     uv=uv, mesh_hash=mh, topo_hash=th, tris_now=tris_now,
                     surround_hash=sur, occluders=occ, mover=mover, frame=frame,
@@ -1748,7 +1812,7 @@ def refresh(context, relink=True, instances=None, blend_copies=None):
                     pose_note=pose_note, posed=posed, copies=copies, combine=combine, ao_distance=dist,
                     falloff=falloff, falloff_curve=curve if falloff else None, against=against, pose_range=rng,
                     master_layout=layout, layout=lay_s, channels_only=chan, pose_combine=pose_combine(first, scene),
-                    lo_poses=None if shared else lo_frames(first, mover), nm_layout=nm_lay)
+                    lo_poses=None if shared else lo_frames(first, mover), nm_layout=nm_lay, layouts=layouts)
         if all_tris is not None:  # light-occlusion journal decision 75
             item['all_tris'] = all_tris
         item['tex_density'] = _texture_density(ev, uv, tex, skip)  # decision 38: the panel's ratio
@@ -1803,6 +1867,7 @@ def refresh(context, relink=True, instances=None, blend_copies=None):
         item['ch_grades'] = channel_grades(item, masters.get(stem), folder)
         item['nm_grade'] = normal_grade(item, masters.get(stem), folder)  # bake panel hand-off 6
         item['nm_layout_changed'] = normal_layout_changed(item, masters.get(stem), folder)  # decision 62
+        item['lay_changed'] = layers_layout_changed(item, masters.get(stem), folder)  # hand-off 7, per layer
         item['lo_grades'] = lo_grades(item, masters.get(stem), folder, want['lo'],
                                       vl_names.get(item.get('object') or ''))
     _state.update(items=items, by_object=by_object, excluded=excluded, refreshed=time.time(), folder=folder,
@@ -1854,8 +1919,24 @@ def from_source(rec):
 def curv_grade(item, entry, folder, width):
     """Decision 55: the state of a master's curvature (CURV_GRADES); item['grade'] is its AO grade. Decision 59 of
     the bake panel journal: a curvature from a source is up to date until its mesh changes, whatever the width, and
-    with or without an AO master."""
+    with or without an AO master. Bake panel decision 62 (hand-off 7): the curvature in its own layout (or, P-7a, the
+    shared one it still reads) is graded by its own mesh record: MISSING without its image or layout, MESH or SHAPE
+    when written for another mesh, WIDTH (a bake's, not a source's) at another width; it never needs an AO master."""
     c = (entry or {}).get('curvature')
+    if core.LAYER_LAYOUTS:
+        if not c or not folder or not os.path.isfile(core.image_paths(folder, item['key'], 'curv')[0]):
+            return 'MISSING'
+        if not os.path.isfile(core.layout_paths(folder, item['key'], 'curv')[1]):
+            return 'MISSING'
+        lay = core.layout_record(entry, 'curv')
+        state = mesh_state(core.layer_mesh_record(entry, 'curv'), item, lay.get('tris'))
+        if state == 'MESH' or faces_left_out(item, lay):
+            return 'MESH'
+        if state == 'SHAPE':
+            return 'SHAPE'
+        if not from_source(c) and round(float(c.get('width', -1.0)), 6) != round(float(width), 6):
+            return 'WIDTH'
+        return 'UP_TO_DATE'
     if from_source(c):
         if not folder or not os.path.isfile(core.image_paths(folder, item['key'], 'curv')[0]):
             return 'MISSING'
@@ -1895,7 +1976,7 @@ def channel_grade(item, entry, folder, group):
     aid, rec = core.layer_source(folder, item['key'], entry, group)
     if aid:  # light-occlusion journal decision 57: in an older layout (baked for an older mesh)
         stem = core.layout_stem(item['key'], aid)
-        _img, mp, npz = core.master_paths(folder, stem)
+        _img, mp, npz = core.master_paths(folder, stem, core.CHANNEL_KINDS[group][0])
         ok = all(os.path.isfile(p) for p in core.channel_paths(folder, stem, group) + [mp, npz])
         if not ok:
             return 'MISSING'
@@ -1904,11 +1985,13 @@ def channel_grade(item, entry, folder, group):
     c = ((entry or {}).get('channels') or {}).get(group)
     if not c:
         return 'MISSING'
-    _img, mp, npz = core.master_paths(folder, item['key'])
+    # bake panel decision 62: its own layout (P-7a: the shared one while it reads it)
+    _img, mp, npz = core.master_paths(folder, item['key'], core.CHANNEL_KINDS[group][0])
     if not all(os.path.isfile(p) for p in core.channel_paths(folder, item['key'], group) + [mp, npz]):
         return 'MISSING'
-    state = mesh_state(c, item, entry.get('tris'))  # decision 117
-    if state == 'MESH' or faces_left_out(item, entry):  # decision 75: in the AO's layout
+    lay = core.layout_record(entry, group)
+    state = mesh_state(c, item, lay.get('tris'))  # decision 117
+    if state == 'MESH' or faces_left_out(item, lay):  # decision 75: in its layout
         return 'MESH'
     return 'SHAPE' if state == 'SHAPE' else 'UP_TO_DATE'
 
@@ -1978,16 +2061,24 @@ def bake_choice(stems, want_ao, want_cm, selected, denoise=None):
     ticked, the curvature is written with it (the layout may change). Decision 56: with AO ticked, a master whose AO
     is up to date but whose denoise is not gets the filter again from its raw bake (dn, no rays); when the curvature
     guides the denoise (denoise: the options, None off; a master's own from its Refresh, hand-off 3a), a stale
-    curvature is written first, CM ticked or not."""
+    curvature is written first, CM ticked or not. Bake panel decision 62 (hand-off 7): the curvature is a layer of its
+    own, in its own layout: baked when ticked and not up to date (Selected: when ticked), never because the AO is or
+    because it guides the denoise (the denoise uses an up-to-date curvature when there is one), never waiting for an
+    AO master."""
     what, needs_ao = {}, []
     for stem in stems:
         it = _state['items'][stem]
         if it.get('channels_only'):  # decision 110: no AO, curvature or denoise
             continue
-        dn_opts = it['want'].get('dn') if it.get('want') else denoise  # hand-off 3a: the master's own denoise
-        guide = dn_opts is not None and dn_opts.get('curv_mode', 'OFF') != 'OFF'
         ao = want_ao and (selected or it['grade'] != 'UP_TO_DATE')
         dn = want_ao and not ao and it.get('dn_grade') == 'STALE'
+        if core.LAYER_LAYOUTS:
+            cm = want_cm and (selected or it.get('cm_grade') != 'UP_TO_DATE')
+            if ao or cm or dn:
+                what[stem] = (ao, cm, dn)
+            continue
+        dn_opts = it['want'].get('dn') if it.get('want') else denoise  # hand-off 3a: the master's own denoise
+        guide = dn_opts is not None and dn_opts.get('curv_mode', 'OFF') != 'OFF'
         cm = want_cm and (ao or selected or it.get('cm_grade') != 'UP_TO_DATE')
         if guide and (ao or dn) and (ao or it.get('cm_grade') != 'UP_TO_DATE'):
             cm = True
@@ -2049,6 +2140,7 @@ def regrade():
         item['ch_grades'] = channel_grades(item, masters.get(stem), folder)
         item['nm_grade'] = normal_grade(item, masters.get(stem), folder)  # bake panel hand-off 6
         item['nm_layout_changed'] = normal_layout_changed(item, masters.get(stem), folder)  # decision 62
+        item['lay_changed'] = layers_layout_changed(item, masters.get(stem), folder)  # hand-off 7, per layer
         if want.get('lo') is not None:  # light-occlusion journal decision 16
             item['lo_grades'] = lo_grades(item, masters.get(stem), folder, want['lo'])
     _state['sets'] = texture_set_rows(_state['items'], masters)
@@ -2144,6 +2236,7 @@ def make_job(context, stems, test_delay_s=0.0, tile_px=0, test_tile_delay_s=0.0,
                         master_layout=item.get('master_layout') or 'AUTO',
                         layout=item.get('layout'),  # bake panel redesign hand-off 1
                         nm_layout=item.get('nm_layout'),  # decision 62: the Normal master's own layout
+                        layouts=item.get('layouts'),  # hand-off 7: every layer's own
                         pose_combine=item.get('pose_combine') or 'AVERAGE')
         ao, cm, dn = (what or {}).get(stem, (True, bool(scene.fss_ao_bake.curvature), False))
         job_item.update(ao=bool(ao), cm=bool(cm), dn=bool(dn))
@@ -2175,7 +2268,8 @@ def make_job(context, stems, test_delay_s=0.0, tile_px=0, test_tile_delay_s=0.0,
     job = dict(schema=core.SCHEMA, blend=bpy.data.filepath, source=source, folder=folder, settings=settings_dict(scene),
                items=items, created=time.strftime('%Y-%m-%d %H:%M:%S'), test_delay_s=float(test_delay_s),
                tile_px=int(tile_px), test_tile_delay_s=float(test_tile_delay_s), baker_window=bool(baker_window),
-               pause_folder=pause_folder(), resume=bool(resume))
+               pause_folder=pause_folder(), resume=bool(resume),
+               layer_layouts=bool(core.LAYER_LAYOUTS))  # bake panel decision 62 (off: the tests' old rule)
     path = os.path.join(folder, 'job.json')
     core.write_json(path, job)  # light-occlusion journal decision 50: safe against a crash
     return path

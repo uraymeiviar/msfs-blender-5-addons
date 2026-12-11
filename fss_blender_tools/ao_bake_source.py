@@ -38,6 +38,7 @@ replaced (tests/data/bake_paths_reference.json). This module plans (the sources,
 the undo; a texture file is read by the C++ PNG reader, or by Blender for another format, and handed to the DLL as its
 stored values."""
 
+import json
 import os
 import shutil
 import time
@@ -351,7 +352,14 @@ def to_master_item(item, coll):
     results = []
     if legacy or vc_ao:
         results.append((yield from R.channel_item(dict(item, channels=legacy, cm=False), coll, ao=vc_ao)))
-    if direct:
+    if direct and core.LAYER_LAYOUTS:  # bake panel decision 62: the layers of one layout's settings at a time
+        passes = {}
+        for g in direct:
+            k = json.dumps(core.layout_key(R.item_layout(item, g)), sort_keys=True, default=str)
+            passes.setdefault(k, []).append(g)
+        for gs in passes.values():
+            results.append((yield from direct_item(item, gs, 'ao')))
+    elif direct:
         results.append((yield from direct_item(item, direct, 'ao')))
     if normal:
         results.append((yield from R.normal_module().normal_item(item, coll)))
@@ -422,31 +430,31 @@ def direct_item(item, groups, layout):
         return dict(status='skipped', reason='; '.join(notes) or 'no source')
     old = R._index_entry(key)
     older = dict((old or {}).get('older') or {})
-    if layout == 'lo':
-        lo = R.lo_module()
-        st = lo.lo_set()
-        if old and old.get('mesh_hash') == mh and float(old.get('density') or 0) > 0:
-            D_ao, lay_s = float(old['density']), core.recorded_layout(old)
-        else:
-            lay_s = R.item_layout(item)
-            D_ao = core.layout_density(pos, tris, uvpx, lay_s)
-        if D_ao <= 0:
+    lo = R.lo_module() if layout == 'lo' else None
+    st = lo.lo_set() if lo is not None else None
+    if layout == 'lo':  # bake panel decision 62: LO's own layout (lo_layout_of)
+        m, kept, D, D_ao, frac = lo.lo_layout_of(item, key, mh, tri_src, pos, tris, cnm, uvpx, seam=seam, poly=poly)
+        if m is None:
             return dict(status='skipped', reason='no face with UV area')
-        frac = int(st['density'])
-        D = D_ao / frac
-        m, kept = lo.lo_layout(key, mh, tri_src, pos, tris, cnm, D, lay_s, seam=seam, poly=poly)
     else:
-        D = core.layout_density(pos, tris, uvpx, R.item_layout(item))
+        lay_g = groups[0] if core.LAYER_LAYOUTS else 'ao'  # decision 62: the layer's own layout
+        D = core.layout_density(pos, tris, uvpx, R.item_layout(item, lay_g))
         if D <= 0:
             return dict(status='skipped', reason='no face with UV area')
-        m, kept, old = R.layout_for(item, mh, tri_src, pos, tris, cnm, D, uvpx, seam=seam, poly=poly)
+        m, kept, old = R.layout_for(item, mh, tri_src, pos, tris, cnm, D, uvpx, seam=seam, poly=poly, g=lay_g)
     W, H = int(m['W']), int(m['H'])
     # Blend with Master (decision 19): onto the layer's current image in a kept layout, else as Replace
     bl = to_blend()
     mode = {}
+    def now_in_it(g):  # decision 62: the layer's image is in the layout kept (its own or, P-7a, the shared one)
+        if not kept or layout == 'lo' or not core.LAYER_LAYOUTS:
+            return kept
+        here = os.path.normcase(os.path.abspath(m['stored'][1]))
+        return here == os.path.normcase(os.path.abspath(core.layout_paths(R.FOLDER, key, g)[1]))
+
     for g in groups:
         paths = [core.image_paths(R.FOLDER, key, k)[0] for k in KINDS[g]]
-        have = kept and all(os.path.isfile(p) for p in paths) and group_record(old, g) is not None
+        have = now_in_it(g) and all(os.path.isfile(p) for p in paths) and group_record(old, g) is not None
         if bl is not None and have:
             mode[g] = bl['mode']
         else:
@@ -508,10 +516,13 @@ def direct_item(item, groups, layout):
 
     writers, finished = [], False
     replaced = []
+    own = layout == 'ao' and core.LAYER_LAYOUTS  # decision 62: these layers' own layout
+    stored_map = m['stored'][0] if (own and kept and m.get('stored')) else None
     try:
         for j, (g, c, k) in enumerate(kinds):
             writers.append(core.ChannelWriter(R.FOLDER, key, k, W, H, threads=threads,
-                                              map_mode=(None if j else ('check' if kept else 'write'))))
+                                              map_mode=(None if j else ('check' if kept else 'write')),
+                                              check_path=stored_map if not j else None))
         lib = core.jxl()
 
         def rows_of(j, g, c, k):
@@ -531,7 +542,7 @@ def direct_item(item, groups, layout):
         meta = dict(schema=core.SCHEMA, key=key, kind=item['kind'], name=item['name'], object=obj.name, mesh_hash=mh,
                     **core.method_settings())
         if layout == 'lo':
-            meta.update(layer='lo', density=float(D), fraction=frac)
+            meta.update(layer='lo', density=float(D), fraction=frac)  # frac None: LO's own (decision 62)
         elif m.get('object_uv'):
             meta['object_uv'] = m['object_uv']
         blended = [g for g in groups if mode[g] != 'OVERWRITE']
@@ -539,7 +550,11 @@ def direct_item(item, groups, layout):
         if 'ao' in groups:
             gone = [core.image_paths(R.FOLDER, key, k)[0] for k in ('ao.raw', 'ao_vc')]
         undo = save_undo(key, blended, old, replaced + [p for p in gone if 'ao' in blended], []) if blended else None
-        if layout == 'ao' and not kept:  # light-occlusion journal decision 57, as channel_item
+        if own and 'ao' in groups and not kept:  # P-7a: the layers reading the shared layout keep it as their own
+            cur_entry = R._index_entry(key)
+            if core.detach_shared(R.FOLDER, key, cur_entry):
+                R.update_index(cur_entry)
+        if layout == 'ao' and not kept and not own:  # light-occlusion journal decision 57, as channel_item
             older, moved = R.move_aside(key, old, set(groups))
             if moved:
                 R.log(f"  {item['name']}: a new layout: {', '.join(moved)} kept in its older layout")
@@ -551,6 +566,12 @@ def direct_item(item, groups, layout):
             R._remove_files([p for g in core.LO_GROUPS for p in core.lo_paths(R.FOLDER, key, g)])
         for w_ in writers:
             w_.commit(m, tri_src, meta)
+        if own:  # decision 62: the pass's layout, each layer's own (P-7d: one link each)
+            lead = core.own_layout_paths(R.FOLDER, key, core.group_of(kinds[0][2]))
+            if stored_map:
+                core.link_layout(m['stored'], lead)
+            for g in groups[1:]:
+                core.link_layout(lead, core.own_layout_paths(R.FOLDER, key, g))
         R._remove_files(gone)
         for g in groups:  # decision 111: the albedo's alpha of an earlier Custom no longer matches
             if g in core.CHANNEL_EXTRA and mode[g] == 'OVERWRITE':
@@ -562,7 +583,8 @@ def direct_item(item, groups, layout):
                 w_.abort()
     differs = writers[0].map_differs if kept else 0
     stamp = time.strftime('%Y-%m-%d %H:%M:%S')
-    entry = R._index_entry(key) if (kept or layout == 'lo') else None
+    entry = R._index_entry(key) if (kept or layout == 'lo' or own) else None
+    lay_rec = core.own_layout_fields(m, tri_src, R.layout_record(m, kept, None)) if own else {}
     if layout == 'ao':
         if entry is None:  # a new layout: an entry of the layout and these layers (the others missing)
             entry = dict(key=key, kind=item['kind'], name=item['name'], object=obj.name, mesh=obj.data.name,
@@ -593,14 +615,18 @@ def direct_item(item, groups, layout):
             if mode[g] == 'OVERWRITE':
                 entry['denoise'] = None
             entry.update(mesh_hash=mh, topo_hash=th, baked_at=stamp)
+            if own:  # decision 62: the AO's layout is the entry's
+                entry.update({k: v for k, v in lay_rec.items() if k != 'own_layout'})
             entry.pop('ao_blends', None)
         elif g == 'curv':
             entry['curvature'] = dict(width=float(R.SET.get('curv_width') or core.CURV_WIDTH), edges=0, seconds=0.0,
                                       baker='source', source=source, baked_at=stamp)
+            if own:  # decision 62: its own layout and mesh
+                entry['curvature'].update(lay_rec, mesh_hash=mh, topo_hash=th)
         elif g in core.CHANNEL_GROUPS:
             ch = dict(entry.get('channels') or {})
             ch[g] = dict(mesh_hash=mh, topo_hash=th, baked_at=stamp, samples=0, object=src_obj.name, skipped=[],
-                         map_differs_px=int(differs), source=source)
+                         map_differs_px=int(differs), source=source, **lay_rec)
             entry['channels'] = ch
     if layout == 'lo':
         old_lo = entry.get('lo') or {}
@@ -614,9 +640,9 @@ def direct_item(item, groups, layout):
                 source['weight'] = float(bl['weight'])
             layers[g] = dict(mesh_hash=mh, topo_hash=th, settings=dict(st), baked_at=stamp, poses=pose_key,
                              most_lit=False, denoise=None, baker='source', source=source, map_differs_px=int(differs))
-        entry['lo'] = dict(old_lo, W=W, H=H, density=float(D), ao_density=float(D_ao), fraction=frac, mesh_hash=mh,
-                           tris=int(len(tri_src)), islands=int(m['n_islands']), layers=layers,
-                           layout=old_lo.get('layout') if kept else m.get('layout'))
+        entry['lo'] = dict(old_lo, W=W, H=H, density=float(D), ao_density=None if D_ao is None else float(D_ao),
+                           fraction=frac, mesh_hash=mh, tris=int(len(tri_src)), islands=int(m['n_islands']),
+                           layers=layers, **lo.lo_record_layout(m, kept, old_lo))
     R.update_index(entry)
     if undo is not None:
         finish_undo(key, undo)

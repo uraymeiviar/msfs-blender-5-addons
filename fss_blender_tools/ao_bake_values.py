@@ -92,7 +92,25 @@ SPECS = (
     ('normal_density_mode', 'MESH', 'NORMAL', 'ENUM'),
     ('normal_density_px_cm', 'MESH', 'NORMAL', 'NUM'),
     ('normal_density_factor', 'MESH', 'NORMAL', 'NUM'),
-)
+) + tuple(  # decision 62 (hand-off 7): every layer's own layout, the Normal's scheme (on the mesh, decision 48)
+    (f'{p}_{k}', 'MESH', layer, kind) for p, layer in (('ao', 'AO'), ('curv', 'CURV'), ('lo', 'LO'), ('albedo', 'ALBEDO'),
+                                                       ('rough', 'ROUGH'), ('metal', 'METAL'), ('emis', 'EMIS'))
+    for k, kind in (('master_layout', 'ENUM'), ('fold_angle', 'NUM'), ('shape_cut', 'NUM'), ('split_seams', 'BOOL'),
+                    ('density_mode', 'ENUM'), ('density_px_cm', 'NUM'), ('density_factor', 'NUM')))
+LAYOUT_PREFIXES = ('ao', 'curv', 'lo', 'albedo', 'rough', 'metal', 'emis', 'normal')  # decision 62: <prefix>_<key>
+LAYOUT_KEYS = ('master_layout', 'fold_angle', 'shape_cut', 'split_seams', 'density_mode', 'density_px_cm',
+               'density_factor')
+
+
+class LayoutView:
+    """Decision 62: a values.View (or the scene's settings) read under the master layout's names from one layer's own
+    settings (<prefix>_<name>), as layout_settings reads them."""
+
+    def __init__(self, v, prefix):
+        self._v, self._p = v, prefix
+
+    def __getattr__(self, name):
+        return getattr(self._v, f'{self._p}_{name}')
 SPEC = {k: dict(where=w, layer=layer, kind=kind) for k, w, layer, kind in SPECS}
 MESH_KEYS = tuple(k for k, w, _l, _k in SPECS if w == 'MESH')
 OBJECT_KEYS = tuple(k for k, w, _l, _k in SPECS if w == 'OBJECT')
@@ -346,6 +364,17 @@ def differs(key, objs):
         elif v != first:
             return True
     return False
+
+
+def copy_raw(group, key, to_key):
+    """Decision 62's migration: a value of one key copied, as stored, to another key of the same kind in the group."""
+    names = [('v_' + key, 'v_' + to_key)] + ([(f'v_{key}_mode', f'v_{to_key}_mode')] if SPEC[key]['kind'] == 'NUM'
+                                             else [])
+    for a, b in names:
+        if a in group.keys():
+            group[b] = group[a]
+        elif b in group.keys():
+            del group[b]
 
 
 def copy_value(key, src, dst):

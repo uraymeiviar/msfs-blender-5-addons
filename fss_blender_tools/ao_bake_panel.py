@@ -93,17 +93,21 @@ def layer_state(item, layer):
         if item.get('dn_grade') == 'STALE':
             return 'DENOISE'
         return 'LAYOUT' if item.get('layout_changed') else 'UP_TO_DATE'
+    lay = item.get('lay_changed') or {}  # decision 62 (hand-off 7): a layer's own layout settings changed
+
+    def own(g, grade):
+        return 'LAYOUT' if grade == 'UP_TO_DATE' and lay.get(g) else grade
     if layer == 'CURV':
-        return None if item.get('channels_only') else item.get('cm_grade', 'MISSING')
+        return None if item.get('channels_only') else own('curv', item.get('cm_grade', 'MISSING'))
     if layer in ('LO', 'GI'):
         if item.get('channels_only'):
             return None
-        return (item.get('lo_grades') or {}).get(layer.lower(), 'MISSING')
+        return own('lo', (item.get('lo_grades') or {}).get(layer.lower(), 'MISSING'))
     if layer == 'NORMAL':  # hand-off 6; decision 62: Layout Changed of its own layout
         g = item.get('nm_grade', 'MISSING')
         return 'LAYOUT' if g == 'UP_TO_DATE' and item.get('nm_layout_changed') else g
     g = LAYER[layer]['group']
-    return (item.get('ch_grades') or {}).get(g, 'MISSING')
+    return own(g, (item.get('ch_grades') or {}).get(g, 'MISSING'))
 
 
 def has_layer(item, layer):
@@ -177,6 +181,89 @@ def motion_text(obj, item):
     elif src.get('pose_note'):
         second = src['pose_note']
     return what, second
+
+
+LAYOUT_PREFIX = dict(AO='ao', CURV='curv', LO='lo', ALBEDO='albedo', ROUGH='rough', METAL='metal', EMIS='emis',
+                     NORMAL='normal')  # bake panel decision 62 (hand-off 7): each layer's own layout settings
+LAYOUT_SUFFIXES = ('master_layout', 'fold_angle', 'shape_cut', 'split_seams', 'density_mode', 'density_px_cm',
+                   'density_factor')
+
+
+def layout_prefix(layer):
+    """The prefix of a layer's own layout settings (<prefix>_<key>), None under the rule before decision 62 (General's,
+    the Normal its own)."""
+    from . import ao_bake_core as core
+    if layer == 'NORMAL' or core.LAYER_LAYOUTS:
+        return LAYOUT_PREFIX.get(layer)
+    return None
+
+
+def layer_size(item, layer):
+    """Decision 38 per layer (decision 62): (text, ratio to the texture's density or None) of the layer's master: its
+    layout's size as recorded (index.json), or the density its own layout settings give."""
+    from . import ao_bake_core as core
+    p = LAYOUT_PREFIX.get(layer)
+    if item is None or not store._state.get('folder') or p is None:
+        return '', None
+    entry = store.read_index(store._state['folder']).get('masters', {}).get(item['key'])
+    tex = item.get('tex_density') or 0.0
+    rec = core.layout_record(entry, p) if entry else {}
+    has = entry is not None and (p == 'ao' or (p == 'curv' and entry.get('curvature'))
+                                 or (p in core.CHANNEL_GROUPS and (entry.get('channels') or {}).get(p))
+                                 or (p == 'lo' and (entry.get('lo') or {}).get('layers')) or (p == 'normal' and rec))
+    if has and rec.get('W'):
+        d = float(rec.get('density') or 0.0)
+        text = f"Master {rec['W']} x {rec['H']} px"
+    else:
+        lay = (item.get('layouts') or {}).get(p) or (item.get('nm_layout') if p == 'normal' else None) or {}
+        d = (float(lay['density']) * 100.0 * float(lay.get('unit_scale') or 1.0)
+             if lay.get('density_mode') == 'PX_CM' and lay.get('density') else
+             float(lay.get('density') or 0.0) * tex if lay.get('density_mode') == 'TEXTURE' else 0.0)
+        text = 'Not baked'
+    ratio = d / tex if tex > 0 and d > 0 else None
+    return text, ratio
+
+
+def draw_layer_layout(layout, context, obj, sel, item, layer):
+    """Decision 62, P-7b: the layer's Master Layout box (its Master UV Layout, Fold Angle, Shape Cut, Split at Marked
+    Seams and Master Density; the mesh's values with Default) and its master's size."""
+    p = layout_prefix(layer)
+    if p is None:
+        return
+    body = section(layout, f'fss_bake_{p}_layout', 'Master Layout')
+    if body is None:
+        return
+    value_row(body, f'{p}_master_layout', obj, sel, 'Master UV Layout')
+    draw_layout_values(body, context, obj, sel, f'{p}_')
+    text, ratio = layer_size(item, layer)
+    if text:
+        row = body.row(align=True)
+        row.label(text=text, icon='BLANK1')
+        if ratio is not None:  # decision 38: red below 1 x the texture's density
+            sub = row.row(align=True)
+            sub.alert = ratio < 1.0
+            sub.label(text=f'{ratio:.2f} x texture')
+
+
+def draw_default_layout(layout, s, layer):
+    """Decision 62, P-7b: Default Settings' Master Layout box of a layer."""
+    p = layout_prefix(layer)
+    if p is None:
+        return
+    body = section(layout, f'fss_bake_defaults_{p}_layout', 'Master Layout')
+    if body is None:
+        return
+    method = getattr(s, f'{p}_master_layout')
+    body.prop(s, f'{p}_master_layout', text='Master UV Layout')
+    if method != 'OBJECT_UV':
+        body.prop(s, f'{p}_fold_angle')
+        if method == 'AUTO':
+            body.prop(s, f'{p}_shape_cut')
+            body.prop(s, f'{p}_split_seams')
+        row = body.row(align=True)
+        row.prop(s, f'{p}_density_mode', text='Master Density')
+        row.prop(s, f'{p}_density_px_cm' if getattr(s, f'{p}_density_mode') == 'PX_CM' else f'{p}_density_factor',
+                 text='')
 
 
 def master_size(item):
@@ -792,8 +879,9 @@ class FSS_PT_BakeSelected(bpy.types.Panel):
         row.label(text=what, icon='ANIM' if what not in ('Static', 'Refresh to see the motion') else 'NONE')
         if second:
             layout.label(text=second, icon='BLANK1')
-        value_row(layout, 'master_layout', obj, sel, 'Master UV Layout')  # decisions 30, 48: the mesh's
-        text, ratio = master_size(item)
+        if layout_prefix('AO') is None:  # decision 62: each layer's own, in its panel
+            value_row(layout, 'master_layout', obj, sel, 'Master UV Layout')  # decisions 30, 48: the mesh's
+        text, ratio = master_size(item) if layout_prefix('AO') is None else ('', None)
         if text:
             row = layout.row(align=True)
             row.label(text=text, icon='BLANK1')
@@ -801,7 +889,7 @@ class FSS_PT_BakeSelected(bpy.types.Panel):
                 sub = row.row(align=True)
                 sub.alert = ratio < 1.0
                 sub.label(text=f'{ratio:.2f} x texture')
-        body = section(layout, 'fss_bake_sel_layout', 'Master Layout')
+        body = section(layout, 'fss_bake_sel_layout', 'Master Layout') if layout_prefix('AO') is None else None
         if body is not None:
             draw_layout_values(body, context, obj, sel)
         col = layout.column(align=True)
@@ -880,7 +968,7 @@ def draw_layer(layout, context, layer):
     elif layer == 'CURV':
         if tab == 'BAKE':
             value_row(layout, 'curv_width', obj, sel)
-            if store._state['refreshed'] is not None and (item or {}).get('cm_grade') == 'NEEDS_AO':
+            if store._state['refreshed'] is not None and (item or {}).get('cm_grade') == 'NEEDS_AO':  # old rule
                 layout.label(text='Bakes into the AO master\'s layout: an AO master first', icon='INFO')
         elif tab == 'TO' and context.mode != 'EDIT_MESH':  # Edit Mode paints; the curvature is not painted
             draw_source(layout, context, obj, sel, 'curv')
@@ -895,6 +983,8 @@ def draw_layer(layout, context, layer):
         draw_channel_to(layout, context, obj, sel, item, layer)
     else:
         draw_from(layout, context, obj, layer)
+    if tab != 'FROM' and layer != 'NORMAL' and context.mode != 'EDIT_MESH':  # decision 62: the layer's own layout
+        draw_layer_layout(layout, context, obj, sel, item, layer)
     draw_add_job(layout, context, layer, tab)
     draw_preview(layout, context, layer)
 
@@ -1140,7 +1230,8 @@ def draw_lo_bake(layout, context, obj, sel, item):
             value_row(adv, 'lo_passthrough_amount', obj, sel)
         value_row(adv, 'lo_bounces', obj, sel)
         value_row(adv, 'lo_samples', obj, sel)
-        value_row(adv, 'lo_density', obj, sel)
+        if layout_prefix('LO') is None:  # decision 62: LO's own density in its Master Layout box
+            value_row(adv, 'lo_density', obj, sel)
         if s.baker != 'CYCLES' and not native.available()[0]:
             adv.label(text='LO and GI bake with Cycles here', icon='INFO')
 
@@ -1398,6 +1489,13 @@ DEFAULT_KEYS = {
                'normal_shape_cut', 'normal_split_seams', 'normal_density_mode', 'normal_density_px_cm',
                'normal_density_factor'],  # hand-off 6, decision 62
 }
+# bake panel decision 62 (hand-off 7): each layer's Reset resets its own layout settings; General holds none (its old
+# master layout properties stay for the rule before it and the tests' recorded values)
+for _layer, _p in (('AO', 'ao'), ('CURV', 'curv'), ('LO', 'lo'), ('ALBEDO', 'albedo'), ('ROUGH', 'rough'),
+                   ('METAL', 'metal'), ('EMIS', 'emis')):
+    DEFAULT_KEYS[_layer] += [f'{_p}_{k}' for k in LAYOUT_SUFFIXES]
+DEFAULT_KEYS['GENERAL'] = [k for k in DEFAULT_KEYS['GENERAL'] if k not in LAYOUT_SUFFIXES]
+DEFAULT_KEYS['LO'] = [k for k in DEFAULT_KEYS['LO'] if k != 'lo_density']
 
 
 class FSS_PT_BakeDefaults(bpy.types.Panel):
@@ -1444,12 +1542,13 @@ class FSS_PT_BakeDefaultsGeneral(bpy.types.Panel):
         row = layout.row(align=True)
         row.label(text='Run In')
         row.prop(s, 'run_mode', expand=True)
-        layout.prop(s, 'master_layout')
+        if layout_prefix('AO') is None:  # decision 62: each layer's own, in its panel
+            layout.prop(s, 'master_layout')
         row = layout.row(align=True)
         row.prop(s, 'preview_resolution', text='Preview')
         row.prop(s, 'preview_depth', text='')
         layout.prop(s, 'apply_write', text='Write')  # decision 60: From Master's default
-        adv = section(layout, 'fss_bake_defaults_general_adv', 'Advanced')
+        adv = section(layout, 'fss_bake_defaults_general_adv', 'Advanced') if layout_prefix('AO') is None else None
         if adv is not None:
             if s.master_layout != 'OBJECT_UV':
                 adv.prop(s, 'fold_angle')
@@ -1477,8 +1576,11 @@ class _DefaultsLayerPanel:
 
 
 def draw_defaults(layout, context, layer):
-    """Decision 16: the layer's rows without the Default item (Default Settings' own values)."""
+    """Decision 16: the layer's rows without the Default item (Default Settings' own values). Decision 62: every
+    layer's Master Layout box (the Normal's in its Advanced, as hand-off 6 drew it)."""
     s = context.scene.fss_ao_bake
+    if layer != 'NORMAL':
+        draw_default_layout(layout, s, layer)
     if layer == 'AO':
         layout.prop(s, 'poses')
         if s.poses > 1:
@@ -1553,9 +1655,10 @@ def draw_defaults(layout, context, layer):
             from . import ao_bake
             adv.label(text=ao_bake.lo_loss_text(s), icon='LIGHT')
         adv.prop(s, 'lo_samples')
-        row = adv.row(align=True)
-        row.label(text='LO Density')
-        row.prop(s, 'lo_density', expand=True)
+        if layout_prefix('LO') is None:  # decision 62: LO's own density in its Master Layout box
+            row = adv.row(align=True)
+            row.label(text='LO Density')
+            row.prop(s, 'lo_density', expand=True)
     elif layer == 'CURV':
         layout.prop(s, 'curv_width')
         draw_default_source(layout, s, 'curv')  # hand-off 3b
