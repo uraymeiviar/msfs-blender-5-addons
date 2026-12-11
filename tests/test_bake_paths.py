@@ -733,7 +733,75 @@ def test_draw():
     print(f'PASS: test_draw ({len(cases)} cases drawn without an error and without writing)')
 
 
-TESTS = [test_sources, test_blend, test_from_master, test_draw]
+def test_source_grades():
+    """Bake panel journal decision 59: a layer To Master writes from a source was made by another tool, so no bake
+    setting makes it stale. C's curvature and LO and GI from T1 (no AO master), D's AO from T1: up to date after
+    Curvature Width, the LO settings (but LO Density, its layout), Flatten LO, Max Distance and Denoise change; E's
+    curvature baked from its AO (the control) goes Width Changed. A face deleted from C: its layers stale."""
+    keep = REF['mode']
+    REF['mode'] = None  # jobs added after the 0.192.0 reference was recorded
+    try:
+        _test_source_grades()
+    finally:
+        REF['mode'] = keep
+
+
+def _test_source_grades():
+    import bmesh
+    build()
+    s = bpy.context.scene.fss_ao_bake
+
+    def item(name):
+        return store._state['items'][stem_of(name)]
+
+    def grades():
+        tb.refresh()
+        c, d, e = item('C'), item('D'), item('E')
+        return dict(C_curv=c['cm_grade'], C_lo=dict(c.get('lo_grades') or {}), D_ao=d['grade'], D_dn=d['dn_grade'],
+                    E_curv=e['cm_grade'])
+    set_source('C', 'curv', 'TEXTURE_FILE', 'G', 'T1')
+    run_tab(['C'], 'CURV')
+    set_source('C', 'lo', 'TEXTURE_FILE', 'R', 'T1')
+    set_source('C', 'gi', 'TEXTURE_FILE', None, 'T1')
+    run_tab(['C'], 'LO')
+    set_source('D', 'ao', 'TEXTURE_FILE', 'R', 'T1')
+    run_tab(['D'], 'AO')
+    run_tab(['E'], 'AO', 'BAKE')
+    run_tab(['E'], 'CURV', 'BAKE')
+    up = dict(C_curv='UP_TO_DATE', C_lo=dict(lo='UP_TO_DATE', gi='UP_TO_DATE'), D_ao='UP_TO_DATE',
+              D_dn='UP_TO_DATE', E_curv='UP_TO_DATE')
+    before = grades()
+    assert before == up, before
+    keep = dict(curv_width=s.curv_width, lo_samples=s.lo_samples, lo_bounces=s.lo_bounces, distance=s.distance,
+                denoise=s.denoise)
+    s.curv_width, s.lo_samples, s.lo_bounces = s.curv_width * 2, s.lo_samples * 2, s.lo_bounces + 1
+    s.distance, s.denoise = s.distance * 2, True
+    bpy.data.objects['C'].fss_ao_bake.lo_flatten = 'ON'
+    changed = grades()
+    assert changed == dict(up, E_curv='WIDTH'), changed
+    for k, v in keep.items():
+        setattr(s, k, v)
+    bpy.data.objects['C'].fss_ao_bake.lo_flatten = 'DEFAULT'
+    s.lo_density = '2'  # the LO master's layout: a new LO layout is wanted
+    density = grades()['C_lo']
+    assert density == dict(lo='SETTINGS', gi='SETTINGS'), density
+    s.lo_density = '1'
+    me = bpy.data.objects['C'].data
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    bm.faces.ensure_lookup_table()
+    bmesh.ops.delete(bm, geom=[bm.faces[0]], context='FACES')
+    bm.to_mesh(me)
+    bm.free()
+    mesh = grades()
+    assert mesh['C_curv'] == 'NEEDS_AO' and set(mesh['C_lo'].values()) == {'MESH'}, mesh
+    RESULTS['source_grades'] = dict(before=before, changed=changed, density=density, mesh=mesh)
+    print(f'PASS: test_source_grades (from a texture: curvature, LO, GI and AO up to date after Curvature Width, LO '
+          f'Samples, Bounces, Flatten LO, Max Distance and Denoise changed; the baked curvature {changed["E_curv"]}; '
+          f'LO Density: {density["lo"]}; a face deleted: curvature {mesh["C_curv"]}, LO {mesh["C_lo"]["lo"]})')
+
+
+TESTS = [test_sources, test_blend, test_from_master, test_draw, test_source_grades]
 
 
 def main():

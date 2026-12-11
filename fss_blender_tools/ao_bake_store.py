@@ -1086,6 +1086,8 @@ def lo_grade(item, entry, folder, group, want):
         return 'MESH'
     if state == 'SHAPE':
         return 'SHAPE'
+    if from_source(lay):  # bake panel journal decision 59: made by another tool, not by the LO settings or poses
+        return 'SETTINGS' if (lay.get('settings') or {}).get('density') != want.get('density') else 'UP_TO_DATE'
     if (lay.get('settings') or {}).get('grey', 0) is None:  # decision 25: baked with no surface using the grey
         want = dict(want, grey=None)
     if lay.get('settings') != want:
@@ -1115,8 +1117,9 @@ def lo_grades(item, entry, folder, want, obj=None):
     want_flat = lo_flatten(obj, bpy.context.scene, item)
     if want_flat == 'WHITE':  # decision 49: the LO taken as 1, nothing to trace
         return {g: 'WHITE' if item['lo_flat'] == 'WHITE' else 'FLATTEN' for g in core.LO_GROUPS}
-    if item['lo_flat'] != want_flat:
-        return {g: 'FLATTEN' if gr == 'UP_TO_DATE' else gr for g, gr in base.items()}
+    if item['lo_flat'] != want_flat:  # bake panel journal decision 59: a layer from a source is not traced again
+        src = {g for g in core.LO_GROUPS if from_source((((entry or {}).get('lo') or {}).get('layers') or {}).get(g))}
+        return {g: 'FLATTEN' if gr == 'UP_TO_DATE' and g not in src else gr for g, gr in base.items()}
     return base
 
 
@@ -1808,11 +1811,24 @@ def grade(item, entry, folder):
     return 'UP_TO_DATE'
 
 
+def from_source(rec):
+    """Bake panel journal decision 59: a layer's record (the curvature's, an LO group's) written by To Master from a
+    texture, the vertex colour or a Custom value: made outside the bake, so its grade follows its mesh alone, never
+    the bake's settings (Curvature Width, the LO settings, poses, Flatten LO)."""
+    return (rec or {}).get('baker') == 'source'
+
+
 def curv_grade(item, entry, folder, width):
-    """Decision 55: the state of a master's curvature (CURV_GRADES); item['grade'] is its AO grade."""
+    """Decision 55: the state of a master's curvature (CURV_GRADES); item['grade'] is its AO grade. Decision 59 of
+    the bake panel journal: a curvature from a source is up to date until its mesh changes, whatever the width, and
+    with or without an AO master."""
+    c = (entry or {}).get('curvature')
+    if from_source(c):
+        if not folder or not os.path.isfile(core.image_paths(folder, item['key'], 'curv')[0]):
+            return 'MISSING'
+        return 'NEEDS_AO' if mesh_state(entry, item) == 'MESH' or faces_left_out(item, entry) else 'UP_TO_DATE'
     if item['grade'] in ('MISSING', 'MESH'):
         return 'NEEDS_AO'
-    c = (entry or {}).get('curvature')
     if not c or not os.path.isfile(core.image_paths(folder, item['key'], 'curv')[0]):  # .curv.jxl (decision 6)
         return 'MISSING'
     if round(float(c.get('width', -1.0)), 6) != round(float(width), 6):
