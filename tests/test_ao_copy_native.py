@@ -57,7 +57,7 @@ bits:
 
 To run (the DLL's threads under the CPU cap; the argument only=pixels stops after the Session 11 tests, only=compose
 runs the bake-post-native composition tests alone, only=scene_rule the scene rule's, only=occlusion Apply's
-Occlusion's, only=touch decision 118's, only=source hand-off 3c's):
+Occlusion's, only=touch decision 118's, only=source hand-off 3c's, only=normal hand-off 6's):
 C:\\Users\\uray\\.claude\\tools\\cpucap\\cpucap.exe 50 G:\\e-jets-e2\\tools\\blender\\5.2\\python\\bin\\python.exe
     tests/test_ao_copy_native.py
 """
@@ -2788,6 +2788,96 @@ def test_source_window(rng):
           f'{os.cpu_count()} threads; {blends} blends equal; the sRGB curve bit for bit on {len(v)} values)')
 
 
+def test_normal(rng, folder):
+    """Bake panel journal hand-off 6 (interface version 16): the Normal layer's functions. The master's file
+    (fss_ao_normal_write, _read): random float32 normals (zero rows, negative values, sizes 1 x 1 to 1030 x 7) read back
+    bit for bit at 1, 12 and os.cpu_count() threads, the file's size reported; fss_ao_normal_master (Mesh: the corner
+    normals interpolated at each filled texel's centre on its face, normalized) against numpy within 1e-6 and bit for
+    bit across the threads; fss_ao_normal_grow and fss_ao_normal_apply (tangent and object space, padding) bit for bit
+    across the threads; apply's object space of a master of one constant normal writes that normal at every texel it
+    owns."""
+    threads_all = (1, 12, os.cpu_count() or 2)
+    sizes = []
+    for H, W in ((1, 1), (257, 300), (7, 1030), (64, 64)):
+        v = rng.normal(size=(H, W, 3)).astype(np.float32)
+        v /= np.linalg.norm(v, axis=2, keepdims=True)
+        v[: max(1, H // 10)] = 0.0
+        path = os.path.join(folder, f'n_{W}x{H}.normal.jxl')
+        nbytes = {nat.normal_write(path, v, threads=t) for t in threads_all}
+        assert len(nbytes) == 1, nbytes
+        for t in threads_all:
+            back = nat.normal_read(path, threads=t)
+            assert back.dtype == np.float32 and back.tobytes() == v.tobytes(), (W, H, t)
+        sizes.append((W, H, nbytes.pop()))
+    # normal_master, Mesh: a grid of triangles in a master of 48 x 40 px, every texel filled by its face
+    W, H = 48, 40
+    xs, ys = np.meshgrid(np.arange(0, W + 1, 8.0), np.arange(0, H + 1, 8.0))
+    tris = []
+    for j in range(ys.shape[0] - 1):
+        for i in range(xs.shape[1] - 1):
+            a, b = (xs[j, i], ys[j, i]), (xs[j, i + 1], ys[j, i + 1])
+            c, d = (xs[j + 1, i + 1], ys[j + 1, i + 1]), (xs[j + 1, i], ys[j + 1, i])
+            tris += [(a, b, c), (a, c, d)]
+    muv = np.array(tris, np.float64)
+    T = len(muv)
+    cn = rng.normal(size=(T, 3, 3)) + (0, 0, 3)
+    cn /= np.linalg.norm(cn, axis=2, keepdims=True)
+    codes = np.zeros((H, W), np.int32)
+    py, px = np.mgrid[0:H, 0:W] + 0.5
+    pts = np.stack([px.ravel(), py.ravel()], -1)
+    want = np.zeros((H * W, 3))
+    for t in range(T):
+        a, b, c = muv[t]
+        v0, v1, v2 = b - a, c - a, pts - a
+        den = v0[0] * v1[1] - v1[0] * v0[1]
+        l1 = (v2[:, 0] * v1[1] - v1[0] * v2[:, 1]) / den
+        l2 = (v0[0] * v2[:, 1] - v2[:, 0] * v0[1]) / den
+        w = np.stack([1 - l1 - l2, l1, l2], 1)
+        hit = (w >= 0).all(1) & (codes.ravel() == 0)
+        codes.ravel()[hit] = (t + 1) * 2 + 1
+        n = w[hit] @ cn[t]
+        want[hit] = n / np.linalg.norm(n, axis=1, keepdims=True)
+    src = nat.NormalSource('MESH', cn)
+    outs = [nat.normal_master(src, muv, codes, threads=t)[0] for t in threads_all]
+    assert all(o.tobytes() == outs[0].tobytes() for o in outs), 'normal_master threads'
+    off = float(np.abs(outs[0].reshape(-1, 3) - want).max())
+    assert off <= 1e-6, off
+    # normal_grow: half the values removed, grown back from their neighbours; the same at every thread count
+    have = (rng.random((H, W)) < 0.5).astype(np.uint8)
+    grown = []
+    for t in threads_all:
+        v, hv = outs[0].copy(), have.copy()
+        g, left = nat.normal_grow(codes, v, hv, 8, threads=t)
+        grown.append((v.tobytes(), hv.tobytes(), g, left))
+    assert all(x == grown[0] for x in grown), 'normal_grow threads'
+    # normal_apply: the master into a 64 x 64 target through random UVs, tangent and object space, padding 4
+    uv = muv / [W, H] * 0.9 + 0.05
+    tg = rng.normal(size=(T, 3, 3))
+    sg = np.where(rng.random((T, 3)) < 0.5, -1.0, 1.0)
+    master = np.ascontiguousarray(outs[0])
+    for space in ('TANGENT', 'OBJECT'):
+        res = []
+        for t in threads_all:
+            pix = np.full((64, 64, 4), 7, np.uint16)
+            wr = np.zeros((64, 64), np.uint8)
+            ow = np.zeros((64, 64), np.uint16)
+            part = nat.NormalPart(uv, cn, tg, sg, muv=muv, master=master, write=True, label=3)
+            cnt = nat.normal_apply(pix, [part], 65535, 4, space, written=wr, owner=ow, threads=t)
+            res.append((pix.tobytes(), wr.tobytes(), ow.tobytes(), tuple(sorted(cnt.items()))))
+            assert (pix[:, :, 3] == 7).all(), 'the alpha kept'
+        assert all(r == res[0] for r in res), ('normal_apply threads', space)
+    const = np.zeros((H, W, 3), np.float32)
+    const[:] = (0.6, 0.0, 0.8)
+    pix = np.zeros((64, 64, 3), np.uint16)
+    wr = np.zeros((64, 64), np.uint8)
+    nat.normal_apply(pix, [nat.NormalPart(uv, cn, muv=muv, master=const, write=True, label=1)], 65535, 0, 'OBJECT',
+                     written=wr)
+    want_px = np.round((0.5 + 0.5 * np.array([0.6, 0.0, 0.8])) * 65535)
+    assert wr.any() and (np.abs(pix[wr > 0].astype(np.float64) - want_px) <= 1).all(), 'object space constant'
+    print(f'PASS: test_normal (files {sizes} (W, H, bytes) read back bit for bit at {threads_all} threads; '
+          f'normal_master within {off:.2e} of numpy; master, grow, apply equal at every thread count)')
+
+
 def test_master_cpp(folder):
     """Light-occlusion journal decision 46: the neighbours, Soften's folds, the cover and a master's bands in C++
     (bit for bit), then the C++ fit and Soften candidates against the Python ones (the differences reported)."""
@@ -2830,6 +2920,10 @@ if __name__ == '__main__':
             test_run(rng_of('run'), folder)
             print(f'TOUCH TESTS PASSED ({time.time() - t0:.1f} s)')
             sys.exit(0)
+        if only == ['normal']:  # bake panel journal hand-off 6 alone: -- only=normal
+            test_normal(rng_of('normal'), folder)
+            print(f'NORMAL TESTS PASSED ({time.time() - t0:.1f} s)')
+            sys.exit(0)
         if only == ['source']:  # bake panel journal hand-off 3c alone: -- only=source
             test_source_window(rng_of('source_window'))
             print(f'SOURCE TESTS PASSED ({time.time() - t0:.1f} s)')
@@ -2855,6 +2949,7 @@ if __name__ == '__main__':
         test_preview_images(rng_of('preview'))  # performance-pass journal: the Preview's passes in C++
         test_master_cpp(folder)  # light-occlusion journal decision 46: the copy of a master in C++
         test_source_window(rng_of('source_window'))  # bake panel journal hand-off 3c: To Master from a source
+        test_normal(rng_of('normal'), folder)  # bake panel journal hand-off 6: the Normal layer
         if only == ['pixels']:  # a quicker run of the tests above: -- only=pixels
             print(f'PIXELS TESTS PASSED ({time.time() - t0:.1f} s)')
             sys.exit(0)
