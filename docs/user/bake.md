@@ -65,13 +65,13 @@ A layer written **To Master** from a source (a texture, a vertex colour, a value
 
 The panel of the selected objects, shown one at a time. Without a selected mesh it says **Select the objects to bake**.
 
-- **`[<] 2/43 [name] [>]`:** the arrows make the previous or next selected mesh the active one; the selection stays. The name button selects that object alone and makes it active. The panel shows the active object when it is a selected mesh, else the first selected mesh by name.
+- **`[<] 2/43 [>] [name]`:** the arrows make the previous or next selected mesh the active one; the selection stays. The name button selects that object alone and makes it active. The panel shows the active object when it is a selected mesh, else the first selected mesh by name.
 - **`n Copies`** (a shared mesh only): selects every copy of the mesh.
 - **The motion,** from the last Refresh: **Static**, **Move Alongside Parent** (a parent moves it), or **Moving Object** (it is animated itself, or its mesh is bent by an animated armature or shape keys); before a Refresh, **Refresh to see the motion**. When something moves against it, a second line says so, for example **Moves against 3 objects, frames 0 to 100** or **Moving nearby: 3 objects, frames 0 to 100**.
 
 ### The Layers
 
-Below, each layer has a panel of its own (closed at first). What a panel or a section holds is drawn further to the right than its header.
+Below, each layer has a panel of its own (closed at first). What a panel or a section holds is drawn further to the right than its header, and each section (its header and what it holds) is one darker block.
 
 The header shows the layer's state (see [The States](#the-states)). Where the object has no master of a layer, it says **Assigned (No Master)** when its material has a texture for that layer, else **Not Assigned (No Master)**. An object with **Skip-AO-Bake** shows **Not baked (material channels only)** for AO and **No LO (material channels only)**; its Curvature is graded as any object's. Before the first Refresh every header says **Refresh to see the state**.
 
@@ -410,7 +410,7 @@ The **Jobs Queue** runs the jobs in the order of the **Enqueue** clicks. Its hea
 
 What the panel shows:
 
-- **No job: Enqueue adds one** while it is empty.
+- While it is empty, it shows only **No job: Enqueue adds one**; the buttons come with the first job.
 - **The overall bar:** **1 Done, 4 Pending, spent 11:23, left 3:10**.
 - **One box per job,** for example **AO Bake Master [4 Objects]** or **Albedo From Master [2 Objects]**, with its state icon and, when it is finished, its time. **X** removes a pending, paused, failed or cancelled job; finished jobs stay until **Clear**. The fold arrow shows its objects, each with its result; a pending job's objects each have an **X** too.
 - **The running job:** its bar, the object, and **Tile 2 of 8** and **Frame 3 of 5** where they apply.

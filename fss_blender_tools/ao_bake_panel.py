@@ -401,11 +401,14 @@ def indent(layout, units=INDENT_PANEL):
 
 
 def section(layout, idname, title, default_closed=True):
-    """A collapsible part (Blender's layout panel): its body, one level further in (decision 65), or None while
-    closed (nothing in it is drawn)."""
-    header, body = layout.panel(idname, default_closed=default_closed)
+    """A collapsible part: its body, one level further in (decision 65), or None while closed (nothing in it is
+    drawn). Decision 68: its header and its body in one box, so each level is darker as a whole. Blender's layout
+    panel gives the header and keeps the open state; its own body stays empty, since its darker background leaves the
+    header in the lighter colour around it."""
+    box = layout.box().column(align=True)
+    header, body = box.panel(idname, default_closed=default_closed)
     header.label(text=title)
-    return None if body is None else indent(body, INDENT_SECTION)
+    return None if body is None else indent(box, INDENT_SECTION)
 
 
 def lines(layout, text, icon='INFO'):
@@ -878,12 +881,14 @@ class FSS_PT_BakeSelected(bpy.types.Panel):
             layout.label(text='Select the objects to bake', icon='INFO')
             return
         names = [o.name for o in sel]
-        row = layout.row(align=True)  # decision 28: [<] 2/43 [name] [>]
-        row.operator('fss.ao_object_step', text='', icon='TRIA_LEFT').step = -1
-        row.label(text=f'{names.index(obj.name) + 1}/{len(sel)}')
+        row = layout.row(align=True)  # decisions 28, 66: [<] 2/43 [>] [name]
+        step = row.row(align=True)
+        step.alignment = 'LEFT'
+        step.operator('fss.ao_object_step', text='', icon='TRIA_LEFT').step = -1
+        step.label(text=f'{names.index(obj.name) + 1}/{len(sel)}')
+        step.operator('fss.ao_object_step', text='', icon='TRIA_RIGHT').step = 1
         op = row.operator('fss.bake_select_object', text=obj.name, icon='OBJECT_DATA')
         op.name, op.copies = obj.name, False
-        row.operator('fss.ao_object_step', text='', icon='TRIA_RIGHT').step = 1
         item = item_of(obj)
         copies = copies_of(context, obj)
         row = layout.row(align=True)

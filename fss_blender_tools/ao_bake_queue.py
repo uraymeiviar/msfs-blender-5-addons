@@ -972,6 +972,9 @@ class FSS_PT_AOQueue(bpy.types.Panel):
     def draw(self, context):
         from . import ao_bake, ao_bake_panel
         layout = ao_bake_panel.indent(self.layout)  # decision 65
+        if not Q['jobs']:  # decision 67: no buttons without a job
+            layout.label(text='No job: Enqueue adds one', icon='INFO')
+            return
         row = layout.row(align=True)
         if Q['state'] == 'PAUSED':
             row.operator('fss.ao_queue_run', text='Resume', icon='PLAY')
@@ -981,9 +984,6 @@ class FSS_PT_AOQueue(bpy.types.Panel):
             row.operator('fss.ao_queue_run', icon='PLAY')
         row.operator('fss.ao_queue_cancel', icon='CANCEL')
         row.operator('fss.ao_queue_clear', icon='TRASH')
-        if not Q['jobs']:
-            layout.label(text='No job: Enqueue adds one', icon='INFO')
-            return
         f, n_done, n_pending, spent, left = overall()
         layout.progress(factor=f, text=f"{n_done} Done, {n_pending} Pending, spent {_fmt(spent)}, left "
                         + (_fmt(left) if left is not None else '-'))

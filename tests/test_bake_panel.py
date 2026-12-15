@@ -672,7 +672,11 @@ def test_lo_before_refresh():
     build()
     tb.select(['A'])
     assert store._state['refreshed'] is None
+    queue.reset()
     got = draw_all()
+    assert [n for n, _a, _k in got['FSS_PT_ao_queue'] if n == 'operator'] == [], 'decision 67: no buttons, no job'
+    steps = [a[0] for n, a, _k in got['FSS_PT_bake_selected'] if n == 'operator']
+    assert steps == ['fss.ao_object_step', 'fss.ao_object_step', 'fss.bake_select_object'], steps  # decision 66
     labels = [kw.get('text') for n, _a, kw in got['FSS_PT_bake_selected'] if n == 'label']
     assert not {t for _k, t, _g, _tabs in panel.LAYERS} & set(labels), labels
     heads = {k: [kw.get('text') for n, _a, kw in got[f'FSS_PT_bake_sel_{k.lower()}'] if n == 'label'][0]
