@@ -67,7 +67,7 @@ def digest(*values):
 
 
 class Reference:
-    """The recorded values of one section of the file (harness, suite, native_job)."""
+    """The recorded values of one section of the file (harness, suite)."""
 
     def __init__(self, section):
         self.section = section
