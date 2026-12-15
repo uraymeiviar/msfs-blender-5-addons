@@ -822,8 +822,8 @@ def test_frames_darkest():
     """Hand-off 8, FL 6 (decision 18): Frame Blending Darkest on A (a static plane with the cube OA moving against
     it) in two frames gives each texel the darkest of the frames: within one 16-bit step of the minimum of A baked
     alone at each frame (Frames 1, the scene at that frame), each with the seeds of its pose in the two-frame bake
-    (FSS_AO_BAKE_SEED_OFFSET: pose p adds core.POSE_SEED x p). With FSS OptiX (FSS_AO_BAKE_TEST_BAKER=OPTIX) the
-    views' noise is the baker's own, so the differences are measured against Most Lit's, not one step."""
+    (FSS_AO_BAKE_SEED_OFFSET: pose p adds core.POSE_SEED x p); each view has noise of its own, so it is checked
+    where the frames are clearly apart."""
     t0 = time.time()
     build()
     _animate('OA')
@@ -850,7 +850,6 @@ def test_frames_darkest():
     entry = _entry('A')[0]
     assert entry['pose_combine'] == 'DARKEST' and entry['n_poses'] == 2, (entry.get('pose_combine'), entry['n_poses'])
     dark, filled = image()
-    native_ = s.baker != 'CYCLES'
     alone = []
     keep = os.environ.get('FSS_AO_BAKE_SEED_OFFSET')
     a.fss_ao_bake.poses = 1
@@ -882,10 +881,7 @@ def test_frames_darkest():
                clear_apart=int(clear.sum()), clear_nearer_min=int(nearer_min.sum()))
     RESULTS['fl6_darkest'] = res
     print(f'  {res}')
-    if not native_:
-        assert res['over_1'] == 0 and res['frames_apart'] > 0, res
-    else:  # FSS OptiX: each view's own noise; where the frames are clearly apart the darkest is taken
-        assert res['clear_apart'] > 0 and res['clear_nearer_min'] >= 0.99 * res['clear_apart'], res
+    assert res['clear_apart'] > 0 and res['clear_nearer_min'] >= 0.99 * res['clear_apart'], res
     print(f'PASS: test_frames_darkest ({time.time() - t0:.1f} s; {res["baker"]}: frames {frames}, {res["texels"]} '
           f'texels, the Darkest master within {res["max_step"]} 16-bit step(s) of the minimum of the frames baked '
           f'alone; the frames apart on {res["frames_apart"]} texels, by up to {res["frames_apart_max"]} steps)')

@@ -10,9 +10,8 @@ cube on it (SET_Q2); the masters baked through the panel's operators in hidden s
 3. A's mesh edited after Enqueue: that job Failed with "mesh changed since enqueued" on A's row, the next job not run,
    the masters as before; the failed job removed and Run: the rest runs;
 4. Pause in the middle of A's master of 16 tiles: the second Blender (and FSS OptiX) gone, the tiles kept; Resume:
-   the master byte for byte equal to one baked without a pause (Cycles; with FSS OptiX, FSS_AO_BAKE_TEST_BAKER=OPTIX,
-   bake-panel decision 47: its differences from an unpaused bake no larger than between two unpaused bakes, both
-   measured); A's mesh edited during a pause: baked again from its first tile; an Apply job paused between texture
+   its differences from an unpaused bake no larger than between two unpaused bakes (bake-panel decision 47), both
+   measured; A's mesh edited during a pause: baked again from its first tile; an Apply job paused between texture
    sets and resumed: the textures equal to an Apply without a pause;
 5. Cancel during a job: A keeps its old master byte for byte, the pending job stays; Cancel while paused drops the
    kept tiles.
@@ -52,7 +51,6 @@ WORK = tb.REPO_ROOT / 'tests' / '_work' / 'ao_bake_queue'
 BLEND = WORK / 'queue.blend'
 FOLDER = WORK / 'queue.bake'
 OUT = WORK / 'out'
-BAKER = os.environ.get('FSS_AO_BAKE_TEST_BAKER', 'CYCLES')
 # test_ao_bake.py turns hand-off 1's master layout off (its recorded values); FSS_QUEUE_NEW_LAYOUT=1 runs the queue
 # with it (the layout settings of the click carried by the job)
 if os.environ.get('FSS_QUEUE_NEW_LAYOUT') == '1':
@@ -265,7 +263,7 @@ def test_click_values():
     a.fss_ao_bake.occluders = 'DEFAULT'
     job = json.loads((FOLDER / 'job.json').read_text(encoding='utf-8')) if (FOLDER / 'job.json').exists() else None
     idx = store.read_index(str(FOLDER), use_cache=False)['masters'][stem('A')]
-    assert abs(idx["ao_distance"] - 0.1) < 1e-6 and idx['samples'] == (16 if BAKER == 'CYCLES' else idx['samples']), idx
+    assert abs(idx["ao_distance"] - 0.1) < 1e-6 and idx['samples'] == 16, idx
     assert abs(s.distance - 0.3) < 1e-6 and s.samples == 4, (s.distance, s.samples)
     s.distance, s.samples = 0.1, 16
     FOUND['2'] = (f"enqueued at 0.1 m and 16 samples, A's occluders Default; the panel then 0.3 m and 4, A's Self: "
@@ -304,7 +302,7 @@ def test_mesh_changed():
         tb.refresh()
         after = master_files('B')
         assert master_files('A') == before['A']
-        same = after == before['B']  # Cycles bakes B again the same; FSS OptiX within its noise
+        same = after == before['B']  # another bake may differ within its noise
         assert j2['objects'][0]['result'] == 'baked', j2['objects']
     finally:
         a.data.vertices[6].co = co
@@ -400,7 +398,7 @@ def image_of(files):
 
 def test_pause():
     """FL4: Pause in the middle of A's master: the processes gone, the tiles kept; Resume: equal to an unpaused bake
-    (Cycles byte for byte; FSS OptiX within the difference of two unpaused bakes); a mesh edited during the pause
+    within the difference of two unpaused bakes; a mesh edited during the pause
     bakes A from its first tile."""
     s = bpy.context.scene.fss_ao_bake
     s.denoise, s.dn_method = True, 'FILTER'  # the curvature and the denoise after the resumed tiles too
@@ -411,32 +409,19 @@ def test_pause():
     finally:
         s.denoise = False
     assert '.curv.jxl' in ref and '.ao.raw.jxl' in ref, sorted(ref)
-    if BAKER == 'CYCLES':
-        diff = [k for k in ref if got.get(k) != ref[k]]
-        assert sorted(got) == sorted(ref) and not diff, diff
-        with old_runner() as rev:  # and as the runner before the queue bakes it
-            s.denoise = True
-            try:
-                old = bake_unpaused(['A'], what=both)
-            finally:
-                s.denoise = False
-        assert old == ref, [k for k in ref if old.get(k) != ref[k]]
-        verdict = ('byte for byte equal to the unpaused master (' + ', '.join(sorted(ref)) + f'), which equals the '
-                   f"master of the runner of {rev}")
-    else:
-        assert seen['baker'] == baker_of('A') == ao_bake.native.NAME, (seen['baker'], baker_of('A'))
-        s.denoise = True
-        try:
-            ref2 = bake_unpaused(['A'], what=both)
-        finally:
-            s.denoise = False
-        a, b, c = image_of(ref), image_of(ref2), image_of(got)
-        noise = int(np.abs(a - b).max()), float(np.abs(a - b).mean())
-        pause = int(np.abs(c - a).max()), float(np.abs(c - a).mean())
-        FOUND['4 optix'] = dict(unpaused_vs_unpaused=noise, resumed_vs_unpaused=pause,
-                                map_equal=got['.ao.map'] == ref['.ao.map'])
-        assert pause[0] <= noise[0] and pause[1] <= noise[1] * 1.5 + 1e-9, FOUND['4 optix']
-        verdict = f'FSS OptiX: {FOUND["4 optix"]}'
+    assert seen['baker'] == baker_of('A') == ao_bake.native.NAME, (seen['baker'], baker_of('A'))
+    s.denoise = True
+    try:
+        ref2 = bake_unpaused(['A'], what=both)
+    finally:
+        s.denoise = False
+    a, b, c = image_of(ref), image_of(ref2), image_of(got)
+    noise = int(np.abs(a - b).max()), float(np.abs(a - b).mean())
+    pause = int(np.abs(c - a).max()), float(np.abs(c - a).mean())
+    FOUND['4 optix'] = dict(unpaused_vs_unpaused=noise, resumed_vs_unpaused=pause,
+                            map_equal=got['.ao.map'] == ref['.ao.map'])
+    assert pause[0] <= noise[0] and pause[1] <= noise[1] * 1.5 + 1e-9, FOUND['4 optix']
+    verdict = f'FSS OptiX: {FOUND["4 optix"]}'
     assert seen['kept'] >= 2 and seen['resumed_line'], seen
     assert seen['bakers_after_pause'] <= max(seen['bakers_before'], 0), seen  # FSS OptiX quit with the runner
     # a mesh edited during the pause: A baked again from its first tile (no tile kept)
@@ -567,9 +552,6 @@ def test_pause_in_tile():
     """FL4 with FSS OptiX (bake-panel decision 47): Pause while a tile of many samples bakes stops inside it
     (cancel_tile); Resume bakes that tile again: the resumed master's differences from an unpaused bake against those
     of two unpaused bakes."""
-    if BAKER == 'CYCLES':
-        print('SKIP: test_pause_in_tile (FSS OptiX only: FSS_AO_BAKE_TEST_BAKER=OPTIX)')
-        return
     s = bpy.context.scene.fss_ao_bake
     keep = s.optix_samples
     s.optix_samples = int(os.environ.get('FSS_QUEUE_OPTIX_SAMPLES', '200000'))
@@ -604,11 +586,9 @@ def cockpit():
     name = os.environ.get('FSS_QUEUE_COCKPIT_OBJECT', 'SEAT_OBS_SIT_FOAM')
     tile = int(os.environ.get('FSS_QUEUE_COCKPIT_TILE', '1024'))
     s = bpy.context.scene.fss_ao_bake
-    s.baker = BAKER
-    if BAKER == 'CYCLES':
-        s.samples = int(os.environ.get('FSS_QUEUE_COCKPIT_SAMPLES', '16'))
+    s.baker = 'OPTIX'
     s.output_folder = str(OUT)
-    found = dict(object=name, tile=tile, baker=BAKER, samples=s.samples if BAKER == 'CYCLES' else s.optix_samples,
+    found = dict(object=name, tile=tile, samples=s.optix_samples,
                  denoise=s.dn_method if s.denoise else 'off', curvature=s.curvature)
     t = time.time()
     ref = bake_unpaused([name], tile=tile)
@@ -652,4 +632,4 @@ elif __name__ == '__main__':
     out = os.environ.get('FSS_QUEUE_TEST_OUT')
     if out:
         Path(out).write_text(json.dumps(FOUND, indent=1, default=str), encoding='utf-8')
-    print(f'ALL AO BAKE QUEUE TESTS PASSED ({time.time() - t0:.1f} s, baker {BAKER})')
+    print(f'ALL AO BAKE QUEUE TESTS PASSED ({time.time() - t0:.1f} s)')

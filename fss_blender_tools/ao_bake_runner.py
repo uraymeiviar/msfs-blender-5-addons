@@ -246,7 +246,9 @@ def write_status():
     state['progress'] = round(done / max(state['n_total'], 1), 4)  # the panel's bar moves with tiles and views
     if done > 0:
         state['left_s'] = round(state['elapsed_s'] / done * (state['n_total'] - done), 1)
-    core.write_json(STATUS, state)  # light-occlusion journal decision 50: safe against a crash
+    # swapped in whole, not forced to the disk: 50 ms each on a hard disk, several per master; read_status takes a
+    # damaged one as none
+    core.write_json(STATUS, state, to_disk=False)
 
 
 def update_index(entry):

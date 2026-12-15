@@ -6,8 +6,7 @@ repository's enabled). The light comes in through objects tagged Light Portal (t
 20 m over the scene, or a face of a box. Checked:
 1. calibration: a black plane under the hemisphere bakes LO 1.0 within 2 % at every texel and a neutral tint (each
    channel of tint = GI / lum(GI) within 1 % of 1, my reading of neutral after the colour denoise);
-   the .blend, its datablocks and its texture file unchanged by the bake (finish line 9); the log says LO and GI bake
-   with Cycles when the Baker is Auto;
+   the .blend, its datablocks and its texture file unchanged by the bake (finish line 9); the log names the baker;
 2. a closed box without a portal bakes LO 0 at every texel; with its top a portal and a slab inside, the walls above
    the slab are lit, and with Bounces 0 the floor under the slab that cannot see the portal is 0 (raw: denoise off;
    the denoised value is reported);
@@ -55,17 +54,12 @@ repository's enabled). The light comes in through objects tagged Light Portal (t
    it, byte for byte, its object reported; other M and B values change the red as the formula says; Occlusion AO
    again gives the AO's file back byte for byte; an LO master whose mesh changed is applied and reported; the
    combine's time on a 4096 px target reported.
-13. LO baker journal (20261202.optix-lo-baker.md) decision 5 (test_fallback): with Baker Auto and the baker missing
-   (FSS_AO_BAKER_EXE), or the baker ending during the master (FSS_LO_BAKE_TEST_KILL_BAKER), the master bakes with
-   Cycles, LO 1 within 2 % as test_calibration's, and the log says why.
 
-The baker (LO baker journal, Session 7's step 6): baker=cycles (the default) or baker=optix, or FSS_AO_BAKE_TEST_BAKER
-(CYCLES, OPTIX): every test bakes with it, and every LO master's result must name it (FSS OptiX: no silent fallback).
-test_calibration bakes with Baker Auto under baker=optix and checks the log line of either.
+The baker: FSS OptiX (bake panel journal decision 82): every LO master's result must name it (no silent fallback).
 
 To run (the second Blender inherits the CPU cap):
 C:\\Users\\uray\\.claude\\tools\\cpucap\\cpucap.exe 50 G:\\e-jets-e2\\tools\\blender\\blender.exe -b --factory-startup
-    --python tests/test_lo_gi_bake.py [-- only=test_calibration,test_box] [baker=optix]
+    --python tests/test_lo_gi_bake.py [-- only=test_calibration,test_box]
 """
 
 import os
@@ -83,11 +77,7 @@ from fss_blender_tools import ao_bake_apply as apply_mod  # noqa: E402
 from fss_blender_tools import ao_bake_preview_files as pfiles  # noqa: E402
 
 WORK = REPO_ROOT / 'tests' / '_work' / 'lo_gi_suite'
-_baker_arg = next((a[6:] for a in sys.argv[sys.argv.index('--') + 1:] if a.startswith('baker=')), '') \
-    if '--' in sys.argv else ''
-BAKER = (_baker_arg or os.environ.get('FSS_AO_BAKE_TEST_BAKER') or 'CYCLES').upper()
-assert BAKER in ('CYCLES', 'OPTIX'), BAKER
-LO_BY = 'FSS OptiX' if BAKER == 'OPTIX' else 'Cycles'  # the baker every LO master of the suite must name
+LO_BY = 'FSS OptiX'  # the baker every LO master of the suite must name
 REC709 = np.array([0.2126, 0.7152, 0.0722])
 FOUND = {}
 
@@ -107,7 +97,7 @@ def new_scene(name):
     scene = bpy.context.scene
     scene.frame_set(1)
     s = scene.fss_ao_bake
-    s.distance, s.samples, s.threads, s.baker, s.device = 0.1, 16, 12, BAKER, 'CPU'
+    s.distance, s.samples, s.threads, s.baker = 0.1, 16, 12, 'OPTIX'
     s.bake_ao = s.curvature = s.denoise = False
     for g in core.CHANNEL_GROUPS:
         setattr(s, f'bake_{g}', False)
@@ -245,9 +235,9 @@ def portal_quad(name, size, location, axis='-z'):
 # Bake and read
 # ---------------------------------------------------------------------------------------------------------------------
 
-def bake(names, scope='SELECTED', env=None, lo_by=None, refresh=True):
+def bake(names, scope='SELECTED', env=None, refresh=True):
     """The operators' bake of these objects in a hidden second Blender (env: variables for it); every result baked,
-    each LO master by lo_by (default the suite's baker); then a Refresh (refresh False: none, as after a bake in the
+    each LO master by LO_BY; then a Refresh (refresh False: none, as after a bake in the
     panel). Returns the status."""
     tb.select(names)
     old = {}
@@ -267,7 +257,7 @@ def bake(names, scope='SELECTED', env=None, lo_by=None, refresh=True):
     st = store.read_status(folder)
     bad = [r for r in st['results'] if r['status'] != 'baked']
     assert not bad and st['state'] == 'done', (bad, st['state'], log_tail())
-    by = lo_by or LO_BY
+    by = LO_BY
     wrong = [(r['name'], r.get('baker')) for r in st['results'] if r.get('layers') and r.get('baker') != by]
     assert not wrong, (by, wrong, log_tail())
     if refresh:
@@ -341,7 +331,7 @@ def lum(rgb):
 
 def test_calibration():
     """Finish lines 1 and 9: a black plane (its base colour an image texture file, black) under the hemisphere; the
-    log line of the Baker Auto."""
+    log names the baker."""
     t0 = time.time()
     blend = new_scene('calib')
     img_path = WORK / 'calib_black.png'
@@ -350,7 +340,6 @@ def test_calibration():
     mat = material('BLACK', (0.0, 0.0, 0.0), image=img)
     plane('PLANE', mat, size=1.0)
     hemisphere()
-    bpy.context.scene.fss_ao_bake.baker = 'AUTO' if BAKER == 'OPTIX' else 'CYCLES'
     save(blend)
     tb.refresh()
     assert store._state['excluded'].get('SKY') == store.LIGHT_PORTAL, store._state['excluded']
@@ -375,7 +364,6 @@ def test_calibration():
     FOUND['9'] = ('.blend and texture file SHA-256 unchanged, datablocks, matrices, materials, images, slots and '
                   'is_dirty as before')
     assert r['entry']['lo']['layers']['lo']['baker'] == LO_BY, r['entry']['lo']['layers']['lo']
-    bpy.context.scene.fss_ao_bake.baker = BAKER
     print(f"PASS: test_calibration ({time.time() - t0:.1f} s; {FOUND['1']}; {FOUND['9']})")
 
 
@@ -1733,40 +1721,6 @@ def test_flatten():
     print(f"PASS: test_flatten ({time.time() - t0:.1f} s; {FOUND['flatten']})")
 
 
-def test_fallback():
-    """LO baker journal decision 5 with the OptiX baker journal's decision 22: Baker Auto, the baker missing or ending
-    during the master: Cycles bakes it, LO 1 within 2 % under the hemisphere, the log says why."""
-    t0 = time.time()
-    blend = new_scene('fallback')
-    plane('PLANE', material('BLACK', (0.0, 0.0, 0.0)), size=1.0)
-    hemisphere()
-    s = bpy.context.scene.fss_ao_bake
-    s.baker = 'AUTO'
-    s.lo_samples = 256
-    save(blend)
-    tb.refresh()
-    seen = []
-    missing = str(WORK / 'no_such_baker' / 'aobaker.exe')
-    for case, env, why in (('missing', {'FSS_AO_BAKER_EXE': missing},
-                            'LO and GI of 1 master(s) by Cycles (FSS OptiX cannot run here: FSS OptiX is not installed'),
-                           ('killed', {'FSS_LO_BAKE_TEST_KILL_BAKER': '1'}, 'FSS OptiX failed (PLANE, tile 1 of 1')):
-        bake(['PLANE'], env=env, lo_by='Cycles')
-        log = Path(store.bake_folder(), 'bake.log').read_text(encoding='utf-8')
-        assert why in log, (case, log_tail())
-        if case == 'killed':
-            assert 'LO and GI of 1 master(s) by FSS OptiX' in log and 'Cycles from here on' in log, log_tail()
-        r = lo_read('PLANE')
-        lo = r['lo'][r['inside']]
-        worst = float(np.abs(lo - 1.0).max())
-        assert worst <= 0.02, (case, worst)
-        lay = r['entry']['lo']['layers']['lo']
-        assert lay['baker'] == 'Cycles' and lay['baker_why'], lay
-        seen.append(f"{case}: by Cycles, LO within {worst * 100:.2f} % of 1, why: {lay['baker_why'][:80]}")
-    s.baker, s.lo_samples = BAKER, 1024
-    FOUND['13'] = '; '.join(seen)
-    print(f"PASS: test_fallback ({time.time() - t0:.1f} s; {FOUND['13']})")
-
-
 def occlusion_numpy(ao, lo, formula, level, contrast, pivot, base):
     """Session 34: the Preview's formula (ao_bake_preview.build's nodes) on 16-bit values, quantized as Apply."""
     a, lo_ = ao.astype(np.float64) / 65535.0, lo.astype(np.float64) / 65535.0
@@ -2219,7 +2173,7 @@ def test_blend_run():
 # test_copies_poses bakes a mover in 5 frames: not in the full run (bake panel journal decision 56), run by
 # tests/multi_pose_bakes.py (-- only=test_copies_poses)
 TESTS = ('test_calibration', 'test_box', 'test_colour', 'test_left_out', 'test_own_blockers', 'test_staleness',
-         'test_preview', 'test_flatten', 'test_loss_scale', 'test_preview_kept', 'test_fallback',
+         'test_preview', 'test_flatten', 'test_loss_scale', 'test_preview_kept',
          'test_apply_occlusion', 'test_bake_keeps_copies', 'test_preview_memory', 'test_lo_poses', 'test_new_layout',
          'test_blend_run')
 
@@ -2231,4 +2185,4 @@ if __name__ == '__main__':
     for name in names:
         globals()[name]()
     print('LO GI BAKE: ' + '; '.join(f'{k}: {v}' for k, v in FOUND.items()))
-    print(f"{'SELECTED ' if names != TESTS else ''}LO GI BAKE TESTS PASSED with {LO_BY} ({time.time() - t0:.1f} s)")
+    print(f"{'SELECTED ' if names != TESTS else ''}LO GI BAKE TESTS PASSED ({time.time() - t0:.1f} s)")

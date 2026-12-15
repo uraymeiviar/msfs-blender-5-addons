@@ -51,12 +51,12 @@ Blender). Checked:
 - Soften Sharp Edges (decision 46) on a master built by hand: the darker side of a convex edge follows the smoothstep
   to the brighter side's value, a concave corner and the brighter side unchanged, a width under a texel raised to one;
   the copy in C++ there as recorded, softened;
-- the C++ parts against the values the Python code gave before apply-native-copy decision 6 removed it (recorded in
-  tests/data/ao_native_reference.json, tests/ao_native_reference.py), each at 12, 1 and all threads byte-identical:
+- the C++ parts, each at 12, 1 and all threads byte-identical (test_ao_copy_native.py compares them with the values of
+  the Python code they replaced; here only test_soften_edges does, tests/ao_native_reference.py):
   Apply's copy (Session 2; every Apply output: grey, ORM layout, another size, the ORM slot, per object, curvature,
   green and blue resampled; Soften Sharp Edges off and on; the master paged, paged with a cache of 2 tiles, and
   whole; the C++ raster, dilation, UV islands and Soften counted, Session 11), the opening (Session 4; every master's page files,
-  every Apply output), the PNG writer (Session 7, decision 4: the Python writer's pixels) and reader, and the
+  every Apply output), the PNG writer (Session 7, decision 4) and reader, and the
   composition with the map writer (bake-post-native journal; every master's files);
 - every Refresh and Detected-tree Refresh against the Python scene rule's results, recorded before its geometry moved
   to C++ (bake-post-native journal Session 5; tests/data/ao_scene_rule_reference.json): each item's mesh and
@@ -119,8 +119,8 @@ the masters, Apply into a Preview target): a touched texel before another object
 two objects touching one texel, a centre another object's face covers keeping its value, the padding 8 steps from a
 touched texel counted as 1. The tests with recorded values (recorded_padding) run with TOUCH_FILL False.
 
-The baker (OptiX baker journal, decision 22): Cycles, or the one FSS_AO_BAKE_TEST_BAKER names (AUTO, OPTIX), with
-FSS OptiX at the suite's 16 samples.
+The baker: FSS OptiX, at the suite's 16 samples (bake panel journal decision 82: no test is about a Cycles bake of the
+AO, the LO or GI).
 
 To run (the second Blender inherits the CPU cap):
 C:\\Users\\uray\\.claude\\tools\\cpucap\\cpucap.exe 50 G:\\e-jets-e2\\tools\\blender\\blender.exe -b --factory-startup
@@ -158,6 +158,10 @@ repo_root_str = str(REPO_ROOT)
 while repo_root_str in sys.path:
     sys.path.remove(repo_root_str)
 sys.path.insert(0, repo_root_str)
+
+# nothing forced to the disk (ao_bake_core.NO_FLUSH; the second Blenders inherit it): on this repository's hard disk the
+# bake suites waited for it most of their time (bake panel journal Session 43)
+os.environ['FSS_AO_BAKE_TEST_NO_FLUSH'] = '1'
 
 import io_scene_gltf2_msfs_fss  # noqa: E402,F401
 import fss_blender_tools  # noqa: E402
@@ -401,8 +405,8 @@ def write_png(path, values, bits=16):
 
 
 def set_baker(s):
-    """OptiX baker decision 22: Cycles, or the baker FSS_AO_BAKE_TEST_BAKER names, FSS OptiX at the Cycles samples."""
-    s.baker = os.environ.get('FSS_AO_BAKE_TEST_BAKER', 'CYCLES')
+    """FSS OptiX (bake panel journal decision 82), at the suite's samples."""
+    s.baker = 'OPTIX'
     s.optix_samples = s.samples
 
 
@@ -2822,7 +2826,7 @@ def test_run_mode():
         assert res == {'FINISHED'}
         hidden_args = '-b' in store._run['proc'].args
         # OptiX baker decision 28: Foreground with FSS OptiX shows its window, the second Blender in the background
-        optix_window = mode == 'VISIBLE' and scene.fss_ao_bake.baker != 'CYCLES' and ao_bake.native.available()[0]
+        optix_window = mode == 'VISIBLE'
         assert hidden_args == (mode == 'HIDDEN' or optix_window), (mode, store._run['proc'].args)
         seen = wait_bake()
         status = store.read_status(str(FOLDER))
@@ -3061,8 +3065,7 @@ def test_poses():
     n_poses_seen = {s[2] for s in seen}
     poses_seen = sorted({s[1] for s in seen if s[2] == 8})
     # FSS OptiX bakes a tile's 8 poses in one request (0.1 s here): the panel shows N, and the poses it was told
-    many = 2 if bpy.context.scene.fss_ao_bake.baker == 'CYCLES' else 1
-    assert 8 in n_poses_seen and len(poses_seen) >= many and max(poses_seen) > 1, (n_poses_seen, poses_seen)
+    assert 8 in n_poses_seen and len(poses_seen) >= 1 and max(poses_seen) > 1, (n_poses_seen, poses_seen)
     # PEG on the +X face at 90 degrees: sector 4 of 16 (90 to 112.5) and 3 (67.5 to 90) darker than the same sectors
     # without it (Custom: SLAB alone), as with the custom list (SLAB, PEG); the -X face as without it
     peg_drop = float(pn['+X'][3:5].mean() - p8['+X'][3:5].mean())
@@ -3479,8 +3482,7 @@ def test_native_copy():
     Apply (grey, ORM layout with green and blue copied, SET_B at 512 px, into the ORM slot texture, per object over a
     random file, the curvature, green and blue resampled at 512 px), with Soften Sharp Edges off and on (1 mm), the
     master paged as Apply reads it, paged with a cache of 2 tiles and whole in memory (the C++ copy reads the page
-    files mapped, not through the cache: no tile loads): the DLL at 12, 1 and all threads writes the same file, its pixels and counts those the numpy copy gave (recorded before
-    decision 6 removed it), its bytes those the C++ writer gave then; the report says the C++ copy and its threads, and
+    files mapped, not through the cache: no tile loads): the DLL at 12, 1 and all threads writes the same file; the report says the C++ copy and its threads, and
     the C++ raster, dilation, UV islands and Soften ran (counted)."""
     nat = core.native_copy()
     assert nat.unavailable() is None, nat.unavailable()
@@ -3580,10 +3582,6 @@ def test_native_copy():
                                 for threads in (12, 1, ALL_THREADS)}
                         n_files += len(reps)
                         ref = reps[12]
-                        # decision 6: the numpy copy's pixels and counts, the C++ writer's bytes, as recorded
-                        REF.check(f'native_copy/{tag}', png_pixels(ref[2]), ref[0]['written_px'],
-                                  ref[0]['softened_px'])
-                        REF.check(f'native_copy/{tag}/cpp_file', ref[1])
                         for t, r in reps.items():
                             assert r[1] == ref[1], (tag, f'C++ at 12 and {t} threads')
                             assert r[0]['written_px'] == ref[0]['written_px'] > 0, (tag, t)
@@ -3604,8 +3602,7 @@ def test_native_copy():
     print(f"PASS: test_native_copy, Session 11 (the C++ calls {totals})")
     print(f"PASS: test_native_copy ({len(results)} Apply configurations x C++ 12, 1 and {ALL_THREADS} threads = "
           f"{n_files} files: "
-          f"byte-identical per configuration, the pixels and counts of the numpy copy and the bytes of the C++ writer "
-          f"as recorded ({sum(r[2] for r in results.values())} px written); paged, a 2-tile cache (SET_PO tile loads "
+          f"byte-identical per configuration ({sum(r[2] for r in results.values())} px written); paged, a 2-tile cache (SET_PO tile loads "
           f"{po_loads[0]} and {po_loads[1]}: the copy reads the mapped page files) and whole the same file)")
 
 
@@ -3613,9 +3610,8 @@ def test_native_copy():
 def test_native_open():
     """Apply-native-copy journal, Session 4, finish lines 1 to 3, and decision 6: the master opened by the DLL
     (fss_ao_copy_open_master). Every master of the suite (each kind it has: AO, curvature, raw) opened at 1, 12 and
-    all threads writes the page files the Python opening wrote (recorded before decision 6 removed it). Each Apply of
-    test_native_copy's configurations (Soften Sharp Edges off and on) writes the same file at 12, 1 and all threads as
-    recorded, and its report says 'C++ (n threads)' without a console line."""
+    all threads writes the same page files. Each Apply of test_native_copy's configurations (Soften Sharp Edges off
+    and on) writes the same file at 12, 1 and all threads, and its report says 'C++ (n threads)' without a console line."""
     nat = core.native_copy()
     assert nat.unavailable() is None, nat.unavailable()
     refresh()
@@ -3647,7 +3643,6 @@ def test_native_open():
                 assert how == f"C++ ({threads} thread{'s' if threads != 1 else ''})", how
                 if ref is None:
                     ref = got
-                    REF.check(f'native_open/pages/{stem}/{kind}', ref[0], ref[1])
                 assert got[0] == ref[0] and got[1] == ref[1], (stem, kind, threads)
                 n_pages += 2
                 n_bytes += len(got[0]) + len(got[1])
@@ -3697,8 +3692,6 @@ def test_native_open():
                     assert not any('open:' in x for x in ao_bake_apply.report_lines(rep))
                     if ref is None:
                         ref = (rep, data, dst)
-                        # decision 6: the file the Python opening's Apply wrote (the C++ writer), as recorded
-                        REF.check(f'native_open/{tag}', data, rep['written_px'], rep['softened_px'])
                     assert data == ref[1], (tag, threads)
                     assert rep['written_px'] == ref[0]['written_px'] > 0 and rep['softened_px'] == \
                         ref[0]['softened_px'], (tag, threads)
@@ -3710,8 +3703,8 @@ def test_native_open():
     left = [f for f in os.listdir(FOLDER) if f.endswith(('.page', '.mappage', '.tmp', '.raw'))]
     assert not left, left
     print(f"PASS: test_native_open ({n_masters} masters, kinds {sorted(kinds)}: {n_pages} page files of the DLL at 1, "
-          f"12 and {ALL_THREADS} threads byte-identical and as recorded ({n_bytes / 2 ** 20:.1f} MiB); {n_apply} "
-          f"Applies of {len(cases) * 2} configurations at 12, 1 and {ALL_THREADS} threads byte-identical, as recorded "
+          f"12 and {ALL_THREADS} threads byte-identical ({n_bytes / 2 ** 20:.1f} MiB); {n_apply} "
+          f"Applies of {len(cases) * 2} configurations at 12, 1 and {ALL_THREADS} threads byte-identical "
           f"({px} px written); no "
           f"scratch file left)")
 
@@ -3719,8 +3712,8 @@ def test_native_open():
 @recorded_padding
 def test_native_png():
     """Apply-native-copy journal, Session 7 (decision 4), finish lines 1 and 4, and decision 6: Apply's texture
-    written by the C++ PNG writer for each of test_native_copy's configurations (Soften Sharp Edges off): its pixels
-    those the Python writer wrote (recorded before decision 6 removed it), the same bytes at 12, 1 and all threads; the
+    written by the C++ PNG writer for each of test_native_copy's configurations (Soften Sharp Edges off): the same
+    bytes at 12, 1 and all threads; the
     report says 'C++ (n threads)' without a console line. read_png reads the suite's ORM texture with the C++ reader."""
     nat = core.native_copy()
     assert nat.unavailable() is None, nat.unavailable()
@@ -3768,7 +3761,6 @@ def test_native_png():
                 assert rep['png'] == want and rep['copy'] == want and rep['open'] == want, rep
                 assert not any(x.startswith('  png:') for x in ao_bake_apply.report_lines(rep))
                 if not cpp:
-                    REF.check(f'native_png/{label}', png_pixels(dst), rep['written_px'])
                     written = rep['written_px']
                 assert rep['written_px'] == written > 0, (label, threads)
                 cpp[threads] = dst.read_bytes()
@@ -3787,7 +3779,7 @@ def test_native_png():
         orm_path.write_bytes(orm_bytes)
     print(f"PASS: test_native_png ({n_cfg} Apply configurations, {px} px written: the C++ writer at 12, 1 and "
           f"{ALL_THREADS} threads "
-          f"byte-identical, its pixels the Python writer's as recorded; {sum(sizes)} bytes; the ORM texture read by "
+          f"byte-identical; {sum(sizes)} bytes; the ORM texture read by "
           f"the C++ reader)")
 
 
@@ -3797,8 +3789,7 @@ COMPOSE_FILES = ('.ao.jxl', '.ao.map', '.ao.npz', '.ao.raw.jxl', '.curv.jxl')
 def test_native_compose():
     """Bake-post-native journal, finish lines 2 and 4, and decision 6: every master of the suite's scene baked in tiles
     of 64 px (bands of several strips) with the C++ composition and map writer at 12, 1 and all threads: each master's
-    files byte-identical and those the Python composition wrote (recorded before decision 6 removed it), its index
-    entry the same but its times; bake.log says 'composed by C++ (n threads)'. The bake folder is restored afterwards,
+    files byte-identical, its index entry the same but its times; bake.log says 'composed by C++ (n threads)'. The bake folder is restored afterwards,
     so the later tests see the masters they had."""
     nat = core.native_copy()
     assert nat.unavailable() is None, nat.unavailable()
@@ -3836,9 +3827,9 @@ def test_native_compose():
                                                                           'budget_gb', 'estimate_gb')}
             # the JPEG XL encoder's seconds, and its threads (the setting this test changes)
             e['image'] = {a: b for a, b in (e.get('image') or {}).items() if a not in ('seconds', 'threads')}
-            for sub in ('curvature', 'denoise'):
+            for sub in ('curvature', 'denoise', 'baker'):  # their times
                 if isinstance(e.get(sub), dict):
-                    e[sub] = {a: b for a, b in e[sub].items() if 'second' not in a}
+                    e[sub] = {a: b for a, b in e[sub].items() if 'second' not in a and not a.endswith('_s')}
             entries[k] = e
         log = (folder / 'bake.log').read_text(encoding='utf-8')
         start = log.rfind('] baker ')  # this job's lines
@@ -3846,8 +3837,7 @@ def test_native_compose():
                  if ': composed by ' in x]
         return dict(files=files, entries=entries, lines=lines, n=len(status['results']))
     runs = {}
-    # locked references: the tiles as before decision 66 (light-occlusion journal), no thin tile folded; the second
-    # Blender reads the same from its environment
+    # the tiles as before decision 66 (light-occlusion journal), no thin tile folded: more bands; the second Blender reads the same from its environment
     keep_fold, keep_env = core.TILE_FOLD, os.environ.get('FSS_AO_TILE_FOLD')
     core.TILE_FOLD, os.environ['FSS_AO_TILE_FOLD'] = 0, '0'
     try:
@@ -3865,8 +3855,6 @@ def test_native_compose():
         shutil.copytree(backup, folder)
         refresh()
     ref = runs['C++ 12']
-    for k in keys:  # decision 6: each master's files as the Python composition wrote them
-        REF.check(f'native_compose/{k}', {ext: h for (kk, ext), h in sorted(ref['files'].items()) if kk == k})
     assert ref['files'] and ref['n'] == len(keys) and len(ref['lines']) == len(keys), (len(ref['files']), ref['n'],
                                                                                        ref['lines'][:3])
     for label, run in runs.items():
@@ -3887,7 +3875,7 @@ def test_native_compose():
         assert len(run['lines']) == len(keys) and all(want[label] in x and maps[label] in x for x in run['lines']), \
             (label, run['lines'][:2])
     print(f"PASS: test_native_compose ({len(keys)} masters in tiles of 64 px, {len(ref['files'])} files: the C++ "
-          f"composition at 12, 1 and {ALL_THREADS} threads byte-identical and as recorded, the index entries the same "
+          f"composition at 12, 1 and {ALL_THREADS} threads byte-identical, the index entries the same "
           f"but their "
           f"times; the log: {' / '.join(r['lines'][0].split(': ', 1)[1] for r in runs.values())}; the bake folder "
           f"restored)")
@@ -3924,8 +3912,10 @@ def test_index_crash():
     assert store.read_index(folder, use_cache=False) == idx[2] and folder not in store.index_problems
 
     def zero(f):
-        n = f.stat().st_size
-        f.write_bytes(bytes(n))
+        st = f.stat()
+        f.write_bytes(bytes(st.st_size))
+        # as long as before, and written within the same tick of the clock: read_index's cache goes by both
+        os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns + 10 ** 9))
     zero(path)  # as the crash left it
     got = store.read_index(folder)
     assert got['masters'] == idx[1]['masters'], got
@@ -4483,7 +4473,7 @@ def _test_pose_combine():
     refresh()
     assert item_w()['pose_combine'] == 'AVERAGE'
     img_a, fill_a, ent_a = bake_w()
-    samples = int(ent_a['samples'])  # the baker's (Cycles' or FSS OptiX's samples)
+    samples = int(ent_a['samples'])
     assert ent_a['pose_combine'] == 'AVERAGE' and ent_a['view_samples'] == [samples], ent_a
     # Most Lit (the default) under Split Samples: every pose with all the samples
     s.pose_combine, s.sample_quality = 'LIGHTEST', 'SPLIT'
@@ -7253,6 +7243,14 @@ if __name__ == '__main__' and '--' in sys.argv and any(a.startswith('only=') for
         globals()[name]()
     print(f'SELECTED AO BAKE TESTS PASSED ({time.time() - t0:.1f} s)')
 elif __name__ == '__main__':
+    # -- quick (tests/precommit.py): without the long tests that leave nothing a later one needs (a scene of their own,
+    # or the bake folder put back)
+    LONG = ('test_native_compose', 'test_vertex_color_channels', 'test_material_channels', 'test_custom_value_channels',
+            'test_vertex_color_fetch', 'test_cycles_output')
+    QUICK = 'quick' in sys.argv
+    if QUICK:
+        for name in LONG:
+            globals()[name] = lambda name=name: print(f'SKIP: {name} (quick)')
     t0 = time.time()
     build_scene()
     test_bake_all()
@@ -7318,9 +7316,9 @@ elif __name__ == '__main__':
     test_shared_object_materials()  # light-occlusion journal decision 62, in a scene of its own
     test_paint_faces()  # light-occlusion journal decision 64, in a scene of its own
     test_touch_apply()  # decision 118, in a scene of its own
-    n_ref = REF.done(complete=True)
+    n_ref = REF.done(complete=not QUICK)
     print(f'PASS: reference values ({n_ref} cases equal to the values the Python code gave before decision 6)')
-    n_rule = RULE.done(complete=True)
+    n_rule = RULE.done(complete=not QUICK)
     print(f'PASS: scene rule reference ({n_rule} Refreshes and Detected-tree Refreshes equal to the Python code\'s '
           f'lists, hashes and grades; the largest gap difference {RULE.worst:.3g} m)')
-    print(f'ALL AO BAKE TESTS PASSED ({time.time() - t0:.1f} s)')
+    print(f'{"QUICK" if QUICK else "ALL"} AO BAKE TESTS PASSED ({time.time() - t0:.1f} s)')

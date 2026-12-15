@@ -3122,8 +3122,21 @@ def json_whole(path):
     return head[:1] == b'{' and tail[-1:] == b'}'
 
 
+# tests: nothing forced to the disk (their files are thrown away; on a hard disk each takes about 50 ms)
+NO_FLUSH = bool(os.environ.get('FSS_AO_BAKE_TEST_NO_FLUSH'))
+
+
+def flush_open(f):
+    """The open file's data forced from the system's cache to the disk."""
+    f.flush()
+    if not NO_FLUSH:
+        os.fsync(f.fileno())
+
+
 def flush_file(path):
     """The file's data forced from the system's cache to the disk (a file a C++ writer or numpy wrote and closed)."""
+    if NO_FLUSH:
+        return
     with open(path, 'r+b') as f:
         os.fsync(f.fileno())
 
@@ -3143,20 +3156,20 @@ def replace_file(tmp, path, tries=100, flush=True):
             time.sleep(0.01)
 
 
-def write_json(path, data, backup=False):
+def write_json(path, data, backup=False, to_disk=True):
     """data as JSON at path, safe against a crash: written to path.tmp and forced to disk, then swapped in. backup: the
-    file there before (when whole) is kept as path.bak first, also forced to disk."""
+    file there before (when whole) is kept as path.bak first, also forced to disk. to_disk False: swapped in without
+    waiting for the disk, for a file written often whose loss in a power cut costs nothing (status.json)."""
     tmp = path + '.tmp'
     with open(tmp, 'w', encoding='utf-8') as f:
         json.dump(data, f, indent=1)
-        f.flush()
-        os.fsync(f.fileno())
+        if to_disk:
+            flush_open(f)
     if backup and os.path.isfile(path) and json_whole(path):
         btmp = path + BACKUP + '.tmp'
         with open(path, 'rb') as src, open(btmp, 'wb') as dst:
             dst.write(src.read())
-            dst.flush()
-            os.fsync(dst.fileno())
+            flush_open(dst)
         replace_file(btmp, path + BACKUP, flush=False)
     replace_file(tmp, path, flush=False)
 

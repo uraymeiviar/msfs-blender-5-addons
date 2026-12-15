@@ -2,7 +2,7 @@
 F:\\glider): the same scene and seed baked with launches of a fixed number of samples (FSS_AO_BAKER_LAUNCH_SAMPLES,
 read by the baker) give byte-identical results.
 
-    blender.exe -b --factory-startup --python tests/lo_optix/lo_optix_split.py -- baker=optix [splits=1,7,0,100000]
+    blender.exe -b --factory-startup --python tests/lo_optix/lo_optix_split.py -- [splits=1,7,0,100000]
         [samples=64] [repeat=1]
 
 splits: the samples per launch of each bake; 0 the baker's own sizing (about 100 ms per launch), 100000 every sample of
@@ -23,7 +23,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
 sys.path.insert(0, str(REPO_ROOT / 'tests'))
-import test_lo_gi_bake as lg  # noqa: E402  (baker=optix from the command line)
+import test_lo_gi_bake as lg  # noqa: E402
 from test_lo_gi_bake import bpy, store, tags  # noqa: E402
 
 WORK = REPO_ROOT / 'tests' / '_work' / 'lo_split'
@@ -83,7 +83,6 @@ def files_of(folder):
 
 def main():
     a = args()
-    assert lg.BAKER == 'OPTIX', 'run with -- baker=optix'
     splits = [int(x) for x in a['splits'].split(',')]
     samples = int(a['samples'])
     repeat = int(a['repeat'])

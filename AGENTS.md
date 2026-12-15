@@ -101,7 +101,7 @@ What the maintainer has asked for across the work, beyond single decisions:
   test then silently runs the deployed copy, not the code under test. Deploy first, or use `--factory-startup` with
   a Blender that has no copy.
 - `tests/run_tests.py` diffs exports between two add-on sides; see [tests/README.md](tests/README.md).
-- **Unit suites of `fss_blender_tools`** (each a background-Blender script that purges the deployed copy and imports this repository's): listed with the command in [tests/README.md](tests/README.md#unit-suites-of-fss_blender_tools). Run every suite a change can touch before committing; one Blender at a time (`tasklist | grep -i blender`).
+- **Unit suites of `fss_blender_tools`** (each a background-Blender script that purges the deployed copy and imports this repository's): listed with the command in [tests/README.md](tests/README.md#unit-suites-of-fss_blender_tools). **Before a commit run `python tests/precommit.py`:** it picks the suites by the changed files and stops after 10 minutes at most (bake panel journal decision 83). Whole suites are for a review or the maintainer's request. After a failure run only what failed again. One Blender at a time (`tasklist | grep -i blender`).
 
 ## Cleaning Up Temporary Work
 

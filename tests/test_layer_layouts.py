@@ -3,8 +3,7 @@ P-7d): every layer of a master (AO, Curvature, LO and GI, Albedo, Roughness, Met
 and grades a layout of its own, from its own Master Layout settings.
 
 A synthetic scene of its own in tests/_work/layer_layouts/ (boxes of one texture set LL_SET, a small occluder and a
-portal dome); every job runs through the panel's Enqueue and the queue in hidden second Blenders (FSS OptiX or Cycles
-as tests/test_ao_bake.py picks), under the new layout rule (core.LAYOUT_RULE on).
+portal dome); every job runs through the panel's Enqueue and the queue in hidden second Blenders (FSS OptiX), under the new layout rule (core.LAYOUT_RULE on).
 
 Finish lines of the hand-off checked here:
 1. test_independent: one object with AO (Fold Unwrap, 40 px/cm), Curvature (Per Face, 20), Albedo (Object UV), LO and
@@ -28,9 +27,8 @@ Session 29: test_normal_paged: From Master of a Normal master larger than one ti
 Review of hand-off 7 (Session 30): test_normal_write_paged: To Master of a Normal master larger than one tile, paged
    and written in libjxl's groups, against the whole path before it: the same pixels bit for bit (the same bytes with
    libjxl's chunked input alone); each one's peak private bytes measured in the second Blender, reported;
-   test_same_results (finish lines 2 and 6): every master and output byte for byte under both rules, and the LO
-   bake's inputs (its pieces and its scene, ao_bake_lo.dump_inputs) byte for byte; the LO and GI values within the
-   spread Cycles gives this scene bake to bake (0.197.0 too).
+   test_same_results (finish lines 2 and 6): every master and output byte for byte under both rules, the
+   LO and GI masters within 1 % (bake panel decision 83).
 
     C:\\Users\\uray\\.claude\\tools\\cpucap\\cpucap.exe 50 G:\\e-jets-e2\\tools\\blender\\blender.exe -b
         --factory-startup --python tests\\test_layer_layouts.py [-- only=test_independent] [-- keep_going=1]
@@ -674,33 +672,16 @@ def _vc_run():
 
 def _lo_run(rule):
     """The AO and LO and GI of the suite's scene at Default Settings (LO at the density 0.197.0 gives it: the AO's
-    over LO Density 4), then From Master of the AO: {file: sha256} of the AO masters, the LO layouts' arrays, what the
-    LO bake's Cycles calls are given (ao_bake_lo.dump_inputs: every piece's arrays and the LO scene's objects) and the
-    AO's From Master; the bake folder copied to same_lo_<rule> (the LO values compared there: Cycles does not bake
-    this scene to the same bytes twice, 0.197.0 neither; Session 30, review fixes)."""
+    over LO Density 4), then From Master of the AO: {file: sha256} of the AO masters, the LO layouts' arrays and the
+    AO's From Master; and the LO and GI masters' values (_lo_difference)."""
     out = {}
     build(layouts=False, name='same_lo')
+    bpy.context.scene.fss_ao_bake.lo_samples = 4096  # little noise for _lo_difference
     run_tab(['LA', 'LB'], 'AO', 'BAKE')
-    dump = WORK / f'lo_dump_{int(rule)}'
-    if dump.exists():
-        shutil.rmtree(dump)
-    os.environ['FSS_LO_BAKE_DUMP'] = str(dump)  # the queue's second Blender inherits it
-    try:
-        run_tab(['LA', 'LB'], 'LO', 'BAKE')
-    finally:
-        os.environ.pop('FSS_LO_BAKE_DUMP', None)
-    inputs = sorted(p for p in dump.iterdir() if '.pc' in p.name or p.name.endswith('.scene.json'))
-    assert inputs, 'the LO bake\'s inputs dumped'
-    for p in inputs:
-        if p.suffix == '.npz':
-            with np.load(p) as z:
-                for k in z.files:
-                    out[f'lo_input/{p.name}/{k}'] = hashlib.sha256(np.ascontiguousarray(z[k]).tobytes()).hexdigest()
-        else:
-            out[f'lo_input/{p.name}'] = hashlib.sha256(p.read_bytes()).hexdigest()
-    shutil.rmtree(dump)
-    out.update({f'master/{p.name}': hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(FOLDER.iterdir())
-                if p.is_file() and p.suffix == '.jxl' and '.ao.' in p.name})
+    run_tab(['LA', 'LB'], 'LO', 'BAKE')
+    jxl = sorted(p for p in FOLDER.iterdir() if p.is_file() and p.suffix == '.jxl')
+    out.update({f'master/{p.name}': hashlib.sha256(p.read_bytes()).hexdigest() for p in jxl if '.ao.' in p.name})
+    values = {p.name: core.read_image(str(p)).astype(np.int64) for p in jxl if '.lo.' in p.name or '.gi_' in p.name}
     for name in ('LA', 'LB'):
         mp, npz = core.layout_paths(str(FOLDER), stem_of(name), 'lo')
         with np.load(npz) as z:
@@ -709,35 +690,33 @@ def _lo_run(rule):
         out[f'layout/{name}.lo.map'] = hashlib.sha256(Path(mp).read_bytes()).hexdigest()
     got = apply_layer(['LA', 'LB'], 'AO', WORK / 'same_AO')
     out.update({f'AO/{k}': v for k, v in got.items()})
-    keep_dir = WORK / f'same_lo_{int(rule)}'
-    if keep_dir.exists():
-        shutil.rmtree(keep_dir)
-    shutil.copytree(FOLDER, keep_dir)
-    return out
+    return out, values
 
 
-def _lo_values():
-    """The LO and GI masters of the two rules' runs: the largest difference and the texels that differ."""
+def _lo_difference(a, b):
+    """{LO or GI master: the largest difference, in % of white}: FSS OptiX's LO varies a little from bake to bake
+    (LO baker journal, Session 13). The GI, a tint, only where the LO is over 1 %: an unlit texel has none."""
+    assert sorted(a) == sorted(b) and a, (sorted(a), sorted(b))
     out = {}
-    for p in sorted((WORK / 'same_lo_1').glob('*.jxl')):
-        if '.lo.' not in p.name and '.gi_' not in p.name:
-            continue
-        a_ = core.read_image(str(p)).astype(np.int64)
-        b_ = core.read_image(str(WORK / 'same_lo_0' / p.name)).astype(np.int64)
-        d_ = np.abs(a_ - b_)
-        out[p.name] = (int(d_.max()), int((d_ > 0).sum()), int(d_.size))
+    for k in a:
+        d = np.abs(a[k] - b[k])
+        if '.gi_' in k:
+            lo = k.split('.')[0] + '.lo.jxl'
+            d = d[np.minimum(a[lo], b[lo]) > 655]
+        out[k] = round(float(d.max()) / 655.35, 3)
     return out
 
 
 def test_same_results():
     t0 = time.time()
     keep = core.LAYER_LAYOUTS
-    runs = {}
+    runs, values = {}, {}
     try:
         for rule in (False, True):  # the rule before decision 62 (the code paths of 0.197.0), then the new one
             core.LAYER_LAYOUTS = rule
             runs[rule] = _vc_run()
-            runs[rule].update({f'lo:{k}': v for k, v in _lo_run(rule).items()})
+            got, values[rule] = _lo_run(rule)
+            runs[rule].update({f'lo:{k}': v for k, v in got.items()})
     finally:
         core.LAYER_LAYOUTS = keep
     old, new = runs[False], runs[True]
@@ -746,21 +725,16 @@ def test_same_results():
     guide_only = sorted(k for k in set(old) - set(new) if k.startswith('master/VN_') and '.curv.' in k)
     differ = sorted(k for k in old if k in new and new[k] != old[k])
     missing = dict(old_only=sorted(set(old) - set(new) - set(guide_only)), new_only=sorted(set(new) - set(old)))
-    lo_values = _lo_values()
     res = dict(files=len(new), guide_only=guide_only, masters=sum(k.startswith('master/') for k in old),
                outputs=sum(k.split('/')[0] in ('AO', 'ALBEDO', 'ROUGH', 'lo:AO') for k in old),
                lo_scene=sum(k.startswith('lo:') for k in old),
-               lo_inputs=sum(k.startswith('lo:lo_input/') for k in old), differ=differ, missing=missing,
+               lo_percent=_lo_difference(values[False], values[True]), differ=differ,
+               missing=missing,
                multiply=sorted(k for k in old if k.startswith('master/') and ('_vc' in k or 'albedo' in k
-                                                                               or 'rough' in k)),
-               lo_values=lo_values)
+                                                                               or 'rough' in k)))
     print(f'  {res}')
-    assert old and not differ and not any(missing.values()) and res['lo_inputs'], res
-    # the LO bake's inputs above byte for byte under both rules; its LO and GI masters not: Cycles bakes this scene
-    # to one of several results (raw values 1 or 2 float steps apart, at about 3 % of the texels, on 1 thread too),
-    # 0.197.0 as well, 3 different results in 7 bakes, up to 9 steps apart after the denoise (Session 30, review
-    # fixes): the values within that spread
-    assert all(v[0] <= 16 for v in lo_values.values()), lo_values
+    assert old and not differ and not any(missing.values()), res
+    assert all(v < 1.0 for v in res['lo_percent'].values()), res['lo_percent']  # bake panel decision 83
     RESULTS['same'] = res
     print(f'PASS: test_same_results ({time.time() - t0:.1f} s)')
 

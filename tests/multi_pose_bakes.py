@@ -12,10 +12,9 @@ for a review of a change to poses, Pose Combine, Shared Combine or LO Poses. Fro
 cap (each Blender and its hidden bake Blenders inherit it):
 
     C:\\Users\\uray\\.claude\\tools\\cpucap\\cpucap.exe 50 G:\\e-jets-e2\\tools\\blender\\5.2\\python\\bin\\python.exe
-        tests\\multi_pose_bakes.py [only=test_pose_combine] [baker=optix]
+        tests\\multi_pose_bakes.py [only=test_pose_combine]
 
-FSS_TEST_BLENDER names the Blender (default the E2 portable one). baker=optix is passed to the LO suite (FSS OptiX
-for its LO masters); the AO suite reads FSS_AO_BAKE_TEST_BAKER. Prints MULTI-POSE BAKES PASSED, or the failed tests
+FSS_TEST_BLENDER names the Blender (default the E2 portable one). Both bake with FSS OptiX. Prints MULTI-POSE BAKES PASSED, or the failed tests
 and exit code 1.
 """
 import os
@@ -34,7 +33,6 @@ TESTS = (  # (suite, test, the line its run prints when it passed)
 
 def main(argv):
     only = next((a[5:].split(',') for a in argv if a.startswith('only=')), None)
-    extra = [a for a in argv if a.startswith('baker=')]
     runs = [t for t in TESTS if only is None or t[1] in only]
     if not runs:
         print(f'no such test: {only}; the tests: {", ".join(t[1] for t in TESTS)}')
@@ -44,8 +42,6 @@ def main(argv):
     for suite, test, ok_line in runs:
         args = [BLENDER, '-b', '--factory-startup', '--python-exit-code', '1', '--python', suite, '--',
                 f'only={test}']
-        if suite.endswith('test_lo_gi_bake.py'):
-            args += extra
         print(f'== {test} ({suite})', flush=True)
         t = time.time()
         proc = subprocess.run(args, cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
