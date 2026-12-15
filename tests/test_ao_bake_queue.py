@@ -538,12 +538,11 @@ def test_cancel():
 
 def test_panel():
     """The minimal Jobs Queue panel draws the jobs, the bar and the buttons without writing."""
-    from types import SimpleNamespace
     queue.reset()
     enqueue(['A', 'B'], 'bake_ao')
     queue.Q['jobs'][0]['open'] = True
     calls = []
-    bpy.types.FSS_PT_ao_queue.draw(SimpleNamespace(layout=tb._Layout(calls)), bpy.context)
+    queue.draw_queue(tb._Layout(calls), bpy.context)
     ops = [a[0] for n, a, _k in calls if n == 'operator']
     assert {'fss.ao_queue_run', 'fss.ao_queue_cancel', 'fss.ao_queue_clear', 'fss.ao_queue_remove'} <= set(ops), ops
     assert any(n == 'progress' for n, _a, _k in calls), calls
@@ -555,8 +554,7 @@ def test_panel():
     for state in ('WAITING', 'FAILED'):
         queue.Q['jobs'][0]['state'] = state
         calls = []
-        cls = bpy.types.FSS_PT_bake_sel_ao
-        cls.draw(tb._PanelSelf(cls, tb._Layout(calls)), bpy.context)
+        panel.draw_layer_box(tb._Layout(calls), bpy.context, 'AO')
         texts = [k.get('text') for n, a, k in calls if n == 'operator' and a[0] == 'fss.bake_enqueue']
         assert texts == ['Enqueue: AO Bake Master on 1 Object (Replace)'], texts
         assert not panel.enqueue_problem(bpy.context, 'AO', 'BAKE'), panel.enqueue_problem(bpy.context, 'AO', 'BAKE')

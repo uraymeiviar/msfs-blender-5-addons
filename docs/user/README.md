@@ -229,15 +229,15 @@ For tiling patterns (brushed metal, fabric, grip), use tri-planar projection ins
 Bake ambient occlusion, the curvature, the light coming in through the windows and, where you need them, the material channels and the normal with the **Bake** panel (tab **FSS MSFS Tools**; see [bake.md](bake.md)):
 
 - A bake writes a **master** per mesh into the bake folder beside the `.blend`; **From Master** copies it into the texture set's textures, in the UVs the set has now. A master stays valid when the UVs change, so bake once the mesh is final, and write it again after each **Pack**.
-- Under **Selected Objects**, open a layer's panel and press **Enqueue** in its tab (**Bake Master**, **To Master** or **From Master**); **Run** in the **Jobs Queue** runs the jobs.
+- Select the objects, open a layer's box in the **Bake** panel and press **Enqueue** in its tab (**Bake Master**, **To Master** or **From Master**); **Run** in the **Jobs Queue** runs the jobs.
 - Moving parts are baked in several frames and combined ([Moving Parts](bake.md#moving-parts)); you do not move them away by hand.
 - For objects that must not darken their surroundings (helpers, clickspots, collision meshes), use a tag with **Non-AO-Occluder**, and **Skip-AO-Bake** for objects that need no AO of their own ([Tags](bake.md#tags)).
 
 If the **Bake** panel's first line reads **Not available:** with a reason, the add-on could not load its bake libraries (`fss_ao_copy.dll` or the JPEG XL library in its `lib` folder): the panel's buttons stay greyed and nothing is baked or applied until the add-on is installed again in full.
 
-Instanced parts (screws, identical knobs) share one mesh and one place in the texture, so they get one AO: the bake combines each copy's surroundings by the mesh's **Shared Mesh Blending** (**Average** by default; see [Shared Meshes](bake.md#shared-meshes)). Unique AO per copy needs a second UV map and gives up the instancing. See "AO Versus Instancing" in `baking.md`.
+Instanced parts (screws, identical knobs) share one mesh and one place in the texture, so they get one AO: the bake combines each copy's surroundings by the mesh's **Shared Mesh Blending** (**Most Lit** by default; see [Shared Meshes](bake.md#shared-meshes)). Unique AO per copy needs a second UV map and gives up the instancing. See "AO Versus Instancing" in `baking.md`.
 
-**Check:** after **Refresh**, the **Masters** panel of the **Bake** panel shows nothing **Missing**, **Mesh Changed** or **Surroundings Changed** among the objects you write, and the **Jobs Queue** shows no failed job.
+**Check:** after **Refresh**, **Masters** in the **Bake** panel shows nothing **Missing**, **Mesh Changed** or **Surroundings Changed** among the objects you write, and the **Jobs Queue** shows no failed job.
 
 **Redo when:** a mesh changes: bake it again (**Refresh** shows **Mesh Changed**). When the UVs of a set change, the masters stay: write them again with **From Master**. Painting on a textured set is carried over by hand. This step is why changes to the earlier steps get expensive.
 
@@ -265,7 +265,7 @@ Some work has no step of its own, because it runs through several:
 ## Where to Find the Tools
 
 - **FSS MSFS Tools and FSS Tools:** in the 3D Viewport, press `N` to open the sidebar. FSS Blender Tools has two tabs there:
-  - **FSS MSFS Tools**, the panels from top to bottom: **Zones & Merge Tree**, **Materials** (with the section **By Texture Need**), **Tags**, **Object LOD**, **Viewport LOD**, **LOD Settings** (with the sections **Hints** and **Export Settings**), **UV Auto Seam**, **UV Auto Packing** (with the section **Visibility Scoring**) and **Bake** (with the sub-panels **Masters**, **Selected Objects**, **Default Settings** and **Jobs Queue**). UV Auto Seam and UV Auto Packing are closed at first.
+  - **FSS MSFS Tools**, the panels from top to bottom: **Zones & Merge Tree**, **Materials** (with the section **By Texture Need**), **Tags**, **Object LOD**, **Viewport LOD**, **LOD Settings** (with the sections **Hints** and **Export Settings**), **UV Auto Seam**, **UV Auto Packing** (with the section **Visibility Scoring**) and **Bake** (one panel: **Masters**, the selected objects and their layers, **Default Settings**, the **Jobs Queue** and the preview). UV Auto Seam and UV Auto Packing are closed at first.
   - **FSS Tools**, the panels from top to bottom: **General**, **Empty Bounds**, **Heatmap** and **Checks**, all closed at first.
   - The UV Editor's sidebar has an **FSS MSFS Tools** tab too, with **UV Auto Packing**.
   - When you open a `.blend`, **Zones & Merge Tree**, **Materials** (in Object Mode) and **Scan Names** fill their lists by themselves; press **Refresh** after later changes.

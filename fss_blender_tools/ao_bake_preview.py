@@ -277,10 +277,19 @@ def layer_items(self, context):
     return _layer_items
 
 
+def stored_layer(settings):
+    """The chosen layer's key as stored: read as a property, a choice not offered (its masters gone) prints a warning
+    at every redraw."""
+    group = settings.id_data.bl_system_properties_get()
+    group = group.get('fss_ao_bake') if group is not None else None
+    number = group.get('preview_layer', 0) if group is not None else 0
+    return next((key for key, _n, _k, num in LAYERS if num == number), '')
+
+
 def current_layer(settings):
     """The chosen layer, or the first one offered when the choice is not offered (None without masters)."""
     keys = available_layers()
-    value = settings.preview_layer
+    value = stored_layer(settings)
     return value if value in keys else (keys[0] if keys else None)
 
 
@@ -555,8 +564,10 @@ def settings_sig(scene, kind):
     d = dict(code=pfiles.SCHEMA, edge_filter=s.edge_filter)
     if kind == 'curv':
         d.update(pad=int(s.curv_padding), width=round(float(s.curv_width), 9))
-    elif kind == 'normal':  # bake panel hand-off 6: its padding (object space, no other setting)
+    elif kind == 'normal':  # bake panel hand-off 6: its padding; decision 81: its space (object: no key, as before)
         d.update(pad=int(s.normal_padding))
+        if s.preview_normal_space == 'TANGENT':
+            d.update(space='TANGENT')
     elif kind in apply_mod.core.CHANNEL_KINDS or kind in apply_mod.core.LO_KINDS:
         d.update(pad=apply_mod.channel_padding(scene, kind))
     else:  # the AO: its Padding, Strength and Soften Sharp Edges
@@ -682,7 +693,8 @@ def _copy_steps(context, material, kind, size, ctx_cache, poll=None, need=None):
         sigs_now[s] = stem_sig(s, kind, folder)
         if i % 32 == 31:
             yield 'stored', i + 1, len(need), 'checking the stored copy'
-    base_p = (pfiles.base_path(folder, material.name, kind, size)
+    file_kind = kind if settings.get('space') is None else f'{kind}_tangent'  # decision 81: a stored copy per space
+    base_p = (pfiles.base_path(folder, material.name, file_kind, size)
               if folder and bpy.data.filepath and len(stems) <= pfiles.OWNER_MAX else None)
     have = None  # the copy to update: dict(rows, owner, missing, white, stems, sigs, source)
     if kept is not None and kept.get('settings') == settings:

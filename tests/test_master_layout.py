@@ -7,7 +7,7 @@ Checked:
 - finish line 3 (test_seams): on a flat grid with a marked seam across it and a seam that ends inside it, no island of
   the master crosses a marked seam (the two triangles of every seam edge in two islands, or in one island with a cut);
   the grid without seams is one island; Split at Marked Seams off gives the grid without seams' islands;
-- finish line 4 (test_density): every new master at the default density measures 81.92 px/cm within 0.5 %
+- finish line 4 (test_density): every new master at the default density measures 40.96 px/cm within 0.5 %
   (surface-weighted: the master area of its triangles against their surface in square metres), an object scaled
   (2, 0.75, 1) too, and with the scene's unit scale 0.5; x Texture gives 4 x the texture's median texel density;
 - finish line 5 (test_layout_changed): each layout setting changed (the method, the fold angle, the shape cut, the
@@ -228,16 +228,16 @@ def test_seams():
 
 
 def test_density():
-    """Finish line 4: 81.92 px/cm within 0.5 %, a scaled object and the unit scale too; x Texture as before."""
+    """Finish line 4: 40.96 px/cm within 0.5 %, a scaled object and the unit scale too; x Texture as before."""
     t0 = time.time()
     fresh()
     refresh()
     bake(['SEAMED', 'SCALED', 'PLAIN'])
     got = {n: px_cm(n) for n in ('SEAMED', 'SCALED', 'PLAIN')}
     for n, v in got.items():
-        assert abs(v / 81.92 - 1) <= TOL, (n, v)
-        assert entry(n)['layout']['density'] == 81.92 and entry(n)['layout']['density_mode'] == 'PX_CM', entry(n)
-    # the scene's unit scale: a unit is 0.5 m now, the master still 81.92 px per cm of surface
+        assert abs(v / 40.96 - 1) <= TOL, (n, v)
+        assert entry(n)['layout']['density'] == 40.96 and entry(n)['layout']['density_mode'] == 'PX_CM', entry(n)
+    # the scene's unit scale: a unit is 0.5 m now, the master still 40.96 px per cm of surface
     sc = bpy.context.scene
     sc.unit_settings.scale_length = 0.5
     try:
@@ -245,7 +245,7 @@ def test_density():
         assert item('SCALED')['layout_changed'], item('SCALED')
         bake(['SCALED'])
         got['SCALED at unit scale 0.5'] = v = px_cm('SCALED')
-        assert abs(v / 81.92 - 1) <= TOL, v
+        assert abs(v / 40.96 - 1) <= TOL, v
     finally:
         sc.unit_settings.scale_length = 1.0
     # x Texture: 4 x the median texel density (core.master_density), as before decision 38

@@ -113,8 +113,8 @@ def new_scene(name):
         setattr(s, f'bake_{g}', False)
     s.bake_lo = s.bake_gi = True
     s.lo_bounce, s.lo_grey, s.lo_bounces, s.lo_samples, s.lo_density = 'SURFACE', 0.21, 8, 1024, '4'
-    s.shared_combine, s.occluders, s.poses, s.pose_combine = 'AVERAGE', 'SCENE', 5, 'LIGHTEST'
-    s.lo_poses = 1  # decision 47
+    s.shared_combine, s.occluders, s.poses, s.pose_combine = 'AVERAGE', 'SCENE', 1, 'LIGHTEST'
+    s.poses_static = 1  # bake panel decision 79: one pair for the AO and the LO
     tags.set_mark_tags(scene, tags.LIGHT_PORTAL_PROP, ['portal'])
     tags.set_mark_tags(scene, tags.DECAL_PROP, ['decal'])
     tags.set_mark_tags(scene, tags.AO_NO_OCCLUDER_PROP, ['noocc'])
@@ -766,7 +766,7 @@ def test_copies_poses():
     if dump.exists():
         shutil.rmtree(dump)
     env['FSS_LO_BAKE_DUMP'] = str(dump)
-    s.lo_poses = 5
+    s.poses = s.poses_static = 5
     tb.refresh()
     item = store._state['items'][store._state['by_object']['MV']]
     assert item.get('lo_poses') and len(item['lo_poses']) == 5, item.get('lo_poses')
@@ -804,7 +804,7 @@ def test_copies_poses():
     under_p = float(np.abs(combined(E_p, 'LIGHTEST') - r_p['lo'])[ok_p].max())
     spread_p = float((lum(E_p).max(0) - lum(E_p).min(0))[ok_p].max())
     assert len(views_p) == 5 and under_p <= 5e-4, (sorted(views_p), under_p)
-    s.lo_poses = 1
+    s.poses = s.poses_static = 1
     tb.refresh()
     one = store._state['items'][store._state['by_object']['PLATE']].get('lo_poses')
     assert one is None, one
@@ -814,7 +814,7 @@ def test_copies_poses():
                   f"the static plate (the AO's {len(item_p['poses'])} poses) with MV's 5 LO poses (decision 68): the "
                   f"master within {under_p:.1e} of their per-texel lightest (views differ up to {spread_p:.3f}); at the "
                   f"scene's LO Poses 1 no LO poses")
-    s.lo_samples, s.bake_gi, s.shared_combine, s.lo_poses = 1024, True, 'AVERAGE', 1
+    s.lo_samples, s.bake_gi, s.shared_combine = 1024, True, 'AVERAGE'
     print(f"PASS: test_copies_poses ({time.time() - t0:.1f} s; {FOUND['6']})")
 
 
@@ -1907,7 +1907,7 @@ def test_apply_occlusion():
 
 
 def test_lo_poses():
-    """Decision 47: the LO's own pose count. A mover with AO Poses 4 and the scene's LO Poses 1 bakes its LO in one
+    """Decision 47: the LO's own pose count. A mover with AO Frames 4 of its own and Default Settings' Frames 1 bakes its LO in one
     view (its AO's item keeps 4 poses); its own LO Poses 3 makes the LO Settings Changed, a bake makes it 3 views (Most
     Lit, the frames stored) and up to date; the AO Poses do not touch the LO's grade; an LO master baked before
     decision 47 (no frames stored) is up to date only when it was one pose and one is wanted."""
@@ -1925,7 +1925,8 @@ def test_lo_poses():
     hemisphere()
     save(blend)
     s = bpy.context.scene.fss_ao_bake
-    s.lo_samples, s.bake_gi, s.poses = 64, False, 4
+    s.lo_samples, s.bake_gi = 64, False
+    mv.fss_ao_bake.poses = 4  # bake panel decision 79: Default Settings' Frames are the AO's and the LO's
     tb.refresh()
 
     def item():
@@ -1948,7 +1949,7 @@ def test_lo_poses():
     lay = entry_of('MV')[0]['lo']['layers']['lo']
     assert lay['views'] == 3 and lay['most_lit'] and lay['poses'] == [frames], lay
     assert grade() == 'UP_TO_DATE', grade()
-    s.poses = 6  # the AO's poses: the LO stays up to date
+    mv.fss_ao_bake.poses = 6  # the AO's poses: the LO stays up to date
     g6 = grade()
     assert len(item()['poses']) == 6 and g6 == 'UP_TO_DATE', (item()['poses'], g6)
     # an LO master of before decision 47: no frames stored
@@ -1968,7 +1969,7 @@ def test_lo_poses():
     path.write_text(json.dumps(raw), encoding='utf-8')
     old_most = grade()  # several poses baked, one wanted
     assert (old_multi, old_one, old_most) == ('SETTINGS', 'UP_TO_DATE', 'SETTINGS'), (old_multi, old_one, old_most)
-    s.lo_samples, s.bake_gi, s.poses = 1024, True, 5
+    s.lo_samples, s.bake_gi = 1024, True
     FOUND['16'] = (f"AO Poses 4 and LO Poses 1: LO in 1 view; the object's LO Poses 3: Settings Changed, then 3 views "
                    f"(frames {frames}) up to date; AO Poses 6: LO still up to date; an entry without frames: "
                    f"{old_multi.lower()} (several poses wanted), {old_one.lower()} (one baked, one wanted), "
@@ -2127,7 +2128,7 @@ def test_blend_run():
     hemisphere()
     save(blend)
     s = bpy.context.scene.fss_ao_bake
-    s.bake_ao, s.distance, s.poses, s.lo_poses, s.lo_samples = True, 0.15, 1, 1, 64
+    s.bake_ao, s.distance, s.lo_samples = True, 0.15, 64
     tb.refresh()
     bake(['FLOOR', 'T1', 'T2', 'GL'])
     tb.refresh()

@@ -253,6 +253,8 @@ def _source_items(g, comp=None, key=None):
 def _source_get(g):
     def get(self):
         tex = int(getattr(self, f'tex_{g}', 0) or 0)  # hand-off 3b: 1 Texture Slot, 2 Texture File
+        if not self.is_property_set(f'tex_{g}') and any(self.is_property_set(f'{k}_{g}') for k in ('vc', 'cv')):
+            tex = 0  # decision 80: a choice stored before hand-off 3b is kept over the default (Texture Slot)
         if tex in (1, 2):
             return 2 + tex
         return 2 if getattr(self, f'cv_{g}') else (1 if getattr(self, f'vc_{g}') else 0)
@@ -338,7 +340,7 @@ class FSS_AOBakeSettings(bpy.types.PropertyGroup):
                                       "about the gaps where large parts should still shade each other; a cockpit: a "
                                       "few cm to 10 cm. Changing it makes the masters it affects stale")
     auto_distance: bpy.props.BoolProperty(
-        name="Auto Distance", default=False,
+        name="Auto Distance", default=True,
         description="Small objects bake with a shorter AO distance: the factor times the longest axis of the object's "
         "own box, at most AO Distance. A small part is then shaded by its own shape and what is close to it, not by "
         "everything within AO Distance. A shared mesh's copies all use the first copy's distance")
@@ -346,7 +348,7 @@ class FSS_AOBakeSettings(bpy.types.PropertyGroup):
         name="Factor", default=1.0, min=0.05, soft_max=4.0, precision=2,
         description="AO distance of an object = this factor times the longest axis of its box (at most AO Distance)")
     falloff: bpy.props.BoolProperty(
-        name="Distance Falloff", default=False,
+        name="Distance Falloff", default=True,
         description="An occluder darkens less the farther it is: full at the surface, nothing at the AO distance "
         "(linear). Each view is baked once per step and averaged, so the bake takes about as many times longer")
     falloff_steps: bpy.props.IntProperty(
@@ -355,7 +357,7 @@ class FSS_AOBakeSettings(bpy.types.PropertyGroup):
         "AO distance times 1/n, 2/n ... 1, other curves place them along the curve. More steps make the falloff "
         "smoother and the bake longer")
     falloff_curve: bpy.props.EnumProperty(  # decision 105
-        name="Curve", default='LINEAR',
+        name="Curve", default='SHARP',
         description="How an occluder's darkening fades from the surface (full) to the AO distance (none)",
         items=[('LINEAR', "Linear", "Fades evenly: an occluder at half the distance darkens half"),
                ('SHARP', "Sharp", "Fades fast, then slowly: contact shadows stay dark, farther occluders fade "
@@ -396,7 +398,7 @@ class FSS_AOBakeSettings(bpy.types.PropertyGroup):
                ('TEXTURE', "x Texture", "A multiple of the object's texture density (the median over its faces)")])
     density_px_cm: bpy.props.FloatProperty(
         name="px/cm", default=81.92, min=0.01, soft_min=1.0, soft_max=400.0, precision=2,
-        description="Master pixels per centimetre of surface (81.92: 8,192 per metre, a pixel 0.12 mm). Twice the "
+        description="Master pixels per centimetre of surface (40.96: 4,096 per metre, a pixel 0.24 mm). Twice the "
         "value: four times the pixels, the bake and Apply take about that much longer")
     density_factor: bpy.props.FloatProperty(
         name="x Texture", default=4.0, min=0.01, soft_min=0.5, soft_max=16.0, precision=2,
@@ -412,7 +414,7 @@ class FSS_AOBakeSettings(bpy.types.PropertyGroup):
         "its AO master's layout, no rays, seconds per object. Without AO, only objects whose AO master is up to date "
         "in mesh (its layout is used). 50 % grey flat, lighter convex, darker concave")
     curv_width: bpy.props.FloatProperty(
-        name="Curvature Width", default=0.0005, min=0.00001, soft_max=0.005, unit='LENGTH', precision=2,
+        name="Curvature Width", default=0.001, min=0.00001, soft_max=0.005, unit='LENGTH', precision=2,
         update=preview.on_copy_setting,
         description="How far from a sharp edge its curvature band reaches, and the width over which a smooth bend is "
         "measured, in the model's units: the same on every island. Changing it makes the curvature masters stale "
@@ -508,7 +510,7 @@ class FSS_AOBakeSettings(bpy.types.PropertyGroup):
     vc_rough: bpy.props.BoolProperty(name="Roughness from Vertex Color Green", default=False,
                                      description="Bake the roughness from the green of a colour attribute of the "
                                      "mesh (Read), not from the material")
-    vc_attribute: bpy.props.EnumProperty(name="Read", default='SECOND', items=[  # decision 91
+    vc_attribute: bpy.props.EnumProperty(name="Read", default='ACTIVE', items=[  # decision 91
         ('SECOND', 'Second Color Attribute', "The second attribute of the mesh's Color Attributes list, whatever "
          "is active or render (the real vertex colours stay active and render). An object without one is skipped"),
         ('ACTIVE', 'Active Attribute', "The mesh's active colour attribute (the one Vertex Paint paints)")])
@@ -549,10 +551,10 @@ class FSS_AOBakeSettings(bpy.types.PropertyGroup):
     # light-occlusion journal decision 64: the AO's Custom value, painted on selected faces in Edit Mode only
     cv_ao_mode: bpy.props.EnumProperty(name="Mode", default='OVERWRITE', items=VC_MODES)
     cv_alpha_mode: bpy.props.EnumProperty(name="Mode", default='OVERWRITE', items=VC_MODES)
-    tex_albedo: bpy.props.IntProperty(default=0, min=0, max=2, options={'HIDDEN'})  # hand-off 3b: <g>_source's
-    tex_rough: bpy.props.IntProperty(default=0, min=0, max=2, options={'HIDDEN'})  # Texture Slot (1) or File (2)
-    tex_metal: bpy.props.IntProperty(default=0, min=0, max=2, options={'HIDDEN'})
-    tex_emis: bpy.props.IntProperty(default=0, min=0, max=2, options={'HIDDEN'})
+    tex_albedo: bpy.props.IntProperty(default=1, min=0, max=2, options={'HIDDEN'})  # hand-off 3b: <g>_source's
+    tex_rough: bpy.props.IntProperty(default=1, min=0, max=2, options={'HIDDEN'})  # Texture Slot (1) or File (2)
+    tex_metal: bpy.props.IntProperty(default=1, min=0, max=2, options={'HIDDEN'})
+    tex_emis: bpy.props.IntProperty(default=1, min=0, max=2, options={'HIDDEN'})
     # bake-panel redesign hand-off 3b (decisions 10, 24, 27): To Master's sources of the AO, the curvature, LO and GI
     # (the channels' in <g>_source, a texture's choice kept in tex_<g>), the component a grey layer reads
     ao_source: bpy.props.EnumProperty(name="AO", items=AO_SOURCES, default='VERTEX_COLOR',
@@ -648,21 +650,21 @@ class FSS_AOBakeSettings(bpy.types.PropertyGroup):
         "0.9, 1% is 0.99, 0.1% is 0.999. A small loss needs more Bounces")
     # light-occlusion journal decision 36: Surface Colour's calibration, the loss of each surface scaled, its hue kept
     lo_loss_scale: bpy.props.FloatProperty(
-        name="Loss Scale", default=100.0, min=0.0, soft_max=200.0, precision=1, subtype='PERCENTAGE',
+        name="Loss Scale", default=25.0, min=0.0, soft_max=200.0, precision=1, subtype='PERCENTAGE',
         description="Bounce Surfaces Surface Colour: each surface loses this share of what its own colour loses at a "
         "bounce, its hue kept (100%: the colour as it is). Below 100% the light reaches further: the LO is brighter "
         "and flatter, most in places lit only by bounces; above, darker. A calibration, not physical; a surface "
         "reflects at most 99.9%")
     # light-occlusion journal decision 60: light passes every surface by a share (its alpha times 1 - the share)
     lo_passthrough: bpy.props.BoolProperty(
-        name="Allow Lights Passthrough", default=False,
+        name="Allow Lights Passthrough", default=True,
         description="LO and GI: every surface lets a share of the light pass through it (both sides; Light Portals "
         "excepted), so light reaches what lies behind it. The passed light is taken from what the surface reflects: "
         "the bounces lose that share more. Off: surfaces as their alpha says")
     lo_passthrough_amount: bpy.props.FloatProperty(
         name="Passthrough", default=10.0, min=0.0, max=100.0, precision=1, subtype='PERCENTAGE',
         description="The share of the light that passes every surface (a surface's alpha times 100% minus this)")
-    lo_bounces: bpy.props.IntProperty(name="Bounces", default=8, min=0, soft_min=1, max=1024,  # decision 26
+    lo_bounces: bpy.props.IntProperty(name="Bounces", default=32, min=0, soft_min=1, max=1024,  # decision 26
                                       description="How many times the light of the LO and GI bakes bounces")
     lo_samples: bpy.props.IntProperty(name="LO Samples", default=1024, min=1, soft_max=4096,
                                       description="Cycles samples per LO master pixel")
@@ -680,18 +682,18 @@ class FSS_AOBakeSettings(bpy.types.PropertyGroup):
                                            description="Cycles samples per master pixel of the material channels "
                                            "(Albedo, Roughness, Metal, Emissive): each averages the material over "
                                            "the pixel")
-    baker: bpy.props.EnumProperty(name="Baker", items=BAKERS, default='AUTO',
+    baker: bpy.props.EnumProperty(name="Baker", items=BAKERS, default='OPTIX',
                                   description="What bakes the AO, LO and GI masters. A master baked by the other baker is not "
                                   "stale; Bake Selected bakes it again")
     optix_samples: bpy.props.IntProperty(name="Samples", default=4096, min=1, soft_max=16384,
                                          description="FSS OptiX samples per master pixel")
-    sample_quality: bpy.props.EnumProperty(name="Quality", default='SPLIT', items=[
+    sample_quality: bpy.props.EnumProperty(name="Quality", default='FULL', items=[
         ('SPLIT', 'Split Samples', "Views that are averaged (a moving object's poses, a shared mesh's copies) share "
          "the samples, so the average is about as clean as one bake and costs about as much (each view at least 4)"),
         ('FULL', 'Full Quality', "Every pose and copy is baked with all the samples: less noise, as many times slower "
          "as there are views")],
         description="How the samples are spent when a master averages several views")
-    device: bpy.props.EnumProperty(name="Device", items=DEVICES, default='CPU')
+    device: bpy.props.EnumProperty(name="Device", items=DEVICES, default='GPU')
     threads: bpy.props.IntProperty(name="Threads", default=0, min=0, max=1024, soft_max=64,
                                    description="CPU threads of the bake and of Apply. 0: Auto, half of this PC's "
                                                "logical processors, at least 2; a number above this PC's logical "
@@ -751,17 +753,17 @@ class FSS_AOBakeSettings(bpy.types.PropertyGroup):
     emis_output_folder: bpy.props.StringProperty(
         name="Output Folder", subtype='DIR_PATH', get=_get_emis_folder, set=_set_emis_folder,
         description="Where Apply writes the emissive files; cleared, it goes back to the AO's Output Folder")
-    poses: bpy.props.IntProperty(name="Frames", default=5, min=1, max=64,  # bake-panel decision 12: Frames
-                                 description="The AO of an object with something moving against it (it moves, or a "
-                                 "part near it does) is baked in this many frames spread evenly over that animation and "
-                                 "combined as Frame Blending says. 1: the current frame only. Each frame is a bake of "
-                                 "its own, so the bake takes about as many times longer. An object can have its own")
-    # light-occlusion journal decision 47: the LO's own pose count (the LO keeps the most lit pose, it cannot average)
-    lo_poses: bpy.props.IntProperty(name="Frames", default=1, min=1, max=64,
-                                    description="The LO of an object is baked in this many frames spread evenly over "
-                                    "the animation of what moves and blocks light (the object itself included), and "
-                                    "the most lit is kept. 1: the current frame only. Each frame is a whole LO bake of "
-                                    "its own, so the bake takes about as many times longer. An object can have its own")
+    # bake panel decision 79: one pair for the AO and the LO (the LO keeps the most lit frame, it cannot average)
+    poses_static: bpy.props.IntProperty(
+        name="Static Frames", default=1, min=1, max=64,
+        description="Frames of an object that stands still, AO and LO. 1: the current frame only. More: what moves "
+        "near it is placed at that many frames spread evenly over its animation, each a bake of its own, so the bake takes "
+        "about as many times longer. An object can have its own")
+    poses: bpy.props.IntProperty(
+        name="Moving Frames", default=5, min=1, max=64,
+        description="Frames of an object that moves (itself or with its parent), AO and LO, spread evenly over the "
+        "animation: the AO combines them as Frame Blending says, the LO keeps the most lit. 1: the current frame only. "
+        "Each frame is a bake of its own, so the bake takes about as many times longer. An object can have its own")
     pose_combine: bpy.props.EnumProperty(name="Frame Blending", default='LIGHTEST', items=POSE_COMBINES,
                                          description="How the frames of an object with something "
                                          "moving against it are combined; an object can have its own")
@@ -778,7 +780,7 @@ class FSS_AOBakeSettings(bpy.types.PropertyGroup):
          'objects). Parts that move with it darken it as placed; parts that move against it darken it in each pose'),
         ('SELF', 'Self Only', 'Each object darkens only itself')],
         description="What darkens an object; an object can override it")
-    shared_combine: bpy.props.EnumProperty(name="Shared Meshes", default='AVERAGE', items=[
+    shared_combine: bpy.props.EnumProperty(name="Shared Meshes", default='LIGHTEST', items=[
         ('AVERAGE', 'Average', "Each copy is baked in its own surroundings and the copies are averaged: a shadow all "
          "copies have (the panel under a knob) shows fully, one copy's neighbour only faintly"),
         ('LIGHTEST', 'Most Lit', "Each pixel takes its lightest copy: only shadows every copy has"),
@@ -810,12 +812,12 @@ class FSS_AOBakeSettings(bpy.types.PropertyGroup):
                                           update=preview.on_layer,
                                           description="The layer Preview Selected shows; only the layers whose "
                                           "masters exist (last Refresh) are offered")
-    preview_resolution: bpy.props.EnumProperty(name="Preview Resolution", default='1024',
+    preview_resolution: bpy.props.EnumProperty(name="Preview Resolution", default='2048',
                                                items=preview.RESOLUTION_ITEMS, update=preview.on_copy_setting,
                                                description="The size of the preview images: Auto each texture "
                                                "set's own Texture Size, or one size for all")
     # light-occlusion journal decision 67: the preview images' depth in memory
-    preview_depth: bpy.props.EnumProperty(name="Preview Depth", default='AUTO', items=preview.DEPTH_ITEMS,
+    preview_depth: bpy.props.EnumProperty(name="Preview Depth", default='16', items=preview.DEPTH_ITEMS,
                                           update=preview.on_depth,
                                           description="The preview images' depth: Auto each texture set's texture's "
                                           "depth, or one for all. Changing it makes the images again from the copies "
@@ -845,6 +847,12 @@ class FSS_AOBakeSettings(bpy.types.PropertyGroup):
                                              description="B in B x AO + (1 - B) x LO*M: the AO's share of the mix (1: the AO "
                                              "alone, 0: the LO alone); in AO x (B + (1 - B) x LO*M): the floor the "
                                              "light lifts from (1: the AO alone)")
+    preview_normal_space: bpy.props.EnumProperty(  # decision 81
+        name="Space", default='OBJECT', update=preview.on_copy_setting, items=[
+            ('OBJECT', 'Object', "The normal master as it is: each pixel's normal as X, Y, Z in the object's space", 0),
+            ('TANGENT', 'Tangent', "As From Master writes it with Space Tangent: in the tangent space of the texture "
+             "set's UV map (DirectX, green down); the flat blue is the mesh's own shading", 1)],
+        description="The space the Normal preview shows (the preview only)")
     # light-occlusion journal Session 15: the LO and AO combinations times the albedo, or as the material's occlusion
     preview_lo_albedo: bpy.props.BoolProperty(name="× Albedo", default=False,
                                               update=preview.on_check,
@@ -895,9 +903,9 @@ _pose_items = []  # Blender keeps no reference to a dynamic enum's strings: kept
 
 
 def pose_mode_items(self, context):
-    """A moving object's pose choices; Default names the scene's Default Poses."""
+    """An object's AO frame choices; Default names Default Settings' Frames for it (Static or Moving, decision 79)."""
     scene = getattr(context, 'scene', None) if context is not None else None
-    n = int(scene.fss_ao_bake.poses) if scene is not None else 5
+    n = store.default_frames(self.id_data, scene) if scene is not None else 1
     items = [('DEFAULT', f'Default ({n})', "Default Settings' Frames", 0),
              ('MANUAL', 'Manual', "This object's own number of frames", 1)]
     _pose_items[:] = items
@@ -912,17 +920,17 @@ def _set_pose_mode(self, value):
     if not value:
         self.poses = 0
     elif self.poses <= 0:
-        self.poses = int(bpy.context.scene.fss_ao_bake.poses)
+        self.poses = store.default_frames(self.id_data, bpy.context.scene)
 
 
 _lo_pose_items = []  # Blender keeps no reference to a dynamic enum's strings: kept here
 
 
 def lo_pose_mode_items(self, context):
-    """Light-occlusion journal decisions 47 and 68: an object's LO pose choices; Default names the scene's LO Poses."""
+    """Light-occlusion journal decisions 47 and 68: an object's LO frame choices; Default as pose_mode_items."""
     scene = getattr(context, 'scene', None) if context is not None else None
-    n = int(scene.fss_ao_bake.lo_poses) if scene is not None else 1
-    items = [('DEFAULT', f'Default ({n})', "Default Settings' LO Frames", 0),
+    n = store.default_frames(self.id_data, scene) if scene is not None else 1
+    items = [('DEFAULT', f'Default ({n})', "Default Settings' Frames", 0),
              ('MANUAL', 'Manual', "This object's own number of LO frames", 1)]
     _lo_pose_items[:] = items
     return items
@@ -936,7 +944,7 @@ def _set_lo_pose_mode(self, value):
     if not value:
         self.lo_poses = 0
     elif self.lo_poses <= 0:
-        self.lo_poses = int(bpy.context.scene.fss_ao_bake.lo_poses)
+        self.lo_poses = store.default_frames(self.id_data, bpy.context.scene)
 
 
 FLATTEN_DEFAULT = 4  # the stored number of Flatten LO's Default item
@@ -1164,7 +1172,7 @@ class FSS_AOObjectSettings(bpy.types.PropertyGroup):
     lo_poses: bpy.props.IntProperty(name="Frames", default=0, min=0, max=64,
                                     description="This object's LO frame count, over the animation of what moves and "
                                     "blocks light (itself included); the most lit frame is kept. Each frame is a whole "
-                                    "LO bake. 0: Default Settings' LO Frames. The copies of a shared mesh share one "
+                                    "LO bake. 0: Default Settings' Frames. The copies of a shared mesh share one "
                                     "master: every copy is baked in the highest count among them")
     lo_pose_mode: bpy.props.EnumProperty(name="Frames", get=_get_lo_pose_mode, set=_set_lo_pose_mode,
                                          items=lo_pose_mode_items,
@@ -1244,9 +1252,11 @@ for _g, _what in (('ao', 'AO'), ('curv', 'curvature'), ('lo', 'LO'), ('gi', 'GI 
 # master layout's (the same defaults, limits and tooltips), per mesh with Default
 NORMAL_LAYOUT_KEYS = ('master_layout', 'fold_angle', 'shape_cut', 'split_seams', 'density_mode', 'density_px_cm',
                       'density_factor')
+LAYER_DENSITY = 40.96  # decision 80: every layer's px/cm but LO's (General's, kept for old files, stays 81.92)
 for _k in NORMAL_LAYOUT_KEYS:
     _a = FSS_AOBakeSettings.__annotations__[_k]
-    FSS_AOBakeSettings.__annotations__[f'normal_{_k}'] = _a.function(**_a.keywords)
+    FSS_AOBakeSettings.__annotations__[f'normal_{_k}'] = _a.function(**dict(
+        _a.keywords, **({'default': LAYER_DENSITY} if _k == 'density_px_cm' else {})))
 
 # bake panel redesign decision 62 (hand-off 7): every layer's own layout settings, <layer>_<key> (the Normal's above,
 # one scheme for all); the same definitions as the master layout's of hand-off 1, which General no longer shows (kept
@@ -1260,10 +1270,15 @@ for _p in LAYER_LAYOUT_PREFIXES:
         _kw = dict(_a.keywords)
         if _p == 'lo' and _k in LO_LAYOUT_DEFAULTS:
             _kw['default'] = LO_LAYOUT_DEFAULTS[_k]
+        elif _k == 'density_px_cm':
+            _kw['default'] = LAYER_DENSITY
         FSS_AOBakeSettings.__annotations__[f'{_p}_{_k}'] = _a.function(**_kw)
 FSS_AOBakeSettings.__annotations__['layouts_split'] = bpy.props.BoolProperty(
     name='Layouts per Layer', default=False, options={'HIDDEN'},
     description='Decision 62: the master layout settings of General copied into every layer (migrate_layouts)')
+FSS_AOBakeSettings.__annotations__['defaults_rev'] = bpy.props.IntProperty(
+    name='Defaults', default=0, options={'HIDDEN'},
+    description='Decision 80: the Default Settings this file was made with (keep_old_defaults)')
 
 # bake-panel redesign hand-off 3a (decisions 6, 48, 52): the per-mesh and per-object values with Default
 FSS_AOMeshSettings.__annotations__.update(values.annotations(FSS_AOBakeSettings, 'MESH'))
@@ -3628,9 +3643,9 @@ def _fmt_time(seconds):
 
 
 class FSS_PT_AOBake(bpy.types.Panel):
-    """Bake-panel redesign decision 2: the parent of Masters, Selected Objects, Default Settings and Jobs Queue
-    (ao_bake_panel, ao_bake_queue); it draws only why the bake cannot run here, and the progress of a bake or Apply
-    started without the queue."""
+    """Bake-panel redesign decisions 2, 73: why the bake cannot run here, the progress of a bake or Apply started
+    without the queue, then Masters, the selected objects, Default Settings, the Jobs Queue and the preview
+    (ao_bake_panel.draw_panel)."""
     bl_idname = 'FSS_PT_ao_bake'
     bl_label = 'Bake'  # decision 76: more than AO
     bl_space_type = 'VIEW_3D'
@@ -3650,6 +3665,8 @@ class FSS_PT_AOBake(bpy.types.Panel):
             _lines(layout.column(align=True), st.report, 'INFO')
         if st.apply_report:
             _lines(layout.column(align=True), st.apply_report, 'INFO')
+        from . import ao_bake_panel
+        ao_bake_panel.draw_panel(layout, context)
 
 
 def _draw_progress(layout, st):
@@ -3889,6 +3906,42 @@ def migrate_layouts():
     return n_sc, n_me
 
 
+# decision 80: the defaults before 0.204.0 of the settings that shape a master
+OLD_DEFAULTS = dict(
+    auto_distance=False, falloff=False, falloff_curve='LINEAR', shared_combine='AVERAGE', sample_quality='SPLIT',
+    vc_attribute='SECOND', lo_loss_scale=100.0, lo_passthrough=False, lo_bounces=8, curv_width=0.0005,
+    tex_albedo=0, tex_rough=0, tex_metal=0, tex_emis=0,
+    **{f'{p}_density_px_cm': 81.92 for p in ('ao', 'curv', 'albedo', 'rough', 'metal', 'emis', 'normal')})
+
+
+def pin_old_defaults(scene):
+    """The defaults before 0.204.0 stored in the scene for every setting it does not store. Returns their names."""
+    s = scene.fss_ao_bake
+    got = [k for k in OLD_DEFAULTS if not s.is_property_set(k)]
+    for k in got:
+        setattr(s, k, OLD_DEFAULTS[k])
+    return got
+
+
+def keep_old_defaults():
+    """Decision 80: a file opened for the first time since the defaults changed that already has masters keeps the
+    values they were baked with; a file without masters gets the new ones. Once per scene (defaults_rev; a Refresh
+    marks a new file's). Returns the settings stored."""
+    got = []
+    has = None
+    for scene in bpy.data.scenes:
+        s = getattr(scene, 'fss_ao_bake', None)
+        if s is None or scene.library is not None or s.defaults_rev:
+            continue
+        if has is None:
+            folder = store.bake_folder() if bpy.data.filepath else None
+            has = bool(folder and store.read_index(folder).get('masters'))
+        if has:
+            got += pin_old_defaults(scene)
+        s.defaults_rev = 1
+    return got
+
+
 @persistent
 def _on_load_post(*_args):
     store._state.update(items={}, by_object={}, excluded={}, sets={}, refreshed=None, folder=None)
@@ -3898,6 +3951,12 @@ def _on_load_post(*_args):
             print(f'FSS Bake: the master layout settings copied into every layer ({n_sc} scene(s), {n_me} mesh(es))')
     except (AttributeError, KeyError, RuntimeError, TypeError, ValueError) as exc:
         print(f'FSS Bake: the master layout settings could not be copied into the layers ({exc})')
+    try:
+        kept = keep_old_defaults()  # after migrate_layouts: what it copied stays
+        if kept:
+            print(f"FSS Bake: this file has masters: the old defaults kept for {', '.join(kept)}")
+    except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
+        print(f'FSS Bake: the old defaults could not be kept ({exc})')
     try:
         moved = migrate_normal_resolution()  # bake panel P-8b
         if moved:

@@ -120,7 +120,9 @@ def main():
           and st.get('curvature_by') == {f'{native.NAME} GPU': len(recs)} and not st.get('curvature_why')
           and any(native.NAME in x for x in line) and all(f'by {native.NAME} GPU' in x for x in item_lines)
           and len(item_lines) == len(recs) and any(f'{native.NAME} GPU' in x for x in report)
-          and all(e['baker']['name'] == 'Cycles' for e in masters.values()))
+          # a Skip-AO-Bake object (K) has a curvature and no AO, so no AO baker (hand-off 8)
+          and all(e['baker']['name'] == 'Cycles' for e in masters.values() if e.get('baker'))
+          and [e['object'] for e in masters.values() if not e.get('baker')] == ['K'])
     check('curvature-by-baker-gpu', ok, masters=len(masters), curvatures=len(recs), log=line[:2],
           item_line=item_lines[:1], report=report[:1], status=st.get('curvature_by'),
           devices=sorted({(r['baker'], r['device']) for r in recs.values()}))

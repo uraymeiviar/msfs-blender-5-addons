@@ -105,7 +105,8 @@ def build(layouts=True, name='layers'):
         s.property_unset(k)
     s.layouts_split = True
     s.distance, s.samples, s.threads, s.padding, s.normal_padding = 0.05, 16, 12, tb.PAD, tb.PAD
-    s.lo_samples, s.lo_bounces, s.lo_poses = 16, 2, 1
+    tb.old_defaults(scene)  # the densities reset above too
+    s.lo_samples, s.lo_bounces, s.poses, s.poses_static = 16, 2, 1, 1
     s.denoise = False
     tb.set_baker(s)
     s.output_folder = str(OUT)
@@ -601,16 +602,15 @@ def test_draw():
             before = tp._stored()
             got = tp.draw_all()
             assert tp._stored() == before, (layer, tab)
-            calls = json.dumps(got, default=str)
-            if tab != 'FROM' and f'fss_bake_{panel.LAYOUT_PREFIX[layer]}_layout' in calls:
+            titles = {kw.get('text') for _n, _a, kw in got[f'sel_{layer.lower()}']}  # decision 70: its fold button
+            if tab != 'FROM' and 'Master Layout' in titles:
                 boxes.add(layer)
             n += 1
-    general = json.dumps(tp.draw_all().get('FSS_PT_bake_defaults_general'), default=str)
+    general = json.dumps(tp.draw_all().get('defaults_general'), default=str)
     in_general = [k for k in core.LAYOUT_KEYS if f"'{k}'" in general or f'"{k}"' in general]
-    defaults = json.dumps({k: v for k, v in tp.draw_all().items() if k.startswith('FSS_PT_bake_defaults_')},
-                          default=str)
+    defaults = tp.draw_all()
     default_boxes = sorted(p for p in ('ao', 'curv', 'lo', 'albedo', 'rough', 'metal', 'emis')
-                           if f'fss_bake_defaults_{p}_layout' in defaults)
+                           if 'Master Layout' in {kw.get('text') for _n, _a, kw in defaults[f'defaults_{p}']})
     res = dict(draws=n, boxes=sorted(boxes), default_boxes=default_boxes, general_layout_keys=in_general)
     print(f'  {res}')
     every = ('AO', 'CURV', 'LO', 'ALBEDO', 'ROUGH', 'METAL', 'EMIS')

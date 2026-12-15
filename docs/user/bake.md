@@ -25,14 +25,17 @@ The **Bake** panel (sidebar `N` > **FSS MSFS Tools** > **Bake**) makes **masters
 
 ## The Panel
 
-The **Bake** panel holds four sub-panels, from top to bottom:
+The **Bake** panel is one panel. From top to bottom:
 
 - **Masters** (closed at first): **Refresh**, and how many masters are in each state.
-- **Selected Objects** (open): the selected objects, one at a time, with a panel per layer.
+- **The selected objects**, one at a time, with a box per layer (see [The Selected Objects](#the-selected-objects)).
 - **Default Settings** (closed at first): the values every object at **Default** uses, and the settings of the whole file.
-- **Jobs Queue** (open): the jobs, with **Run**, **Pause** and **Cancel**.
+- **Jobs Queue:** the jobs, with **Run**, **Pause** and **Cancel**.
+- **Layer** (with an eye): the [Preview](#preview) of a layer on the model.
 
-Above them, the Bake panel itself shows **Not available:** and a reason when the add-on could not load its bake libraries (`fss_ao_copy.dll` or the JPEG XL library in its `lib` folder; the buttons then stay greyed until the add-on is installed again in full), and the lines of the last report that need your attention. The whole report of every job goes to the system console (**Window > Toggle System Console**).
+Click a part's arrow or its name to open or close it. What a part holds is drawn further to the right than its name. Which parts are open is saved with the .blend, per workspace.
+
+Above them, the panel shows **Not available:** and a reason when the add-on could not load its bake libraries (`fss_ao_copy.dll` or the JPEG XL library in its `lib` folder; the buttons then stay greyed until the add-on is installed again in full), and the lines of the last report that need your attention. The whole report of every job goes to the system console (**Window > Toggle System Console**).
 
 ## Masters
 
@@ -49,7 +52,7 @@ Above them, the Bake panel itself shows **Not available:** and a reason when the
 | **Up to Date** | Nothing has changed since the layer was made. | Nothing. |
 | **Missing** | The object has no master of this layer yet. | Bake it (**Bake Master**) or write it from a source (**To Master**). |
 | **Surroundings Changed** | The AO's mesh is the same, but what shades it changed: the object moved, a nearby object that darkens it moved, changed or got another tag, or a setting of the shading changed (the distance, the falloff, the occluders, the frames, the shared mesh blending). | The AO still applies; bake the AO again for the right shading. |
-| **Settings Changed** | The LO or GI was baked with other LO settings (Bounce Surfaces, the grey or loss, Lights Passthrough, Bounces, LO Samples, LO Frames). | Bake the LO and GI again. |
+| **Settings Changed** | The LO or GI was baked with other LO settings (Bounce Surfaces, the grey or loss, Lights Passthrough, Bounces, LO Samples, the frames). | Bake the LO and GI again. |
 | **Shape Changed** | The mesh has the same triangles, but they moved, or their normals or UVs changed. The layer still lands on the right faces, its values made for the old shape. | From Master and the Preview use it as it is; baking again is recommended. A Bake Master with **Blend with Master** refuses it: bake it with **Replace Master** first. |
 | **Mesh Changed** | The mesh has other triangles than the layer was made for. | Bake or write the layer again. Until then From Master skips the object in this layer: the texture keeps its pixels under its faces, and the report says so. |
 | **Layout Changed** | The layer's own [Master Layout](#master-layout) settings were changed after it was made. The master itself is still valid. | Nothing is needed: From Master uses the master as it is. Bake or write the layer again to lay it out with the new settings. |
@@ -61,9 +64,9 @@ Above them, the Bake panel itself shows **Not available:** and a reason when the
 
 A layer written **To Master** from a source (a texture, a vertex colour, a value, the material or the mesh) was made outside the bake, so no bake setting makes it out of date: it is graded by its mesh alone, and by its own layout settings (**Layout Changed**).
 
-## Selected Objects
+## The Selected Objects
 
-The panel of the selected objects, shown one at a time. Without a selected mesh it says **Select the objects to bake**.
+The selected objects are shown one at a time. Without a selected mesh it says **Select the objects to bake**.
 
 - **`[<] 2/43 [>] [name]`:** the arrows make the previous or next selected mesh the active one; the selection stays. The name button selects that object alone and makes it active. The panel shows the active object when it is a selected mesh, else the first selected mesh by name.
 - **`n Copies`** (a shared mesh only): selects every copy of the mesh.
@@ -71,11 +74,11 @@ The panel of the selected objects, shown one at a time. Without a selected mesh 
 
 ### The Layers
 
-Below, each layer has a panel of its own (closed at first). What a panel or a section holds is drawn further to the right than its header, and each section (its header and what it holds) is one darker block.
+Below, each layer has a box of its own (closed at first): its header, and everything the layer holds.
 
 The header shows the layer's state (see [The States](#the-states)). Where the object has no master of a layer, it says **Assigned (No Master)** when its material has a texture for that layer, else **Not Assigned (No Master)**. An object with **Skip-AO-Bake** shows **Not baked (material channels only)** for AO and **No LO (material channels only)**; its Curvature is graded as any object's. Before the first Refresh every header says **Refresh to see the state**.
 
-| Layer panel | What it holds | Tabs |
+| Layer | What it holds | Tabs |
 | :--- | :--- | :--- |
 | **Albedo** | The colour of the surface, before the MSFS AO multiply. | To Master, From Master |
 | **Ambient Occlusion** | How much nearby geometry darkens each point (AO). | Bake Master, To Master, From Master |
@@ -92,17 +95,17 @@ The tabs:
 - **To Master:** into the master from the object's source.
 - **From Master:** from the master into the texture set, or into the object's vertex colour.
 
-Each tab ends with **Add Job** and **Preview** (see [Add Job](#add-job) and [Preview](#preview)). In **Bake Master** and **To Master**, a **Master Layout** section comes before them (the Normal's is inside its **To Master** tab).
+Each tab ends with [Add Job](#add-job), below a line. In **Bake Master** and **To Master**, a **Master Layout** section comes before it (the Normal's is inside its **To Master** tab).
 
 ### Values per Object and Default
 
-Every value in a layer panel belongs to the object, or to its mesh where it shapes the master itself (the layout, the distances, the samples, the denoise, the LO's Advanced values): all copies of a shared mesh then show and edit the same value.
+Every value of a layer belongs to the object, or to its mesh where it shapes the master itself (the layout, the distances, the samples, the denoise, the LO's Advanced values): all copies of a shared mesh then show and edit the same value.
 
-- **Default** is the first choice of each value and names the value it stands for, for example **Default (5)**, **Default (On)** or **Default (Fold Unwrap)**. An object at Default uses the value in [Default Settings](#default-settings): change it there, and every object at Default follows.
+- **Default** is the first choice of each value and names the value it stands for, for example **Default (40.96)**, **Default (On)** or **Default (Fold Unwrap)**. An object at Default uses the value in [Default Settings](#default-settings): change it there, and every object at Default follows.
 - **A number** has **Default** or **Manual**; with Manual, its own value shows beside it, starting at the Default Settings' value.
 - **A value that differs across the selected objects** has a red label with **(mixed)** and a button (paste icon) beside it: **Set for All Selected** sets the shown object's value on every selected object (a value of the mesh on each selected object's mesh, so on every copy of a shared mesh).
 - A job takes each object's values as they are at its **Enqueue** click.
-- **Not per object:** the From Master rows belong to the texture set (its targets, files and sizes) or to the whole file (the output folders, the padding, Soften, Strength, the Edge Filter), and a few more rows are for the whole file: **Bake: LO GI**, **Replace Master** or **Blend with Master** and its **Method**, and the **Preview** values. A Custom value is the object's own, without Default (see [Custom Values and Colours](#custom-values-and-colours)).
+- **Not per object:** the From Master rows belong to the texture set (its targets, files and sizes) or to the whole file (the output folders, the padding, Soften, Strength, the Edge Filter), and a few more rows are for the whole file: **Bake: LO GI**, **Replace Master** or **Blend with Master** and its **Method**, and the preview's values. A Custom value is the object's own, without Default (see [Custom Values and Colours](#custom-values-and-colours)).
 
 ### Master Layout
 
@@ -115,7 +118,7 @@ Each layer of each object has its own **Master Layout** section: how that layer'
 - **Fold Angle** (Fold Unwrap and Per Face, default 30°): an island grows across a fold between two faces up to this angle. Smaller: more, flatter islands.
 - **Shape Cut** (Fold Unwrap, default 0.5): an island takes a face only while its faces cover at least this share of the smallest rectangle around it, so long bent strips are cut into compact islands and the master gets smaller. 0 turns it off.
 - **Split at Marked Seams** (Fold Unwrap, default on): the islands also split at the edges you marked as seams, where you expect a join in the texture. The master's own cuts come on top.
-- **Master Density:** **px/cm** (default 81.92, LO and GI 20.48): master pixels per centimetre of surface, the same on every object whatever its UVs; or **x Texture** (default 4, LO and GI 1): a multiple of the object's texture density (the median over its faces). Twice the value gives four times the pixels, and the bake and From Master take about that much longer.
+- **Master Density:** **px/cm** (default 40.96, LO and GI 20.48): master pixels per centimetre of surface, the same on every object whatever its UVs; or **x Texture** (default 4, LO and GI 1): a multiple of the object's texture density (the median over its faces). Twice the value gives four times the pixels, and the bake and From Master take about that much longer.
 - **The master's size:** **Master 2048 x 1024 px** once the layer exists, else **Not baked**, and beside it its density as a multiple of the texture's, for example **4.00 x texture**. Below **1.00 x** it is red: the texture then has more detail than the master.
 
 Changing a layout setting leaves the layer as it is and shows it as **Layout Changed**; its next bake or To Master lays it out anew.
@@ -134,22 +137,13 @@ The **Add Job** section of each tab (open at first):
   - A finished blend job shows **Undo Blend** in the Jobs Queue: it takes back the last blend of that job's objects' masters, whatever is selected (one step; not once that layer was made again). It is greyed when none of them has a blend to take back.
 - **Enqueue:** its text names what the job does, for example **Enqueue: AO Bake Master on 3 Objects (Replace)**. It adds the job for the selected objects with their values as they are now. When it cannot, it is greyed and the line under it says why, for example **Select the objects**, **Refresh first**, **Tick LO, GI or both**, a source the selected objects lack, or a texture set's problem.
 
-### Preview
-
-The **Preview** section of each tab (closed at first) shows the layer on the model in the viewport, as From Master would write it, without writing a file or changing the textures or the export.
-
-- **Selected** shows it on the selected objects (the other objects of their texture sets keep their material); **All** on every texture set with masters of the layer; **Off** removes it. The pressed button shows what is on.
-- Faces without a master of the layer show magenta. Without such a master in the last Refresh, the section says so.
-- **Ambient Occlusion** offers **AO** and the two mixes of AO and LO (**B × AO + (1-B) × LO\*M** and **AO × (B + (1-B) × LO\*M)**), with **M Level**, **M Contrast**, **M Pivot** and **B (Base)**; **Lights Occlusion and GI** offers **LO**, **GI Tint** and **Albedo + GI** (with **GI Strength**). For the AO, the LO and the mixes, **× Albedo** shows the result times the material's albedo, and **Full Material** renders the material itself with the result as its occlusion.
-- The preview images' size and depth are **Preview** in [Default Settings > General](#general).
-
 ## Ambient Occlusion
 
 ### AO Bake Master
 
 The AO traced from the geometry around the object.
 
-- **Frames:** **Default (5)** or **Manual** with a count. An object with something moving against it (it moves, or a part near it does) is baked in this many frames spread over that animation, and the frames are combined. 1 bakes the current frame only. Each frame is a bake of its own.
+- **Frames:** **Default** or **Manual** with a count. Default is **Static Frames** (1) for an object that stands still and **Moving Frames** (5) for one that moves, from [Default Settings > General](#general). An object with something moving against it (it moves, or a part near it does) is baked in this many frames spread over that animation, and the frames are combined. 1 bakes the current frame only. Each frame is a bake of its own.
 - **Frame Blending** (shown when the object bakes in 2 or more frames): **Most Lit** (default: each pixel takes its lightest frame, so a surface one frame leaves open stays lit), **Average** (the frames averaged, so a shadow only some frames have shows faintly) or **Darkest** (each pixel takes its darkest frame, so a shadow any frame casts stays). Most Lit and Darkest bake every frame with all the samples.
 - **Shared Mesh Blending**, **Bake Copy** and the One Instance lines: see [Shared Meshes](#shared-meshes).
 - **Occluders:** what darkens the object: **Default (Scene Rule)**, **Scene Rule** (every visible mesh near the object, within its distance, except objects tagged **Non-AO-Occluder**, **Invisible**, **Light Portal** or **Decal**), **Self Only** (only the object itself) or **Custom** (see [Custom Occluders](#custom-occluders)).
@@ -161,8 +155,8 @@ The AO traced from the geometry around the object.
 
 When the object's mesh is used by several objects, the copies have one master. Each copy is baked in its own surroundings, then the copies are combined by **Shared Mesh Blending** (a value of the mesh: every copy shows the same):
 
-- **Average** (the add-on's default): a shadow all copies have (the panel under a knob) shows fully, one copy's neighbour only faintly;
-- **Most Lit:** each pixel takes its lightest copy: only shadows every copy has;
+- **Average:** a shadow all copies have (the panel under a knob) shows fully, one copy's neighbour only faintly;
+- **Most Lit** (the add-on's default): each pixel takes its lightest copy: only shadows every copy has;
 - **Darkest:** each pixel takes its darkest copy: every copy's shadows;
 - **One Instance:** only one copy is baked, and all copies use it.
 
@@ -178,8 +172,9 @@ The material channels of a shared mesh: **Albedo**, **Roughness** and **Metal** 
 
 An object moves when it or a parent has an action, NLA strip or driver, or when its mesh is bent by an animated armature or animated shape keys.
 
-- The motion shows at the top of **Selected Objects**, and the AO's **Bake Master** tab says what moves against the object, with the frames.
+- The motion shows under the object's name, and the AO's **Bake Master** tab says what moves against the object, with the frames.
 - Moving parts are baked in their **Frames** and combined by **Frame Blending**; you do not move them away by hand.
+- A part that stands still beside a moving one (a wall beside a door) is baked in the current frame only: set its **Frames** to **Manual** and 2 or more when its shading should follow the whole motion.
 - When an object is baked in the current frame only, and why, the second motion line says so.
 
 ### Custom Occluders
@@ -206,10 +201,10 @@ With **Occluders** set to **Custom**:
 The **Advanced** section of the AO's Bake Master tab (values of the mesh):
 
 - **Max Distance** (default 250 mm): how far other geometry darkens a surface. Good values are about the gaps where large parts should still shade each other; in a cockpit, a few cm to 10 cm.
-- **Auto Distance** and **Factor:** a small object bakes with a shorter distance, the factor times the longest side of its own box, at most Max Distance. A small part is then shaded by its own shape and what is close to it. **Distance used: 40 mm** shows the result. The copies of a shared mesh all use the first copy's distance.
-- **Distance Falloff** and **Steps:** an occluder darkens less the farther it is, from full at the surface to nothing at the distance. Cycles bakes about **Steps** times longer; FSS OptiX follows the curve exactly.
-- **Falloff Curve** (with Distance Falloff on): how that darkening fades; how much an occluder darkens at half the distance is given in brackets. **Linear** (default: half), **Sharp** (contact shadows stay dark, farther occluders fade quickly: a quarter), **Smooth** (full close to the surface, a soft end: half), **Root** (stays strong far out and drops near the distance: 0.71, a darker AO).
-- **Blending Quality** (shown with 2 or more frames, or a shared mesh): **Split Samples** (default) shares the samples among the frames and copies, so the bake takes about as long as one view; **Full Quality** bakes every view with all samples: less noise, as many times slower as there are views.
+- **Auto Distance** (default on) and **Factor:** a small object bakes with a shorter distance, the factor times the longest side of its own box, at most Max Distance. A small part is then shaded by its own shape and what is close to it. **Distance used: 40 mm** shows the result. The copies of a shared mesh all use the first copy's distance.
+- **Distance Falloff** (default on) and **Steps:** an occluder darkens less the farther it is, from full at the surface to nothing at the distance. Cycles bakes about **Steps** times longer; FSS OptiX follows the curve exactly.
+- **Falloff Curve** (with Distance Falloff on): how that darkening fades; how much an occluder darkens at half the distance is given in brackets. **Linear** (half), **Sharp** (default: contact shadows stay dark, farther occluders fade quickly: a quarter), **Smooth** (full close to the surface, a soft end: half), **Root** (stays strong far out and drops near the distance: 0.71, a darker AO).
+- **Blending Quality** (shown with 2 or more frames, or a shared mesh): **Split Samples** shares the samples among the frames and copies, so the bake takes about as long as one view; **Full Quality** (default) bakes every view with all samples: less noise, as many times slower as there are views.
 - **FSS OptiX Samples** (default 4096) and **Cycles Samples** (default 256): the rays per master pixel of each baker; only the one the [Baker](#general) can use is shown, both with **Auto**.
 - **Denoise** and **Strength** (1: the filtered value, 0: the bake): the AO is cleaned of noise after its bake. The raw bake is kept beside it, so changing these settings later only re-runs the denoise (**AO Denoise to Re-run**), without baking again.
 - **Method:** **OIDN** (Intel Open Image Denoise on each group of islands apart, so islands do not bleed into each other; fast, only **Strength**), or **Surface Filter**, a filter that smooths along the surface and keeps sharp edges, curvature changes and contact shadows. Its **Filter** section: **Radius** (how far a pixel is averaged with others), **Max Levels** (how far the filter can reach at most), **Smoothing** (higher smooths more and can soften contact shadows; lower keeps more detail and more noise), **Sharp Angle Threshold** (faces of an edge sharper than this are never averaged), **Curvature** (**Similar**, **Shrink** or **Off**) with its **Threshold**, and **Noise** (**Measured** on the master, or **From Samples**, which usually smooths more). With Curvature not Off, **Curvature Width** shows too.
@@ -244,7 +239,7 @@ Where the AO goes (see [From Master](#from-master) for the rows every layer shar
 
 The curvature is a layer of its own: it is computed from the edges of the mesh alone, in its own layout. It needs no AO master and does not change the AO; an object tagged **Skip-AO-Bake** has its curvature as any other.
 
-- **Bake Master: Curvature Width** (a value of the mesh): how far from a sharp edge its curvature band reaches, the same on every island. A changed width makes the layer **Curvature Other Width**. The bake takes seconds per object (no rays).
+- **Bake Master: Curvature Width** (a value of the mesh, default 1 mm): how far from a sharp edge its curvature band reaches, the same on every island. A changed width makes the layer **Curvature Other Width**. The bake takes seconds per object (no rays).
 - **To Master: Source:** **Texture File** (default: a curvature map, 0.5 flat, **File**, **UV Map** and **Component**), **Vertex Color** (**Read** and **Component**) or **Custom** (the object's own **Curvature** value, 0.5 flat). Use it for a curvature map made elsewhere: it is graded by its mesh alone.
 - **From Master:** always a separate 16-bit grey file: **Output Folder** (empty: the AO's) and **File** (default `<material>_curvature.png`); **Advanced**: **Resolution** and **Padding**. Where an object has no curvature master, the file is flat grey.
 - The AO's Surface Filter uses an up-to-date curvature as a guide (see [The curvature guide](#ao-distance-samples-and-denoise)).
@@ -256,13 +251,13 @@ The curvature is a layer of its own: it is computed from the edges of the mesh a
 ### LO Bake Master
 
 - **Bake: LO GI:** which of the two the job bakes (for the whole file).
-- **Frames:** **Default (1)** or **Manual** with a count: the LO is baked in this many frames spread over the animation of what moves and blocks light (the object included), and the most lit frame is kept. The copies of a shared mesh share one master: every copy is baked in the highest count among them (**Baked in 5 frames: another copy of its mesh has 5**).
+- **Frames:** **Default** (**Static Frames** or **Moving Frames** of [Default Settings > General](#general), as the AO's) or **Manual** with a count: the LO is baked in this many frames spread over the animation of what moves and blocks light (the object included), and the most lit frame is kept. The copies of a shared mesh share one master: every copy is baked in the highest count among them (**Baked in 5 frames: another copy of its mesh has 5**).
 - **Flatten LO:** how the object's LO is used once a bake has recorded the choice: **Off** (as baked), **White** (LO 1: the AO alone decides the occlusion; no LO or GI is traced for it) or **Mean** (one value, the mean of its LO, on every texel). Until a bake records it, a line says what is used (**Used: white until a bake**).
 - **Light Occluders: Scene** (a section, open at first): by default every visible mesh at any distance blocks light, except objects tagged **Light Portal**, **Decal**, **Non-AO-Occluder**, **Non-Light-Occluder** or **Invisible**; a moving one where it stands at the frame baked. The list adds objects (they block light where they stand now, even moving) or excludes them, with the same row buttons, **Pick** and **Clear** as the [Custom Occluders](#custom-occluders); the header then says **Light Occluders: Scene + 2 listed**.
 - **Advanced** (values of the mesh):
-  - **Bounce Surfaces:** **Surface Colour** (the light bounces off each surface's own colour; **Loss Scale**: each surface loses this share of what its colour loses at a bounce, below 100 % the LO gets brighter and flatter; **Fallback Grey** for surfaces without a colour to read) or **Grey** (every surface bounces as one grey, **Lost per Bounce**; the GI still takes the surfaces' colours).
-  - **Allow Lights Passthrough** and **Passthrough:** every surface lets this share of the light pass through it, both sides.
-  - **Bounces** (default 8) and **LO Samples** (default 1024).
+  - **Bounce Surfaces:** **Surface Colour** (the light bounces off each surface's own colour; **Loss Scale**: each surface loses this share of what its colour loses at a bounce, below 100 % the LO gets brighter and flatter, default 25 %; **Fallback Grey** for surfaces without a colour to read) or **Grey** (every surface bounces as one grey, **Lost per Bounce**; the GI still takes the surfaces' colours).
+  - **Allow Lights Passthrough** (default on) and **Passthrough** (default 10 %): every surface lets this share of the light pass through it, both sides.
+  - **Bounces** (default 32) and **LO Samples** (default 1024).
   - Where FSS OptiX cannot run, **LO and GI bake with Cycles here**.
 
 ### LO To Master and From Master
@@ -281,10 +276,10 @@ The material channels have no Bake Master: their **To Master** reads them from a
 
 | Source | Albedo | Roughness | Metal | Emissive | What it reads |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Material** (default) | yes | yes | yes | yes | What the object's material gives at the Principled BSDF's Base Color (before the MSFS AO multiply), Roughness, Metallic and Emission Color, baked by Cycles (**Advanced: Samples**, default 64). |
+| **Material** | yes | yes | yes | yes | What the object's material gives at the Principled BSDF's Base Color (before the MSFS AO multiply), Roughness, Metallic and Emission Color, baked by Cycles (**Advanced: Samples**, default 64). |
 | **Vertex Color** | colour | **Vertex Color Green** | **Vertex Color Blue** | colour | A colour attribute of the mesh (**Read**); the grey layers read a **Component**. |
 | **Custom** | colour and **Alpha** | value | value | colour | The object's own value or colour, the same on every face. |
-| **Texture Slot** | Base Color | the ORM's green | the ORM's blue | Emissive | The texture in that slot of the object's texture set, as it is, through its UV map (not what the material makes of it). The tab lists the slot's files. A texture packed in the .blend works as a file does (**name.png (packed)**). |
+| **Texture Slot** (default) | Base Color | the ORM's green | the ORM's blue | Emissive | The texture in that slot of the object's texture set, as it is, through its UV map (not what the material makes of it). The tab lists the slot's files. A texture packed in the .blend works as a file does (**name.png (packed)**). |
 | **Texture File** | yes | yes | yes | yes | A file of the object's (**File**), as it is, through **UV Map** (empty: the texture set's). The grey layers read a **Component**. |
 
 The AO, the Curvature, LO and GI have sources too, listed in their own sections. What every source has in common:
@@ -310,13 +305,13 @@ The AO, the Curvature, LO and GI have sources too, listed in their own sections.
 
 **Read** (an object value) chooses the colour attribute every vertex colour source and Fetch use:
 
-- **Second Color Attribute** (default): the second row of the mesh's **Color Attributes** list (**Object Data Properties**), whatever is active or render. An object with fewer than two lacks the source.
-- **Active Attribute:** the mesh's active colour attribute (the one Vertex Paint paints).
+- **Active Attribute** (default): the mesh's active colour attribute (the one Vertex Paint paints).
+- **Second Color Attribute:** the second row of the mesh's **Color Attributes** list (**Object Data Properties**), whatever is active or render. An object with fewer than two lacks the source.
 
 **Keep the real vertex colours as the first attribute,** active and render, and paint the bake values into a second one:
 
 - Only one colour attribute is exported per mesh: the render one by the MSFS 2024 export, the active one in a merge group and by the MSFS 2020 export. A painted bake attribute left active can ship as the model's vertex colour.
-- Vertex Paint paints the active attribute: make the second one active while you paint, then make the first one active again. With **Second Color Attribute**, the bake reads the second attribute whichever is active.
+- Vertex Paint paints the active attribute: make the second one active while you paint and while its job runs, then make the first one active again. With **Read** on **Second Color Attribute**, the bake reads the second attribute whichever is active, so you can make the first one active right after painting.
 - A new mesh gets a white `Color` attribute from the MSFS exporter. It is the first attribute, so **Second Color Attribute** never reads it.
 - A shared mesh's attribute belongs to the mesh, so every copy has the same values.
 
@@ -386,8 +381,8 @@ Every layer's **From Master** tab writes its master into the texture set, or int
 The round trip:
 
 1. **Refresh**, select the objects, and enqueue the layer's **From Master** with **Write Into: Vertex Color**; **Run**.
-2. Make the attribute active and paint over it in Vertex Paint; then make the first attribute active again.
-3. Enqueue the layer's **To Master** with **Source: Vertex Color**, and **Run**.
+2. Make the attribute active and paint over it in Vertex Paint.
+3. Enqueue the layer's **To Master** with **Source: Vertex Color**, and **Run**; then make the first attribute active again.
 
 One value per face corner: detail between the vertices is lost, so writing a fetched master back with **Replace Master** smooths it. To keep the detail, paint a mask and write it back with **Blend with Master**, **Multiply**.
 
@@ -401,7 +396,7 @@ In Edit Mode, the **To Master** tab of **Ambient Occlusion**, **Albedo**, **Roug
 
 ## The Jobs Queue
 
-The **Jobs Queue** runs the jobs in the order of the **Enqueue** clicks. Its header says how many are pending, and whether the queue runs or is paused.
+The **Jobs Queue** runs the jobs in the order of the **Enqueue** clicks. Its first line says how many are pending, and whether the queue runs or is paused.
 
 - **Run** runs the queue from its first pending job, one job after the other. While it runs you can enqueue more jobs and remove pending ones.
 - **Pause** (while running) stops after the current tile (From Master: after the current texture set); the second Blender and FSS OptiX quit and free their memory, so you can do heavy work meanwhile. **Resume** continues at the next tile; an object whose mesh or surroundings changed meanwhile starts again.
@@ -412,7 +407,8 @@ What the panel shows:
 
 - While it is empty, it shows only **No job: Enqueue adds one**; the buttons come with the first job.
 - **The overall bar:** **1 Done, 4 Pending, spent 11:23, left 3:10**.
-- **One box per job,** for example **AO Bake Master [4 Objects]** or **Albedo From Master [2 Objects]**, with its state icon and, when it is finished, its time. **X** removes a pending, paused, failed or cancelled job; finished jobs stay until **Clear**. The fold arrow shows its objects, each with its result; a pending job's objects each have an **X** too.
+- **The jobs that ended, in a box,** above the running and the pending ones: a green tick for a finished job, a red cross for a failed one.
+- **Each job,** for example **AO Bake Master [4 Objects]** or **Albedo From Master [2 Objects]**, with its state icon and, when it ended, its time. **X** removes any job but the running one (a finished job's masters and textures stay). The fold arrow shows its objects, each with its result; a pending job's objects each have an **X** too.
 - **The running job:** its bar, the object, and **Tile 2 of 8** and **Frame 3 of 5** where they apply.
 - **A finished job:** its last report lines. A finished blend job has **Undo Blend** (the last blend of that job's objects, whatever is selected).
 
@@ -424,23 +420,39 @@ What the panel shows:
 
 **Run In** ([Default Settings > General](#general)): **Background** (default: the second Blender has no window) or **Foreground** (with FSS OptiX, its window shows the bake and a preview of the master; with Cycles, the second Blender opens a window).
 
+## Preview
+
+The line with the eye under the Jobs Queue shows a layer on the model in the viewport, as From Master would write it, without writing a file or changing the textures or the export.
+
+- **Layer:** the layer shown, among those that have a master in the last Refresh (**No Masters** without any).
+- **Selected** shows it on the selected objects (the other objects of their texture sets keep their material); **All** on every texture set with masters of the layer; **Off** removes it. The pressed button shows what is on.
+- Faces without a master of the layer show magenta.
+- **The AO and LO together:** the two mixes **B × AO + (1-B) × LO\*M** and **AO × (B + (1-B) × LO\*M)**, with **M Level**, **M Contrast**, **M Pivot** and **B (Base)**; **Albedo + GI** has **GI Strength**. For the AO, the LO and the mixes, **× Albedo** shows the result times the material's albedo, and **Full Material** renders the material itself with the result as its occlusion.
+- **Normal: Space:** **Object** (default: each pixel's normal in the object's space, as the master holds it) or **Tangent** (the pixels From Master writes with **Space: Tangent**, the MSFS kind).
+- The images' size and depth are **Preview** in [Default Settings > General](#general).
+
 ## Default Settings
 
-**Default Settings** holds the value every object at **Default** uses (**Every object at Default uses these values**), and the settings of the whole file. It has the same layer panels as **Selected Objects**, with the same rows but no Default choice, each with **Reset** in its header (back to the add-on's values); **General** comes first.
+**Default Settings** holds the value every object at **Default** uses (**Every object at Default uses these values**), and the settings of the whole file. It has the same layer boxes as the selected objects, with the same rows but no Default choice, each with **Reset** in its header (back to the add-on's values); **General** comes first.
 
 ### General
 
 - **Reset All** (in its header): every layer's defaults and General back to the add-on's.
-- **Baker:** **Auto** (default: **FSS OptiX** when it can run here, on an NVIDIA GPU, else **Cycles**), **FSS OptiX** (the add-on's own baker of AO, LO and GI on the NVIDIA GPU, with its own denoiser; where it cannot run, or fails, Cycles bakes and the report says why; a line says so when it cannot run on this PC) or **Cycles**. A master baked by the other baker is not out of date.
-- **Device** (**CPU** or **GPU**, unless the Baker is FSS OptiX): where Cycles bakes.
+- **Baker:** **Auto** (**FSS OptiX** when it can run here, on an NVIDIA GPU, else **Cycles**), **FSS OptiX** (default: the add-on's own baker of AO, LO and GI on the NVIDIA GPU, with its own denoiser; where it cannot run, or fails, Cycles bakes and the report says why; a line says so when it cannot run on this PC) or **Cycles**. A master baked by the other baker is not out of date.
+- **Device** (**CPU** or **GPU**, shown unless the Baker is FSS OptiX): where Cycles bakes. Default GPU; without one, the CPU.
 - **Threads:** the CPU threads of the bake and of From Master; 0: half of this PC's logical processors.
 - **Run In:** see [The Jobs Queue](#the-jobs-queue).
-- **Preview:** the size of the preview images (**Auto**, each texture set at its own size, or 512 to 4096 px) and their depth.
+- **Static Frames** (default 1) and **Moving Frames** (default 5): the **Frames** of an object that stands still and of one that moves (itself or with its parent), for the AO and the LO.
+- **Preview:** the size of the preview images (**Auto**, each texture set at its own size, or 512 to 4096 px; default 2048) and their depth (default 16-bit).
 - **Write:** what **Default** means in each texture set's **Write** row: **Selected Objects Only** (default) or **All Objects Sharing the Material**.
 
-### The Layer Panels
+### Files Made Before Version 0.204
 
-Each starts with its **Master Layout** section (the Normal's under its **Advanced**), then its rows, for example: Ambient Occlusion's **Frames**, **Frame Blending**, **Shared Mesh Blending**, **Occluders** and **Source**, and its **Advanced**; Lights Occlusion and GI's **Frames**, **Flatten LO**, **LO Source**, **GI Source** and **Advanced**; Curvature's **Curvature Width** and **Source**; the material channels' **Source** and **Advanced: Samples**; the Normal's **Source**, **Space** and **Advanced: Padding**. A Texture File source chosen here makes each object read its own file.
+Version 0.204 changed the add-on's values, among them the **Master Density** (81.92 px/cm before), the sources (**Material** before), **Auto Distance** and **Distance Falloff** (off before). A file that already has masters keeps the values they were baked with, so nothing goes out of date by opening it. **Reset** and **Reset All** give it the new ones. A file without masters has the new values.
+
+### The Layers' Defaults
+
+Each starts with its **Master Layout** section (the Normal's under its **Advanced**), then its rows, for example: Ambient Occlusion's **Frame Blending**, **Shared Mesh Blending**, **Occluders** and **Source**, and its **Advanced**; Lights Occlusion and GI's **Flatten LO**, **LO Source**, **GI Source** and **Advanced**; Curvature's **Curvature Width** and **Source**; the material channels' **Source** and **Advanced: Samples**; the Normal's **Source**, **Space** and **Advanced: Padding**. A Texture File source chosen here makes each object read its own file.
 
 ## Tags
 
@@ -460,7 +472,7 @@ The toggles of each tag in the [Tags](fss-tools.md#tags) panel act in the bake o
 2. **Tag** what must not darken or be baked (see [Tags](#tags)).
 3. Press **Refresh** in **Masters**.
 4. **Select** the objects, or click a state's count in **Masters** (for example **Missing**).
-5. Open a layer's panel under **Selected Objects**, check its values and its **Master Layout**, and press **Enqueue** in **Bake Master** or **To Master**; then **Enqueue** in **From Master** to write the textures.
+5. Open the layer's box, check its values and its **Master Layout**, and press **Enqueue** in **Bake Master** or **To Master**; then **Enqueue** in **From Master** to write the textures.
 6. Press **Run** in the **Jobs Queue**, and read each job's result there and, for details, in the system console.
 
 - **After a new Pack or a larger texture:** select the objects and enqueue only **From Master**: the masters are written into the new UVs.

@@ -170,12 +170,26 @@ for name in ADDONS:
 # bake panel redesign hand-off 1: this suite's and its importers' recorded values (the reference files, master sizes,
 # island counts) were made with the master layout before it (Fold Unwrap at 30 degrees, no shape cut, no seams, 4 x the
 # texture's density): they run under that rule; the new one is tested in tests/test_master_layout.py
+sys.modules['fss_blender_tools.ao_bake_panel'].fold_open = lambda *_a: True  # a recorded draw shows every part open
 core.LAYOUT_RULE = False
 core.MASTER_PACKER = False  # step 7: build_master here places the rectangles on shelves too (LAYOUT_LEGACY's packing)
 
 sys.path.insert(0, str(REPO_ROOT / 'tests'))
 from ao_native_reference import Reference  # noqa: E402  (decision 6: the Python code's values, recorded)
 
+
+
+def old_defaults(scene):
+    """The Default Settings before bake panel decisions 79 and 80, which the recorded values were made with; the new
+    ones are tested in tests/test_bake_panel.py (test_new_defaults, test_default_frames). Frames: an object standing
+    still beside a mover in as many as the mover."""
+    ao_bake.pin_old_defaults(scene)
+    s = scene.fss_ao_bake
+    s.device, s.baker, s.preview_resolution, s.preview_depth = 'CPU', 'AUTO', '1024', 'AUTO'
+    s.poses_static, s.defaults_rev = 5, 1
+
+
+old_defaults(bpy.context.scene)
 REF = Reference('suite')
 # bake-post-native journal Session 5: every Refresh and Detected-tree Refresh against the scene rule's results as the
 # Python code gave them before its geometry moved to C++ (tests/data/ao_scene_rule_reference.json)
@@ -1282,18 +1296,10 @@ class _Layout:
 
 
 def bake_panels(calls):
-    """Bake-panel hand-off 3a: the Bake panel and its subpanels (Masters, Selected Objects and its layer panels in
-    their tabs as they are, Default Settings, the Jobs Queue), each through its poll, header and draw."""
-    import sys
-    panel = sys.modules['fss_blender_tools.ao_bake_panel']
-    for cls in [bpy.types.FSS_PT_ao_bake, bpy.types.FSS_PT_bake_masters, bpy.types.FSS_PT_bake_selected,
-                *panel.LAYER_PANELS, bpy.types.FSS_PT_bake_defaults, bpy.types.FSS_PT_bake_defaults_general,
-                *panel.DEFAULT_PANELS, bpy.types.FSS_PT_ao_queue]:
-        if hasattr(cls, 'poll') and not cls.poll(bpy.context):
-            continue
-        for fn in ('draw_header_preset', 'draw'):
-            if hasattr(cls, fn):
-                getattr(cls, fn)(_PanelSelf(cls, _Layout(calls)), bpy.context)
+    """The Bake panel (decision 73: Masters, the selected objects and their layers in their tabs as they are, Default
+    Settings, the Jobs Queue and the preview in the one panel)."""
+    cls = bpy.types.FSS_PT_ao_bake
+    cls.draw(_PanelSelf(cls, _Layout(calls)), bpy.context)
 
 
 def test_draw():
@@ -1308,7 +1314,7 @@ def test_draw():
         st.active_set = i
         before = props()
         calls = []
-        bake_panels(calls)  # bake-panel hand-off 3a: the Bake panel and its subpanels
+        bake_panels(calls)
         assert props() == before
         ops = [args[0] for name, args, _kw in calls if name == 'operator']
         assert 'fss.ao_bake_refresh' in ops and 'fss.bake_enqueue' in ops, ops
@@ -2759,10 +2765,10 @@ def test_option_staleness():
     check("M's pose count 3", 'M', 'SURROUNDINGS')
     m.fss_ao_bake.poses = 0
     check("M's pose count back to the scene's", 'M', 'UP_TO_DATE')
-    scene.fss_ao_bake.poses = 4
+    scene.fss_ao_bake.poses = scene.fss_ao_bake.poses_static = 4
     check("the scene's pose count 4 (M)", 'M', 'SURROUNDINGS')
     check("the scene's pose count 4 (A, not a mover)", 'A', 'UP_TO_DATE')
-    scene.fss_ao_bake.poses = 5
+    scene.fss_ao_bake.poses = scene.fss_ao_bake.poses_static = 5
     check("the scene's pose count back", 'M', 'UP_TO_DATE')
     a = bpy.data.objects['A']
     a.fss_ao_bake.occluders = 'SELF'
@@ -2970,7 +2976,7 @@ def build_wheel_scene():
     assert angles == [0.0, 157.5, 315.0], angles
     scene.frame_set(37)
     s = scene.fss_ao_bake
-    s.poses, s.samples, s.threads, s.distance = 8, 16, 12, 0.1
+    s.poses, s.poses_static, s.samples, s.threads, s.distance = 8, 8, 16, 12, 0.1
     bpy.ops.wm.save_as_mainfile(filepath=str(WORK / 'wheel.blend'))
 
 
@@ -4001,7 +4007,10 @@ def test_unavailable():
             bpy.types.FSS_PT_ao_bake.draw(SimpleNamespace(layout=_Layout(calls)), bpy.context)
             labels = [(kw.get('text'), kw.get('icon')) for name, _a, kw in calls if name == 'label']
             assert labels[0] == (f'Not available: {why}', 'ERROR'), labels[:3]
-            assert sum(1 for t, _i in labels if t and why in t) == 1, labels
+            # the rest of the one panel (bake panel decision 73) names it only under the greyed Enqueues
+            assert all((t, i) == (f'Not available: {why}', 'INFO') for t, i in labels[1:] if t and why in t), labels
+            n_enqueue = sum(1 for name, a, _kw in calls if name == 'operator' and a[0] == 'fss.bake_enqueue')
+            assert sum(1 for t, _i in labels[1:] if t and why in t) == n_enqueue, (n_enqueue, labels)
             polls = {n: getattr(bpy.ops.fss, n).poll() for n in AO_OPERATORS}
             assert not any(polls.values()), polls
             try:
@@ -6678,12 +6687,11 @@ def pt_draw():
     panel = sys.modules['fss_blender_tools.ao_bake_panel']
     calls = []
     wm = bpy.context.window_manager.fss_bake_panel
-    for cls in panel.LAYER_PANELS:
-        tabs = panel.LAYER[cls.layer]['tabs']
+    for layer, row in panel.LAYER.items():
+        tabs = row['tabs']
         if len(tabs) > 1:
-            setattr(wm, f'tab_{cls.layer}', 'TO' if 'TO' in tabs else tabs[0])
-        if cls.poll(bpy.context):
-            cls.draw(_PanelSelf(cls, _Layout(calls)), bpy.context)
+            setattr(wm, f'tab_{layer}', 'TO' if 'TO' in tabs else tabs[0])
+        panel.draw_layer_box(_Layout(calls), bpy.context, layer)
     props = [a[1] for n, a, _k in calls if n == 'prop' and len(a) > 1]
     texts = [k.get('text', '') for n, _a, k in calls if n in ('prop', 'label', 'operator')]
     ops = [(a[0], k.get('text')) for n, a, k in calls if n == 'operator']

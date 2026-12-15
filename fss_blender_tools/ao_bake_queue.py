@@ -363,7 +363,7 @@ def cancel():
 def remove(job_id, name=None):
     """X: a job not running (or one object of a pending job) removed from the queue."""
     job = job_of(job_id)
-    if job is None or job['state'] in (RUNNING, DONE):
+    if job is None or job['state'] == RUNNING:  # decision 77: a finished job too
         return False
     if name is not None:
         if job['state'] != PENDING:
@@ -946,6 +946,40 @@ def _fmt(seconds):
     return f'{seconds // 60}:{seconds % 60:02d}'
 
 
+_icons = None  # the preview collection of the green tick and the red cross
+# decision 76 (a label's text has no colour of its own): per state its colour and its strokes, in 32 x 32
+ICON_STROKES = {DONE: ((0.3, 0.85, 0.35), (((7.0, 16.0), (13.0, 9.5)), ((13.0, 9.5), (25.0, 22.5)))),
+                FAILED: ((0.95, 0.25, 0.2), (((8.0, 8.0), (24.0, 24.0)), ((8.0, 24.0), (24.0, 8.0))))}
+
+
+def state_icon(state):
+    """The icon arguments of a job's title: a finished job's green tick, a failed one's red cross, else Blender's."""
+    if _icons is not None and state in _icons:
+        return dict(icon_value=_icons[state].icon_id)
+    return dict(icon=STATE_ICONS[state])
+
+
+def _make_icons():
+    global _icons
+    import bpy.utils.previews
+    _icons = bpy.utils.previews.new()
+    size = 32
+    for state, (colour, strokes) in ICON_STROKES.items():
+        pixels = []
+        for y in range(size):
+            for x in range(size):
+                near = 1e9
+                for (ax, ay), (bx, by) in strokes:
+                    dx, dy, px, py = bx - ax, by - ay, x + 0.5 - ax, y + 0.5 - ay
+                    f = min(max((px * dx + py * dy) / (dx * dx + dy * dy), 0.0), 1.0)
+                    near = min(near, ((px - f * dx) ** 2 + (py - f * dy) ** 2) ** 0.5)
+                alpha = min(max(2.6 - near, 0.0), 1.0)
+                pixels += (*(c * alpha for c in colour), alpha)  # Blender draws icons with premultiplied alpha
+        icon = _icons.new(state)
+        icon.icon_size = (size, size)
+        icon.icon_pixels_float = pixels
+
+
 def queue_title():
     n = len(pending())
     if Q['state'] == 'RUNNING':
@@ -955,83 +989,89 @@ def queue_title():
     return f"Jobs Queue ({n} Job{'s' if n != 1 else ''} Pending)"
 
 
-class FSS_PT_AOQueue(bpy.types.Panel):
+def draw_queue(layout, context):
     """Bake-panel journal decision 29, minimal (hand-off 2): the jobs in click order, Run, Pause or Resume, Cancel,
     Clear, the overall bar and the running job's own."""
-    bl_idname = 'FSS_PT_ao_queue'
-    bl_label = 'Jobs Queue'
-    bl_space_type = 'VIEW_3D'
-    bl_region_type = 'UI'
-    bl_category = 'FSS MSFS Tools'
-    bl_parent_id = 'FSS_PT_ao_bake'
-    bl_order = 3  # bake-panel redesign decision 2: after Masters, Selected Objects and Default Settings
+    layout = layout.box().column()  # decision 75: always shown, a box as the preview's
+    layout.label(text=queue_title())
+    if not Q['jobs']:  # decision 67: no buttons without a job
+        layout.label(text='No job: Enqueue adds one', icon='INFO')
+        return
+    row = layout.row(align=True)
+    if Q['state'] == 'PAUSED':
+        row.operator('fss.ao_queue_run', text='Resume', icon='PLAY')
+    elif Q['state'] == 'RUNNING':
+        row.operator('fss.ao_queue_pause', icon='PAUSE')
+    else:
+        row.operator('fss.ao_queue_run', icon='PLAY')
+    row.operator('fss.ao_queue_cancel', icon='CANCEL')
+    row.operator('fss.ao_queue_clear', icon='TRASH')
+    f, n_done, n_pending, spent, left = overall()
+    layout.progress(factor=f, text=f"{n_done} Done, {n_pending} Pending, spent {_fmt(spent)}, left "
+                    + (_fmt(left) if left is not None else '-'))
+    if Q['pause'] and Q['state'] == 'RUNNING':
+        layout.label(text='Pausing after the current tile', icon='PAUSE')
+    ended = [j for j in Q['jobs'] if j['state'] in (DONE, FAILED, CANCELLED)]
+    if ended:  # decision 78: the jobs that ended in one box, the pending, running and paused ones under it
+        box = layout.box().column()
+        for job in ended:
+            draw_job(box, context, job)
+    for job in Q['jobs']:
+        if job not in ended:
+            draw_job(layout, context, job)
 
-    def draw_header(self, context):
-        self.layout.label(text=queue_title()[len('Jobs Queue '):])
 
-    def draw(self, context):
-        from . import ao_bake, ao_bake_panel
-        layout = ao_bake_panel.indent(self.layout)  # decision 65
-        if not Q['jobs']:  # decision 67: no buttons without a job
-            layout.label(text='No job: Enqueue adds one', icon='INFO')
-            return
-        row = layout.row(align=True)
-        if Q['state'] == 'PAUSED':
-            row.operator('fss.ao_queue_run', text='Resume', icon='PLAY')
-        elif Q['state'] == 'RUNNING':
-            row.operator('fss.ao_queue_pause', icon='PAUSE')
-        else:
-            row.operator('fss.ao_queue_run', icon='PLAY')
-        row.operator('fss.ao_queue_cancel', icon='CANCEL')
-        row.operator('fss.ao_queue_clear', icon='TRASH')
-        f, n_done, n_pending, spent, left = overall()
-        layout.progress(factor=f, text=f"{n_done} Done, {n_pending} Pending, spent {_fmt(spent)}, left "
-                        + (_fmt(left) if left is not None else '-'))
-        if Q['pause'] and Q['state'] == 'RUNNING':
-            layout.label(text='Pausing after the current tile', icon='PAUSE')
-        for job in Q['jobs']:
-            box = layout.box()
-            row = box.row(align=True)
-            row.operator('fss.ao_queue_toggle', text='', emboss=False,
-                         icon='DISCLOSURE_TRI_DOWN' if job['open'] else 'DISCLOSURE_TRI_RIGHT').job = job['id']
-            row.label(text=label(job), icon=STATE_ICONS[job['state']])
-            if job['state'] in (DONE, FAILED, CANCELLED) and job['spent']:
-                row.label(text=_fmt(job['spent']))
-            if job['state'] in (PENDING, PAUSED, FAILED, CANCELLED):  # finished jobs stay until Clear
-                row.operator('fss.ao_queue_remove', text='', icon='X', emboss=False).job = job['id']
-            if job['state'] == RUNNING:
-                col = box.column(align=True)
-                col.progress(factor=job['progress'], text=f"{job['progress'] * 100:.0f} %")
-                st = ao_bake._state(context)
-                if job['kind'] == BAKE and st.running:
-                    col.label(text=st.current or '...')
-                    if st.n_tiles > 1:
-                        col.label(text=f'Tile {st.tile} of {st.n_tiles}')
-                    if st.n_poses > 1:
-                        col.label(text=f'Frame {max(st.pose, 1)} of {st.n_poses}')  # decision 12: Frames
-                elif job['kind'] == APPLY and st.applying:
-                    col.label(text=f'{st.apply_material}: {st.apply_what}')
-            if job['state'] == PAUSED and job.get('where'):
-                box.label(text=f"Paused: {job['where']}", icon='PAUSE')
-            for line in job['lines'][-4:] if job['state'] in (FAILED, CANCELLED, DONE) else ():
-                box.label(text=line, icon='INFO' if job['state'] == DONE else 'ERROR')
-            if job['state'] == DONE and job['kind'] == BAKE and (job['blend'] or job.get('to_blend')):  # decision 29
-                row = box.row()  # hand-off 8: this job's objects' last blend, whatever is selected
-                row.enabled = bool(ao_bake.blend_undo_stems(context, ao_bake.job_undo_objects(job['id']) or []))
-                row.operator('fss.ao_blend_undo', icon='LOOP_BACK').job = job['id']
-            if job['open']:
-                col = box.column(align=True)
-                for r in job['objects']:
-                    orow = col.row(align=True)
-                    text = r['name'] + (f": {r['result']}" if r['result'] else '') + (
-                        f" ({r['reason']})" if r['reason'] else '')
-                    orow.alert = r['result'] == 'failed'
-                    orow.label(text=text, icon='OBJECT_DATA')
-                    if job['state'] == PENDING:
-                        op = orow.operator('fss.ao_queue_remove', text='', icon='X', emboss=False)
-                        op.job, op.name = job['id'], r['name']
-                if job['kind'] == BAKE and job['blend']:
-                    col.label(text=f"Frame {job['frame'][0]}")
+def draw_job(layout, context, job):
+    """A job: its arrow, state and name, time and X; under it, one step in, what it holds."""
+    from . import ao_bake, ao_bake_panel
+    col = layout.column()
+    row = col.row(align=True)
+    arrow = row.row(align=True)
+    arrow.alignment = 'LEFT'
+    arrow.scale_x = ao_bake_panel.ARROW_WIDTH
+    arrow.operator('fss.ao_queue_toggle', text='', emboss=False,
+                   icon='DOWNARROW_HLT' if job['open'] else 'RIGHTARROW').job = job['id']
+    row.label(text=label(job), **state_icon(job['state']))
+    right = row.row(align=True)
+    right.alignment = 'RIGHT'
+    if job['state'] in (DONE, FAILED, CANCELLED) and job['spent']:
+        right.label(text=_fmt(job['spent']))
+    if job['state'] != RUNNING:  # decision 77: a finished job too
+        right.operator('fss.ao_queue_remove', text='', icon='X', emboss=False).job = job['id']
+    box = ao_bake_panel.Body(col)  # what the job holds, one step in (decision 70)
+    if job['state'] == RUNNING:
+        col = box.column(align=True)
+        col.progress(factor=job['progress'], text=f"{job['progress'] * 100:.0f} %")
+        st = ao_bake._state(context)
+        if job['kind'] == BAKE and st.running:
+            col.label(text=st.current or '...')
+            if st.n_tiles > 1:
+                col.label(text=f'Tile {st.tile} of {st.n_tiles}')
+            if st.n_poses > 1:
+                col.label(text=f'Frame {max(st.pose, 1)} of {st.n_poses}')  # decision 12: Frames
+        elif job['kind'] == APPLY and st.applying:
+            col.label(text=f'{st.apply_material}: {st.apply_what}')
+    if job['state'] == PAUSED and job.get('where'):
+        box.label(text=f"Paused: {job['where']}", icon='PAUSE')
+    for line in job['lines'][-4:] if job['state'] in (FAILED, CANCELLED, DONE) else ():
+        box.label(text=line, icon='INFO' if job['state'] == DONE else 'ERROR')
+    if job['state'] == DONE and job['kind'] == BAKE and (job['blend'] or job.get('to_blend')):  # decision 29
+        row = box.row()  # hand-off 8: this job's objects' last blend, whatever is selected
+        row.enabled = bool(ao_bake.blend_undo_stems(context, ao_bake.job_undo_objects(job['id']) or []))
+        row.operator('fss.ao_blend_undo', icon='LOOP_BACK').job = job['id']
+    if job['open']:
+        col = box.column(align=True)
+        for r in job['objects']:
+            orow = col.row(align=True)
+            text = r['name'] + (f": {r['result']}" if r['result'] else '') + (
+                f" ({r['reason']})" if r['reason'] else '')
+            orow.alert = r['result'] == 'failed'
+            orow.label(text=text, icon='OBJECT_DATA')
+            if job['state'] == PENDING:
+                op = orow.operator('fss.ao_queue_remove', text='', icon='X', emboss=False)
+                op.job, op.name = job['id'], r['name']
+        if job['kind'] == BAKE and job['blend']:
+            col.label(text=f"Frame {job['frame'][0]}")
 
 
 @bpy.app.handlers.persistent
@@ -1046,17 +1086,22 @@ def _on_load_pre(*_args):
 
 
 CLASSES = (FSS_OT_AOQueueRun, FSS_OT_AOQueuePause, FSS_OT_AOQueueCancel, FSS_OT_AOQueueClear, FSS_OT_AOQueueRemove,
-           FSS_OT_AOQueueToggle, FSS_PT_AOQueue)
+           FSS_OT_AOQueueToggle)
 
 
 def register():
     for cls in CLASSES:
         bpy.utils.register_class(cls)
+    _make_icons()
     if _on_load_pre not in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.append(_on_load_pre)
 
 
 def unregister():
+    global _icons
+    if _icons is not None:
+        bpy.utils.previews.remove(_icons)
+        _icons = None
     if _on_load_pre in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.remove(_on_load_pre)
     reset()

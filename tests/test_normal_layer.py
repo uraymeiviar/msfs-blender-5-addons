@@ -622,7 +622,7 @@ def test_draw():
                     bpy.data.materials['NM_SET'].fss_ao_apply.write = write
                     before = tp._stored()
                     got = tp.draw_all()
-                    assert 'FSS_PT_bake_sel_normal' in got, sorted(got)
+                    assert 'sel_normal' in got, sorted(got)
                     assert tp._stored() == before
                     n += 1
     RESULTS['draws'] = n
@@ -683,7 +683,46 @@ def test_own_layout():
     print(f'PASS: test_own_layout ({time.time() - t0:.1f} s; {json.dumps(out)})')
 
 
-TESTS = (test_texture_file, test_from_master, test_sources, test_write, test_draw, test_mesh_changed, test_own_layout)
+def test_preview_space():
+    """Decision 81: the Normal preview's Space: every pixel of its copy equals what From Master writes into a new file
+    of the same size, in Tangent and in Object; each space keeps its own stored copy, so switching copies nothing."""
+    t0 = time.time()
+    preview = sys.modules['fss_blender_tools.ao_bake_preview']
+    if ('file', 'NP') not in MAPS:
+        test_texture_file()
+    mat = bpy.data.materials['NM_SET']
+    a, s = mat.fss_ao_apply, bpy.context.scene.fss_ao_bake
+    a.normal_target, a.write, a.normal_resolution = 'FILE', 'ALL', '512'
+    path = Path(apply_mod.output_folder(bpy.context.scene)) / f'{apply_mod.safe_name(mat)}.normal.png'
+    assert s.preview_normal_space == 'OBJECT'
+    rows = {}
+    for space in ('OBJECT', 'TANGENT'):
+        a.normal_space = s.preview_normal_space = space
+        if path.exists():
+            path.unlink()
+        run_tab(OBJECTS, tab='FROM')
+        want = apply_mod.read_texture(str(path))[0][:, :, :3]
+        got = preview.build(bpy.context, mat, 'NORMAL', 512)
+        assert not got.get('error'), got
+        rows[space] = got['got'][0][0]
+        assert rows[space].shape == want.shape and np.array_equal(rows[space], want), (
+            space, rows[space].shape, want.shape, int(np.abs(rows[space].astype(int) - want.astype(int)).max()))
+    apart = int((rows['OBJECT'] != rows['TANGENT']).any(axis=2).sum())
+    assert apart > 10000, apart
+    again = {}
+    for space in ('OBJECT', 'TANGENT'):
+        s.preview_normal_space = space  # its update drops the copies in memory: read from the bake folder
+        got = preview.build(bpy.context, mat, 'NORMAL', 512)
+        again[space] = got['report']['stored']
+        assert np.array_equal(got['got'][0][0], rows[space]) and again[space]['copied'] == 0, (space, again[space])
+    s.preview_normal_space = 'OBJECT'
+    RESULTS['preview_space'] = dict(pixels_apart=apart, again=again)
+    print(f'PASS: test_preview_space ({time.time() - t0:.1f} s; Object and Tangent as From Master writes them, every '
+          f'pixel; {apart} pixels differ between the two; switching back copied nothing)')
+
+
+TESTS = (test_texture_file, test_from_master, test_preview_space, test_sources, test_write, test_draw, test_mesh_changed,
+         test_own_layout)
 
 
 def main():

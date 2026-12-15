@@ -18,6 +18,8 @@ Hand-off 8 (Session 33's finish lines 1 to 6): a Skip-AO-Bake object's curvature
 Master); Set for All Selected on Occluders with the Custom list; the LO row before a Refresh; Undo Blend on a job's
 entry; From Master's targets, the Normal's own Resolution, the shared rows and the Write row's Default; Frame Blending
 Darkest on a mover of two frames.
+Decisions 69 to 80 (Session 42): the folds kept in the workspace, the two default Frames, the new defaults and a file
+with masters keeping the old ones. The other tests run with the defaults before decision 80 (tb.old_defaults).
 
     C:\\Users\\uray\\.claude\\tools\\cpucap\\cpucap.exe 50 G:\\e-jets-e2\\tools\\blender\\blender.exe -b
         --factory-startup --python tests\\test_bake_panel.py [-- only=test_draw]
@@ -167,20 +169,21 @@ class _Self:
 
 
 def draw_all(context=None):
-    """Every panel of the Bake drawn through its class (poll first); {idname: calls}; nothing written."""
+    """The Bake panel (decision 73: one panel) drawn through its class ('panel'), and each of its parts once more on its
+    own ('masters', 'selected', 'defaults', 'queue', 'preview'; each layer's box 'sel_<layer>', 'defaults_<layer>'):
+    {part: calls}; nothing written."""
     context = context or bpy.context
-    out = {}
-    for cls in [bpy.types.FSS_PT_ao_bake, bpy.types.FSS_PT_bake_masters, bpy.types.FSS_PT_bake_selected,
-                *panel.LAYER_PANELS, bpy.types.FSS_PT_bake_defaults, bpy.types.FSS_PT_bake_defaults_general,
-                *panel.DEFAULT_PANELS, bpy.types.FSS_PT_ao_queue]:
-        if hasattr(cls, 'poll') and not cls.poll(context):
-            continue
-        calls = []
-        lay = _Self(cls, _Layout(calls))
-        for fn in ('draw_header', 'draw_header_preset', 'draw'):
-            if hasattr(cls, fn):
-                getattr(cls, fn)(lay, context)
-        out[cls.bl_idname] = calls
+    out = {'panel': []}
+    cls = bpy.types.FSS_PT_ao_bake
+    cls.draw(_Self(cls, _Layout(out['panel'])), context)
+    for part, fn in (('masters', panel.draw_masters), ('selected', panel.draw_selected),
+                     ('defaults', panel.draw_default_settings), ('queue', queue.draw_queue),
+                     ('preview', panel.draw_preview)):
+        fn(_Layout(out.setdefault(part, [])), context)
+    for key in ('GENERAL', *panel.LAYER):
+        if key != 'GENERAL' and panel.shown_object(context) is not None:
+            panel.draw_layer_box(_Layout(out.setdefault(f'sel_{key.lower()}', [])), context, key)
+        panel.draw_default_box(_Layout(out.setdefault(f'defaults_{key.lower()}', [])), context, key)
     return out
 
 
@@ -216,7 +219,7 @@ def test_draw():
     tb.select([])
     bpy.context.view_layer.objects.active = None
     got = case('nothing selected')
-    assert 'FSS_PT_bake_sel_ao' not in got
+    assert 'sel_ao' not in got
     tb.select(['A'])
     case('one object, before a Refresh')
     tb.refresh()
@@ -229,11 +232,11 @@ def test_draw():
         for tab in tabs:
             setattr(bpy.context.window_manager.fss_bake_panel, f'tab_{layer}', tab)
     got = case('one object')
-    texts = [kw.get('text') for _n, _a, kw in got['FSS_PT_bake_selected'] if 'text' in kw]
+    texts = [kw.get('text') for _n, _a, kw in got['selected'] if 'text' in kw]
     assert 'A' in texts and '1/1' in texts, texts
     tb.select(['S2'])
     got = case("a shared mesh's copy")
-    texts = [kw.get('text') for _n, _a, kw in got['FSS_PT_bake_selected'] if 'text' in kw]
+    texts = [kw.get('text') for _n, _a, kw in got['selected'] if 'text' in kw]
     assert '2 Copies' in texts, texts
     names = ['A', 'B', 'C', 'S1', 'S2'] + [f'P{i:02d}' for i in range(38)]
     tb.select(names)
@@ -250,7 +253,7 @@ def test_draw():
     bpy.ops.mesh.select_all(action='SELECT')
     bpy.context.window_manager.fss_bake_panel.tab_AO = 'TO'
     got = case('Edit Mode, faces selected')
-    texts = [kw.get('text') for n, _a, kw in got['FSS_PT_bake_sel_ao'] if n == 'operator']
+    texts = [kw.get('text') for n, _a, kw in got['sel_ao'] if n == 'operator']
     assert any(t and t.startswith('Paint Ambient Occlusion on') for t in texts), texts
     bpy.ops.object.mode_set(mode='OBJECT')
     # the queue running, paused, a failed job (states set by hand: the draw only)
@@ -259,7 +262,7 @@ def test_draw():
                         title='AO Bake Master')
     queue.Q['state'], job['state'], job['progress'] = 'RUNNING', queue.RUNNING, 0.4
     got = case('a running queue')
-    assert any(n == 'progress' for n, _a, _k in got['FSS_PT_ao_queue'])
+    assert any(n == 'progress' for n, _a, _k in got['queue'])
     queue.Q['state'], job['state'], job['where'] = 'PAUSED', queue.PAUSED, 'A: paused after tile 2 of 4'
     case('a paused queue')
     queue.Q['state'], job['state'] = 'IDLE', queue.FAILED
@@ -267,11 +270,11 @@ def test_draw():
     job['lines'].append(f'A: {queue.MESH_CHANGED}')
     job['open'] = True
     got = case('a failed job')
-    labels = [kw.get('text') for n, _a, kw in got['FSS_PT_ao_queue'] if n == 'label']
+    labels = [kw.get('text') for n, _a, kw in got['queue'] if n == 'label']
     assert any(queue.MESH_CHANGED in (t or '') for t in labels), labels
     queue.reset()
     for name, n_calls, n_panels in cases:
-        print(f'  {name}: {n_panels} panels, {n_calls} layout calls')
+        print(f'  {name}: {n_panels} parts, {n_calls} layout calls')
     print(f'PASS: test_draw ({len(cases)} cases drawn without an error and without writing; {sizes[0]})')
 
 
@@ -292,9 +295,9 @@ def test_mixed():
     bpy.context.view_layer.objects.active = c
     bpy.context.window_manager.fss_bake_panel.tab_ALBEDO = 'TO'
     got = draw_all()
-    labels = [kw.get('text') for n, _a, kw in got['FSS_PT_bake_sel_albedo'] if n == 'label']
+    labels = [kw.get('text') for n, _a, kw in got['sel_albedo'] if n == 'label']
     assert 'Source (mixed)' in labels, labels
-    marks = [(a_[0], getattr(kw.get('_op', None), 'key', None)) for n, a_, kw in got['FSS_PT_bake_sel_albedo']
+    marks = [(a_[0], getattr(kw.get('_op', None), 'key', None)) for n, a_, kw in got['sel_albedo']
              if n == 'operator' and a_[0] == 'fss.bake_value_to_selected']
     assert marks, 'no set-for-all button'
     for key in ('albedo_source', 'distance', 'occluders'):
@@ -389,6 +392,7 @@ def test_per_object():
         s = bpy.context.scene.fss_ao_bake
         for k, x in v.items():
             setattr(s, k, x)
+        s.poses_static = v['poses']  # A and B stand still (decision 79)
         s.curvature = False  # AO alone, as the layer's Bake Master
         tb.select([name])
         with tq.old_runner() as rev:
@@ -472,9 +476,8 @@ def tab_draw(layer, tab, names, active=None):
     bpy.context.view_layer.objects.active = bpy.data.objects[active or names[0]]
     if len(panel.LAYER[layer]['tabs']) > 1:
         setattr(bpy.context.window_manager.fss_bake_panel, f'tab_{layer}', tab)
-    cls = getattr(bpy.types, f'FSS_PT_bake_sel_{layer.lower()}')
     calls = []
-    cls.draw(_Self(cls, _Layout(calls)), bpy.context)
+    panel.draw_layer_box(_Layout(calls), bpy.context, layer)
     props = [a[1] for n, a, _k in calls if n == 'prop' and len(a) > 1]
     labels = [k.get('text') for n, _a, k in calls if n == 'label']
     ops = [k.get('text') for n, _a, k in calls if n == 'operator']
@@ -555,7 +558,7 @@ def test_layer_tabs():
     a.fss_ao_bake.custom.add().object = bpy.data.objects['OC']
     a.fss_ao_bake.lo_custom.add().object = bpy.data.objects['OB']
     props, labels, ops = tab_draw('LO', 'BAKE', ['A'])
-    assert 'Light Occluders: Scene + 1 listed' in labels, labels
+    assert 'Light Occluders: Scene + 1 listed' in ops, ops  # a part's title is its fold button (decision 70)
     for action, check in (('EXCLUDE', lambda r: r.ignore), ('INCLUDE', lambda r: not r.ignore),
                           ('CHILDREN', lambda r: r.children != children)):
         children = a.fss_ao_bake.lo_custom[0].children
@@ -674,15 +677,26 @@ def test_lo_before_refresh():
     assert store._state['refreshed'] is None
     queue.reset()
     got = draw_all()
-    assert [n for n, _a, _k in got['FSS_PT_ao_queue'] if n == 'operator'] == [], 'decision 67: no buttons, no job'
-    steps = [a[0] for n, a, _k in got['FSS_PT_bake_selected'] if n == 'operator']
+    assert [n for n, _a, _k in got['queue'] if n == 'operator'] == [], 'decision 67: no buttons, no job'
+    steps = [a[0] for n, a, _k in got['selected'] if n == 'operator'][:3]
     assert steps == ['fss.ao_object_step', 'fss.ao_object_step', 'fss.bake_select_object'], steps  # decision 66
-    labels = [kw.get('text') for n, _a, kw in got['FSS_PT_bake_selected'] if n == 'label']
-    assert not {t for _k, t, _g, _tabs in panel.LAYERS} & set(labels), labels
-    heads = {k: [kw.get('text') for n, _a, kw in got[f'FSS_PT_bake_sel_{k.lower()}'] if n == 'label'][0]
-             for k, _t, _g, _tabs in panel.LAYERS}
+    texts = [kw.get('text') for n, _a, kw in got['selected'] if n in ('label', 'operator')]
+    top = texts[:texts.index(panel.LAYERS[0][1])]
+    assert not {'Refresh to see the state', *(t for _k, t, _g, _tabs in panel.LAYERS)} & set(top), top
+    heads = {}
+    for k, t, _g, _tabs in panel.LAYERS:  # decision 69: the header in the layer's box, its title and its state
+        head = [kw.get('text') for n, _a, kw in got[f'sel_{k.lower()}'] if n in ('label', 'operator')
+                and kw.get('text')]
+        assert head[0] == t, head
+        heads[k] = head[1]
     assert set(heads.values()) == {'Refresh to see the state'}, heads
     RESULTS['fl3_lo_row'] = heads['LO']
+    ws = bpy.context.workspace  # decision 70: the fold of a part, kept in the workspace
+    assert ws.fss_bake_folds == ''
+    bpy.ops.fss.bake_fold(idname='fss_bake_layer_AO')
+    assert ws.fss_bake_folds == 'fss_bake_layer_AO'
+    bpy.ops.fss.bake_fold(idname='fss_bake_layer_AO')
+    assert ws.fss_bake_folds == ''
     print(f'PASS: test_lo_before_refresh (the {len(heads)} layer headers "{heads["LO"]}", no list of them above)')
 
 
@@ -716,7 +730,7 @@ def test_undo_job():
     stem_b = store._state['by_object']['B']
     assert ao_bake.blend_undo_stems(bpy.context) == [stem_b], 'B has no blend to undo (the case needs one)'
     got = draw_all()
-    ops = [a_[0] for n, a_, _kw in got['FSS_PT_ao_queue'] if n == 'operator']
+    ops = [a_[0] for n, a_, _kw in got['queue'] if n == 'operator']
     assert ops.count('fss.ao_blend_undo') == 2, ops
     assert bpy.ops.fss.ao_blend_undo(job=job_a['id']) == {'FINISHED'}
     tb.refresh()
@@ -877,9 +891,108 @@ def test_frames_darkest():
           f'alone; the frames apart on {res["frames_apart"]} texels, by up to {res["frames_apart_max"]} steps)')
 
 
+def test_default_frames():
+    """Decision 79: Default Settings' Frames, Static (1) and Moving (5), one pair for the AO and the LO: a static
+    object with a mover near it bakes in 1 frame, the mover in 5 (its child too, its AO in 1: nothing moves against it,
+    decision 59); an object's own Frames of a layer wins over them; Reset All restores them. Refresh only, nothing
+    baked."""
+    build()
+    _animate('OA')
+    kid = tb.plane('KID', (0, 0, 0.3), bpy.data.materials['SET_P3'], 3)
+    kid.parent = bpy.data.objects['OA']
+    bpy.ops.wm.save_mainfile()
+    s = bpy.context.scene.fss_ao_bake
+    for k in ('poses_static', 'poses'):  # the suite's scene holds the defaults before (tb.old_defaults)
+        s.property_unset(k)
+    assert (s.poses_static, s.poses) == (1, 5) and not hasattr(s, 'lo_poses')
+
+    def frames(name):
+        it = store._state['items'][store._state['by_object'][name]]
+        return [len(it.get(k) or [0]) for k in ('poses', 'lo_poses')]
+
+    def shown(name):
+        o = bpy.data.objects[name].fss_ao_bake
+        return [f(o, bpy.context)[0][1] for f in (ao_bake.pose_mode_items, ao_bake.lo_pose_mode_items)]
+    before = {n: shown(n) for n in ('A', 'OA', 'KID')}  # before a Refresh: by the animation
+    tb.refresh()
+    a, oa = bpy.data.objects['A'], bpy.data.objects['OA']
+    assert store._state['items'][store._state['by_object']['A']]['against']  # the mover is near the static object
+    got = {n: frames(n) for n in ('A', 'OA', 'KID')}
+    assert got == {'A': [1, 1], 'OA': [5, 5], 'KID': [1, 5]}, got
+    after = {n: shown(n) for n in ('A', 'OA', 'KID')}
+    assert before == after == {'A': ['Default (1)'] * 2, 'OA': ['Default (5)'] * 2, 'KID': ['Default (5)'] * 2}, (
+        before, after)
+    a.fss_ao_bake.poses, oa.fss_ao_bake.lo_poses = 3, 1  # their own, per layer
+    s.poses = 4
+    tb.refresh()
+    got = {n: frames(n) for n in ('A', 'OA', 'KID')}
+    assert got == {'A': [3, 1], 'OA': [4, 1], 'KID': [1, 4]}, got
+    a.fss_ao_bake.poses = oa.fss_ao_bake.lo_poses = 0
+    s.poses_static = 2  # the static object too: its AO and LO with the mover in 2 places
+    tb.refresh()
+    got = {n: frames(n) for n in ('A', 'OA')}
+    assert got == {'A': [2, 2], 'OA': [4, 4]}, got
+    assert bpy.ops.fss.bake_defaults_reset(layer='ALL') == {'FINISHED'} and (s.poses_static, s.poses) == (1, 5)
+    print('PASS: test_default_frames (static 1, moving 5, for the AO and the LO; own frames win; '
+          'Static 2; Reset All)')
+
+
+def test_new_defaults():
+    """Decision 80: the maintainer's settings are the defaults and what Reset All goes back to; a file that already
+    has masters keeps the old defaults for what it does not store, one without masters gets the new ones; a vertex or
+    custom colour chosen before hand-off 3b stays chosen."""
+    new = dict(baker='OPTIX', device='GPU', preview_resolution='2048', preview_depth='16', auto_distance=True,
+               falloff=True, falloff_curve='SHARP', shared_combine='LIGHTEST', sample_quality='FULL',
+               vc_attribute='ACTIVE', lo_loss_scale=25.0, lo_passthrough=True, lo_bounces=32, curv_width=0.001,
+               poses_static=1, poses=5, lo_density_px_cm=20.48,
+               **{f'{g}_source': 'TEXTURE_SLOT' for g in ('albedo', 'rough', 'metal', 'emis')},
+               **{f'{p}_density_px_cm': 40.96 for p in ('ao', 'curv', 'albedo', 'rough', 'metal', 'emis', 'normal')})
+
+    def off(s, want):
+        return {k: getattr(s, k) for k, v in want.items()
+                if (abs(getattr(s, k) - v) > 1e-5 if isinstance(v, float) else getattr(s, k) != v)}
+    build()
+    s = bpy.context.scene.fss_ao_bake
+    for layer in ('GENERAL', *panel.LAYER):
+        for k in panel.DEFAULT_KEYS[layer]:
+            s.property_unset(k)
+    assert not off(s, new), off(s, new)
+    s.baker, s.falloff, s.albedo_source, s.ao_density_px_cm, s.lo_bounces = 'CYCLES', False, 'MATERIAL', 12.0, 3
+    assert s.albedo_source == 'MATERIAL'
+    bpy.ops.fss.bake_defaults_reset(layer='ALL')
+    assert not off(s, new), off(s, new)
+    for k in ('cv_rough', 'vc_metal'):  # as a file of before hand-off 3b stores them
+        setattr(s, k, True)
+    assert (s.rough_source, s.metal_source, s.albedo_source) == ('CUSTOM', 'VERTEX_COLOR', 'TEXTURE_SLOT')
+    bpy.ops.fss.bake_defaults_reset(layer='ALL')
+
+    def reopen(masters):
+        s = bpy.context.scene.fss_ao_bake
+        for k in (*ao_bake.OLD_DEFAULTS, 'defaults_rev'):
+            s.property_unset(k)
+        s.lo_bounces = 7  # stored by the artist: kept
+        FOLDER.mkdir(exist_ok=True)
+        (FOLDER / 'index.json').write_text(json.dumps(dict(schema=3, masters=masters)), encoding='utf-8')
+        bpy.ops.wm.save_mainfile()
+        bpy.ops.wm.open_mainfile(filepath=str(BLEND))
+        s = bpy.context.scene.fss_ao_bake
+        assert s.defaults_rev == 1 and s.lo_bounces == 7, (s.defaults_rev, s.lo_bounces)
+        return s
+    s = reopen({})
+    assert off(s, new) == {'lo_bounces': 7}, off(s, new)
+    s = reopen({'A_x': {'key': 'A_x'}})
+    old = dict(ao_bake.OLD_DEFAULTS, lo_bounces=7)
+    assert not off(s, old), off(s, old)
+    assert s.albedo_source == 'MATERIAL'
+    bpy.ops.fss.bake_defaults_reset(layer='ALL')  # Reset gives the new ones there too
+    assert not off(s, new), off(s, new)
+    print('PASS: test_new_defaults (the defaults, Reset All; a file with masters keeps the old ones it does not store, '
+          'one without gets the new; older source choices kept)')
+
+
 TESTS = [test_defaults, test_draw, test_mixed, test_shared_value, test_layer_tabs, test_default_grading,
          test_per_object, test_shared_occluders, test_skip_curvature, test_occluder_list, test_lo_before_refresh,
-         test_undo_job, test_from_targets, test_frames_darkest]
+         test_undo_job, test_from_targets, test_frames_darkest, test_default_frames, test_new_defaults]
 
 
 if __name__ == '__main__':

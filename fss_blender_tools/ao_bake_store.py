@@ -464,16 +464,35 @@ def ends_coincide(obj, lo, hi, tol=1e-5):
     return seen
 
 
-def pose_count(obj, scene):
-    """Decision 34: the object's pose count (its override, else the scene's default)."""
+def obj_moves(obj, scene):
+    """The object itself moves (or with its parent, or bent by an animation): as the last Refresh found, its copy's for
+    a shared mesh; before one, by its animation (is_mover)."""
+    item = _state['items'].get(_state['by_object'].get(obj.name))
+    if item is not None:
+        src = next((c for c in item.get('copies') or () if c['object'] == obj.name), None)
+        if src is not None or not item.get('copies'):  # One Instance: a copy not baked itself is not in the item
+            return bool((src or item).get('mover'))
+    return is_mover(obj, scene)
+
+
+def default_frames(obj, scene, mover=None):
+    """Bake panel decision 79: Default Settings' Frames of the object, one pair for the AO and the LO: Static for an
+    object that stands still (whatever moves near it), Moving for one that moves. mover: known by the caller."""
+    s = scene.fss_ao_bake
+    return int(s.poses if (obj_moves(obj, scene) if mover is None else mover) else s.poses_static)
+
+
+def pose_count(obj, scene, mover=None):
+    """Decision 34: the object's AO pose count (its override, else Default Settings', decision 79)."""
     n = int(getattr(getattr(obj, 'fss_ao_bake', None), 'poses', 0) or 0)
-    return n if n > 0 else int(scene.fss_ao_bake.poses)
+    return n if n > 0 else default_frames(obj, scene, mover)
 
 
-def lo_pose_count(obj, scene):
-    """Light-occlusion journal decision 47: the object's LO pose count (its override, else the scene's LO Poses)."""
+def lo_pose_count(obj, scene, mover=None):
+    """Light-occlusion journal decision 47: the object's LO pose count (its override, else Default Settings', bake
+    panel decision 79)."""
     n = int(getattr(getattr(obj, 'fss_ao_bake', None), 'lo_poses', 0) or 0)
-    return n if n > 0 else int(getattr(scene.fss_ao_bake, 'lo_poses', 1))
+    return n if n > 0 else default_frames(obj, scene, mover)
 
 
 def lo_pose_count_shared(obj, scene):
@@ -1516,7 +1535,8 @@ def detect_occluders(context, objs):
             continue
         copies = sorted((u for u in baked if u.data is obj.data), key=lambda u: u.name)
         distance = item_distance(copies[0] if len(copies) > 1 else obj, scene)
-        plan.append((obj, 'swept' if pose_count(obj, scene) > 1 else 'now', distance))
+        mover = tools['moving'](obj) or tools['unknown'](obj)
+        plan.append((obj, 'swept' if pose_count(obj, scene, mover) > 1 else 'now', distance))
     tools['prepare'](plan)  # every object's scene rule in one call into the DLL
     for obj, which, distance in plan:
         rule_gap[obj.name] = {}
@@ -1536,6 +1556,8 @@ def refresh(context, relink=True, instances=None, blend_copies=None):
     scene = context.scene
     view_layer = context.view_layer
     depsgraph = context.evaluated_depsgraph_get()
+    if not scene.fss_ao_bake.defaults_rev and scene.library is None:  # decision 80: made with the defaults of now
+        scene.fss_ao_bake.defaults_rev = 1  # (a file opened with the old ones has them stored by the opening)
     folder = bake_folder()
     index = read_index(folder, use_cache=False) if folder else dict(masters={})
     masters = index.get('masters', {})
@@ -1597,7 +1619,9 @@ def refresh(context, relink=True, instances=None, blend_copies=None):
     for objs in users.values():
         d = item_distance(sorted(objs, key=lambda o: o.name)[0], scene)
         for o in objs:
-            plan[o.name] = ('swept' if pose_count(o, scene) > 1 else 'now', d)
+            # an object of the material channels alone that does not occlude has no motion (and no AO frames)
+            mover = o.name in mo['index'] and (moving(o) or unknown(o))
+            plan[o.name] = ('swept' if pose_count(o, scene, mover) > 1 else 'now', d)
     tools['prepare']([(o, *plan[o.name]) for o in baked])
     chosen = {}  # name: (mode, the scene rule's occluders, the occluders)
     vl_names = names_of(view_layer.objects)
@@ -1640,7 +1664,7 @@ def refresh(context, relink=True, instances=None, blend_copies=None):
         74: a shared mesh's copies the highest of theirs), spread over the animation of what moves and blocks light
         (the LO scene's movers) and of the object itself when it moves; at each pose's frame every object stands where
         it is then. None for one pose (n = 1, nothing moves)."""
-        n = lo_pose_count(obj, scene) if n is None else int(n)
+        n = lo_pose_count(obj, scene, mover) if n is None else int(n)
         if n <= 1:
             return None
         if not mover or obj.name in lo_mover_names:
@@ -1668,7 +1692,7 @@ def refresh(context, relink=True, instances=None, blend_copies=None):
         against = tools['against'](obj, known)
         if against:
             involved = ([obj] if moving(obj) else []) + [obj_of(n) for n in against if moving(obj_of(n))]
-            frames, pose_note, rng = motion_frames(obj, scene, involved, mo['frames'])
+            frames, pose_note, rng = motion_frames(obj, scene, involved, mo['frames'], pose_count(obj, scene, mover))
         elif unknown(obj) and mode != 'SELF':
             # the text is in the scene rule reference's locked digest: kept as recorded (no Animated tag since
             # light-occlusion journal decision 63)
@@ -1753,7 +1777,8 @@ def refresh(context, relink=True, instances=None, blend_copies=None):
                 if entry is not None:
                     baked_from = entry['instance'] if 'instance' in entry else shared_instance(me, objs, entry)[0].name
                 one = (rep, src, baked_from)
-            lo_n = max(lo_pose_count(o, scene) for o in objs)  # decision 74: every copy in the highest count
+            # decision 74: every copy in the highest count
+            lo_n = max(lo_pose_count(o, scene, moving(o) or unknown(o)) for o in objs)
             for o in ([one[0]] if one else objs):
                 m_o = moving(o) or unknown(o)
                 c_mode, c_occ, c_frames, c_note, c_posed, c_key, c_against, c_rng = surroundings(o, m_o, dist, rv)

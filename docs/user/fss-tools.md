@@ -13,7 +13,7 @@ FSS Blender Tools has two tabs in the 3D Viewport sidebar (`N`).
 - **Object LOD**, **Viewport LOD** and **LOD Settings**, their own page [lod.md](lod.md)
 - **UV Auto Seam**, closed at first: proposes UV seams (the full guide is on its own page, [uv.md](uv.md))
 - **UV Auto Packing**, closed at first: the UV marks and the packer per texture set, with the section **Visibility Scoring** inside
-- **Bake**, with its sub-panels **Masters**, **Selected Objects**, **Default Settings** and **Jobs Queue**: makes the masters (AO, curvature, LO and GI, the material channels, the normal) and writes them into the textures, its own page [bake.md](bake.md)
+- **Bake** (**Masters**, the selected objects and their layers, **Default Settings**, the **Jobs Queue** and the preview): makes the masters (AO, curvature, LO and GI, the material channels, the normal) and writes them into the textures, its own page [bake.md](bake.md)
 
 **FSS Tools**, its panels from top to bottom, all closed at first:
 

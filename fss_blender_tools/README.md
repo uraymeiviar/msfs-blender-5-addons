@@ -25,7 +25,7 @@ repository are in [../AGENTS.md](../AGENTS.md).
 | `uv_islands.py`, `uv_problems.py` | **UV Auto Packing** | The island list of the active object (each island as the packer forms it, its multiplier and density; a click selects its faces) and the problems of a texture set, one row each (shared meshes left out, users without a material, faces without UV area or without area) |
 | `uv_autoseam.py`, `uv_autoseam_core.py` | **UV Auto Seam** | Proposes UV seams on hard surface meshes keeping the current seams, normal splits, and distortion limits; Accept Proposed, Discard Proposed, Clear Current, Edit Mode selection, and report in Text Editor |
 | `visibility.py`, `visibility_core.py` | **UV Auto Packing > Visibility Scoring** | Probe-light visibility (UV decisions 124 to 130): included point, spot and area lights score each face by the brightness EEVEE shows (power, distance, cone, light threshold), shadows from cube maps rendered at each light, soft shadows from samples over the light's radius, the brightest of 2 to 10 animation steps; an island takes a weighted percentile of its faces, the most visible island is 1.0, every score is lifted by the Ambient (the floor Pack used to apply), and a darker touching island rises to its neighbour over the Step Limit (never lowered; UV decisions 133, 134); writes `<blend_name>.visibility`, Select Never Seen, Select Stale, report in Text Editor |
-| `ao_bake.py`, `ao_bake_panel.py`, `ao_bake_values.py`, `ao_bake_queue.py`, `ao_bake_store.py`, `ao_bake_core.py`, `ao_bake_runner.py`, `ao_bake_source.py`, `ao_bake_lo.py`, `ao_bake_lo_native.py`, `ao_bake_normal.py`, `ao_bake_normal_apply.py`, `ao_bake_apply.py`, `ao_bake_blend.py`, `ao_bake_paint.py`, `ao_bake_preview.py`, `ao_bake_preview_files.py`, `ao_bake_copy.py`, `ao_bake_jxl.py`, `ao_bake_native.py` | **Bake** with **Masters**, **Selected Objects** (a panel per layer), **Default Settings** and **Jobs Queue** | The masters of each mesh, stored in `<blend_name>.bake/`, in layers each with its own layout: AO, Curvature, LO and GI, Albedo, Roughness, Metal, Emissive and Normal; per layer Bake Master (from the geometry), To Master (from a source) and From Master (into the texture sets or the vertex colour), run as jobs of the jobs queue. Start with [Bake: Current Design](#bake-current-design); the older sections below give the details of the options, FSS OptiX and the JPEG XL masters |
+| `ao_bake.py`, `ao_bake_panel.py`, `ao_bake_values.py`, `ao_bake_queue.py`, `ao_bake_store.py`, `ao_bake_core.py`, `ao_bake_runner.py`, `ao_bake_source.py`, `ao_bake_lo.py`, `ao_bake_lo_native.py`, `ao_bake_normal.py`, `ao_bake_normal_apply.py`, `ao_bake_apply.py`, `ao_bake_blend.py`, `ao_bake_paint.py`, `ao_bake_preview.py`, `ao_bake_preview_files.py`, `ao_bake_copy.py`, `ao_bake_jxl.py`, `ao_bake_native.py` | **Bake**: **Masters**, the selected objects (a box per layer), **Default Settings**, the **Jobs Queue** and the preview | The masters of each mesh, stored in `<blend_name>.bake/`, in layers each with its own layout: AO, Curvature, LO and GI, Albedo, Roughness, Metal, Emissive and Normal; per layer Bake Master (from the geometry), To Master (from a source) and From Master (into the texture sets or the vertex colour), run as jobs of the jobs queue. Start with [Bake: Current Design](#bake-current-design); the older sections below give the details of the options, FSS OptiX and the JPEG XL masters |
 | `uv_heatmap.py` | **Heatmap** (tab FSS Tools) | Viewport heatmap: Distortion (conformal singular-value ratio), Density (relative to material median and object range), and Visibility (from `<blend_name>.visibility`), RizomUV-style diverging colours, legend, and evaluated Mirror/Array support |
 | `checks.py`, `name_check.py` | **Checks** (tab FSS Tools) | **Scan Names** (lists object and bone names that break FSS naming rules and renames them in batch; `@MERGE_` / `@NOMERGE_` allowed), **Fix Broken Bone Parents**, **Find Faces Without Area** (selects mesh objects, and their faces, with a world-space face area of at most 1e-6 cm^2) and **Find Faces Without UV Area** (selects mesh objects, and their faces, with a triangle without UV area inside an island with UV area, per texture set at its size: the needles that push islands out in packing), **Find Bent N-gons** (selects mesh objects, and their faces, with an n-gon of 5 or more corners whose split has a triangle more than 30 degrees off the face or without area: slivers that bake dark and shade wrong; auto-bake decision 104) and **Find Animations Not 0 to 100** (selects objects whose action or NLA strips break the project's frame rule, changes nothing) |
 
@@ -183,9 +183,9 @@ mesh objects.
 
 ## Bake: Current Design
 
-The entry point for an agent continuing the bake (0.198.0: the bake-panel redesign's hand-offs 1 to 7 merged). The
+The entry point for an agent continuing the bake (0.204.0: the bake-panel redesign's hand-offs merged, the panel as one panel). The
 decisions and their reasons are in the journals: [the bake-panel redesign](../docs/journal/20261209.bake-panel-redesign.md)
-(decisions 1 to 62; the panel, the queue, the sources, the Normal, a layout per layer), [the auto-bake
+(decisions 1 to 81; the panel, the queue, the sources, the Normal, a layout per layer, the defaults), [the auto-bake
 journal](../docs/journal/20261112.auto-bake-ao-curvature.md) (decisions 1 to 118: the master, Apply, the channels),
 the light-occlusion journal `20261128.light-occlusion-gi-bake.md` (LO and GI, the Preview, Blend) and the OptiX baker
 journal; read the latest session of each first. The artist's view is in [the artist guide](../docs/user/bake.md). The
@@ -201,7 +201,7 @@ its record `core.layout_record`, written through `own_layout_fields`), its image
 another's layout or needs its master. The layout settings are per layer, `<g>_master_layout`, `_fold_angle`,
 `_shape_cut`, `_split_seams`, `_density_mode`, `_density_px_cm`, `_density_factor` (Default Settings on the scene,
 per mesh with Default): Fold Unwrap (`AUTO`: islands across folds up to the angle, the shape cut, marked seams), Per
-Face, or Object UV; px/cm (81.92, LO 20.48) or x Texture (4, LO 1). The islands are placed by the FSS UV packer
+Face, or Object UV; px/cm (40.96, LO 20.48) or x Texture (4, LO 1). The islands are placed by the FSS UV packer
 (`uv_fill.place`, the rectangle objective, hand-off B), each owning its territory's pixels (`island_runs`). A layer
 whose layout settings differ from its record is Layout Changed (`store.layer_layout_changed`,
 `normal_layout_changed`) and kept until it is made again. Older folders (P-7a): a curvature or channel of the shared
@@ -232,6 +232,13 @@ value that differs across the selection: `values.differs`, set for all by `fss.b
 compares and copies its Scene as Occluders and Custom list with it (`values.LINKED`, Session 15 item 5). The Custom
 values (`<g>_value`, `albedo_alpha`) are the object's own, without Default.
 
+**The defaults** (decisions 79 and 80): Frames is one pair for the AO and the LO, `poses_static` (1) and `poses` (5, an
+object that moves; `store.default_frames`, the motion from the last Refresh, else `is_mover`). The other defaults are
+the maintainer's settings since 0.204.0. `ao_bake.keep_old_defaults` (at a file's opening, once per scene,
+`defaults_rev`) stores the defaults before it (`OLD_DEFAULTS`) in a file that already has masters, for what it does not
+store; `store.refresh` marks a new file's scene. The suites with recorded values run under the old ones
+(`test_ao_bake.old_defaults`).
+
 **Grades** (`store.refresh`, `regrade`): per master the AO's `grade` (`UP_TO_DATE`, `SURROUNDINGS`, `SHAPE`, `MESH`,
 `MISSING`) and `dn_grade`; `curv_grade` (its own layout: `MISSING`, `MESH`, `SHAPE`, `WIDTH`; `NEEDS_AO` only under
 the old rule, which the panel no longer names); `lo_grades` (`SETTINGS`, `FLATTEN`, `WHITE` besides the mesh's); `channel_grades`; `normal_grade`;
@@ -240,10 +247,15 @@ written from a source (`store.from_source`: its record's `baker` is `source`) is
 alone, never by a bake setting. The panel maps the grades to its states (`ao_bake_panel.layer_state`, `STATE_NAMES`);
 Masters counts them per layer, or with All each master under its worst (`state_counts`, `RANK`).
 
-**The panel** (`ao_bake_panel.py`, decision 2): `FSS_PT_ao_bake` (in `ao_bake.py`: why the bake is unavailable, the
-progress of a bake started outside the queue, the reports) holds Masters, Selected Objects with one panel per layer
-(`LAYER_PANELS`, tabs per `LAYERS`: Bake Master, To Master, From Master), Default Settings (General and
-`DEFAULT_PANELS`, Reset per `DEFAULT_KEYS`) and the Jobs Queue (`ao_bake_queue.FSS_PT_AOQueue`). Each tab's Enqueue
+**The panel** (`ao_bake_panel.py`, decisions 2 and 69 to 78): one panel, `FSS_PT_ao_bake` (in `ao_bake.py`: why the
+bake is unavailable, the progress of a bake started outside the queue, the reports), without sub-panels, because a
+sub-panel has an edge of its own above and below and its header cannot be indented. `draw_panel` draws its parts:
+`draw_masters`; `draw_selected`, with a box per layer (`draw_layer_box`, the state in its header; tabs per `LAYERS`:
+Bake Master, To Master, From Master); `draw_default_settings` (`draw_default_box`: General and a box per layer, Reset
+per `DEFAULT_KEYS`); `ao_bake_queue.draw_queue`; and `draw_preview`, one line for every layer. The arrows are drawn by
+`section` and `layer_box` (`fss.bake_fold`); which parts are open is `WorkSpace.fss_bake_folds`, the ids toggled from
+how they start. `Body` is the layout of an open part: its rows one step in, the arrows of the parts in it in line with
+the rows around them; the gap columns keep a fixed width through `alignment = 'LEFT'`. Each tab's Enqueue
 (`fss.bake_enqueue`) turns the tab into a job: `job_spec` gives its kind and the overrides of the scene's bake and
 apply ticks, `enqueue_problem` why it cannot. In Edit Mode the To Master of AO and the channels paints the object's
 value on the selected faces at once (`ao_bake_paint.paint`). The tabs' window-manager state is

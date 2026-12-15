@@ -163,7 +163,7 @@ def normal_set_steps(context, material, objects=None, settings=None, target=None
                      poll=None):
     """From Master of the normal into one texture set (apply_set_steps' kind 'normal'): a generator of (phase, done,
     total, name) steps; returns the report (report_lines' keys). objects: Selected Objects Only (their items), None:
-    All Objects Sharing the Material. target: a PreviewTarget (the Preview: object space, its rows, missing, written
+    All Objects Sharing the Material. target: a PreviewTarget (the Preview: in its own Space, its rows, missing, written
     and owner set); None: the set's NormalTarget. only: the item stems to copy (the Preview's stored copies)."""
     from . import ao_bake_normal as nm
     t0 = time.time()
@@ -177,7 +177,8 @@ def normal_set_steps(context, material, objects=None, settings=None, target=None
     s = scene.fss_ao_bake
     threads = int(s.threads) or None
     preview = target is not None and getattr(target, 'in_memory', False)
-    space = 'OBJECT' if preview else getattr(settings, 'normal_space', 'TANGENT')
+    # decision 81: the Preview's own Space
+    space = str(s.preview_normal_space) if preview else getattr(settings, 'normal_space', 'TANGENT')
     tgt = target if target is not None else NormalTarget(scene, material, settings, folder)
     pixels = preview_pixels(tgt) if preview else tgt.pixels
     H, W = pixels.shape[:2]

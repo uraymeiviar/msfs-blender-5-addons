@@ -1,16 +1,19 @@
 """Bake: the panel of the redesign (bake-panel redesign journal 20261209.bake-panel-redesign.md, hand-off 3a: decisions
 2 to 7, 14 to 30, 38, 39, 52), in place of the five boxes and the Run subpanel (decision 2):
 
+- One panel, its parts drawn by draw_panel (decision 73); each part's arrow is ours (FSS_OT_BakeFold, the folds kept
+  in the workspace), its rows one step further in than its title (decisions 69 to 72, Body).
 - Masters (closed): Refresh in its header, the Layer filter, one row per state with its count as a button that
   selects those objects, the line asking to save an unsaved file (decisions 3, 28).
-- Selected Objects (open): `[<] 2/43 [name] [>]`, the shared mesh's copies, the motion, the Master UV Layout with the
-  master's size and density, one row per layer with its state (decisions 4, 28, 30, 38); one panel per layer
-  (closed, decision 5) with its tabs Bake Master, To Master, From Master as the layer has them (decisions 10, 14, 24,
-  27), its rows, Advanced (closed), Add Job and Preview (decision 22). A value that differs across the selected
-  objects has a red label and a button that sets the shown object's value on all of them (decision 7).
-- Default Settings (closed): General, then the same layer panels without the Default item, each with Reset
-  (decisions 16, 39).
-- Jobs Queue (open): ao_bake_queue's panel (decision 29).
+- The selected objects: `[<] 2/43 [>] [name]`, the shared mesh's copies, the motion (decisions 4, 28, 66, 71); one box
+  per layer (closed, decisions 5, 69), its state in its header (decision 64), with its tabs Bake Master, To Master,
+  From Master as the layer has them (decisions 10, 14, 24, 27), its rows, Advanced (closed), its Master Layout
+  (decision 62) and Add Job. A value that differs across the selected objects has a red label and a button that sets
+  the shown object's value on all of them (decision 7).
+- Default Settings (closed): General, then the same layer boxes without the Default item, each with Reset
+  (decisions 16, 39); the two Frames (decision 79).
+- Jobs Queue: ao_bake_queue.draw_queue (decisions 29, 75 to 78).
+- The preview: one line for every layer (decisions 22, 74, 81).
 
 The panels draw without writing (AGENTS.md): the values are stored by Blender's own property buttons and the
 operators.
@@ -29,8 +32,6 @@ from . import ao_bake_queue as queue
 from . import ao_bake_store as store
 from . import ao_bake_values as values
 
-CATEGORY = 'FSS MSFS Tools'
-PARENT = 'FSS_PT_ao_bake'
 
 # (key, title, its group in the store, its tabs) in the order of decision 5's drawing
 LAYERS = (('ALBEDO', 'Albedo', 'albedo', ('TO', 'FROM')),
@@ -50,9 +51,6 @@ TO_GROUPS = {'AO': ('ao',), 'CURV': ('curv',), 'ALBEDO': ('albedo',), 'ROUGH': (
              'EMIS': ('emis',), 'NORMAL': ('normal',)}  # hand-off 3b: To Master's layers of a panel (LO and GI: as ticked)
 CHANNELS = ('ALBEDO', 'ROUGH', 'METAL', 'EMIS')
 FETCH_OF = {'AO': 'ORM', 'ROUGH': 'ORM', 'METAL': 'ORM', 'ALBEDO': 'ALBEDO', 'EMIS': 'EMIS'}  # decision 93's Fetch
-PREVIEW_OF = {'AO': 'AO', 'LO': 'LO', 'CURV': 'CURV', 'ALBEDO': 'ALBEDO', 'ROUGH': 'ROUGH', 'METAL': 'METAL',
-              'EMIS': 'EMIS', 'NORMAL': 'NORMAL'}
-PREVIEW_CHOICES = {'AO': ('AO', 'AO_LO_MIX', 'AO_BASE_LOM'), 'LO': ('LO', 'GI', 'ALBEDO_GI')}
 
 # the masters' states (decision 28): their names, and their rank for a Layer filter of All (the worst counts)
 # (hand-off 8: no Needs an AO Master: under decision 62 no layer needs another's master; the store's NEEDS_AO grade
@@ -386,29 +384,100 @@ def resolved(context, key, shown):
     return values.resolve(context.scene, key, shown)
 
 
-INDENT_PANEL = 1.2  # UI units: a panel's content starts at its header's title, right of the header's arrow
-INDENT_SECTION = 0.8  # a section's content, at the section's title
+# decision 70, in UI units: a part's arrow starts where the rows around it start, its title where its own rows start
+ARROW_WIDTH = 0.8  # the arrow's button (Blender fades the icon of a narrower one)
+ARROW_EDGE = 0.15  # the empty edge left of the arrow in that button
+INDENT_ROWS = ARROW_WIDTH + 0.45  # a part's rows: the arrow's button and the edge before a button's text
 
 
-def indent(layout, units=INDENT_PANEL):
+class Body:
+    """The layout of an open part: rows drawn into it go at the part's title; the headers of the parts in it a little
+    further left (`part`), so their arrows line up with the rows."""
+
+    def __init__(self, col):
+        self._col, self._rows = col, None
+
+    def __getattr__(self, name):
+        if self._rows is None:
+            self._rows = indent(self._col, INDENT_ROWS)
+        return getattr(self._rows, name)
+
+    def part(self):
+        self._rows = None  # rows after it start a new group below it
+        return indent(self._col, INDENT_ROWS - ARROW_EDGE)
+
+
+def indent(layout, units):
     """Decision 65: a header's content right of the header (Blender draws the headers of every nesting level, and
     their content, at the same left edge)."""
-    row = layout.row()
+    row = layout.row(align=True)
     gap = row.row()
+    gap.alignment = 'LEFT'  # a fixed width: Blender widens any other gap when the row beside it is short
     gap.ui_units_x = units
     gap.label(text='')
     return row.column()
 
 
-def section(layout, idname, title, default_closed=True):
+def section(layout, idname, title, default_closed=True, line=False):
     """A collapsible part: its body, one level further in (decision 65), or None while closed (nothing in it is
-    drawn). Decision 68: its header and its body in one box, so each level is darker as a whole. Blender's layout
-    panel gives the header and keeps the open state; its own body stays empty, since its darker background leaves the
-    header in the lighter colour around it."""
-    box = layout.box().column(align=True)
-    header, body = box.panel(idname, default_closed=default_closed)
-    header.label(text=title)
-    return None if body is None else indent(box, INDENT_SECTION)
+    drawn); line: a horizontal line above it."""
+    col = layout.part() if isinstance(layout, Body) else layout.column()
+    if line:
+        col.separator(type='LINE')
+    header, body = _foldable(col, idname, title, default_closed)
+    header.alignment = 'EXPAND'
+    header.label(text='')  # fills the row: Blender would widen the gap left of a header that does not
+    return body
+
+
+def layer_box(layout, idname, title, default_closed=True):
+    """Decision 69: a layer (or General) in one box, its header and what it holds: the header's right end (the state,
+    Reset) and the body as section's. The parts in it have no box."""
+    return _foldable(layout.box().column(), idname, title, default_closed)
+
+
+def fold_open(idname, default_closed):
+    """Whether a foldable part is open: closed or open by default, the other way round while its name is in the
+    workspace's list (decision 70)."""
+    ws = bpy.context.workspace
+    return (ws is not None and idname in ws.fss_bake_folds.split()) == default_closed
+
+
+def root_part(layout, idname, title, default_closed=True):
+    """Decision 72: Masters and Default Settings: their headers at the Bake panel's left edge (Blender
+    moves a sub-panel's own header in), what they hold one step in."""
+    return _foldable(layout.column(), idname, title, default_closed)
+
+
+def _foldable(col, idname, title, default_closed):
+    """A header (its arrow and title fold the part) and the body under it. Decision 70: drawn here, since Blender's
+    layout panel leaves an empty strip before its arrow, and colours only the body (decision 68)."""
+    opened = fold_open(idname, default_closed)
+    header = col.row(align=True)
+    left = header.row(align=True)
+    left.alignment = 'LEFT'
+    arrow = left.row(align=True)
+    arrow.alignment = 'LEFT'
+    arrow.scale_x = ARROW_WIDTH
+    arrow.operator('fss.bake_fold', text='', icon='DOWNARROW_HLT' if opened else 'RIGHTARROW',
+                   emboss=False).idname = idname
+    left.operator('fss.bake_fold', text=title, emboss=False).idname = idname
+    right = header.row(align=True)
+    right.alignment = 'RIGHT'
+    return right, Body(col) if opened else None
+
+
+class FSS_OT_BakeFold(bpy.types.Operator):
+    """Open or close this part of the panel"""
+    bl_idname = 'fss.bake_fold'
+    bl_label = 'Open or Close'
+    bl_options = {'INTERNAL'}
+    idname: bpy.props.StringProperty()
+
+    def execute(self, context):
+        ws = context.workspace
+        ws.fss_bake_folds = ' '.join(sorted(set(ws.fss_bake_folds.split()) ^ {self.idname}))
+        return {'FINISHED'}
 
 
 def lines(layout, text, icon='INFO'):
@@ -818,100 +887,83 @@ class FSS_OT_BakePreviewLayer(bpy.types.Operator):
 # Masters (decisions 3, 28)
 # ---------------------------------------------------------------------------------------------------------------------
 
-class FSS_PT_BakeMasters(bpy.types.Panel):
-    bl_idname = 'FSS_PT_bake_masters'
-    bl_label = 'Masters'
-    bl_space_type = 'VIEW_3D'
-    bl_region_type = 'UI'
-    bl_category = CATEGORY
-    bl_parent_id = PARENT
-    bl_options = {'DEFAULT_CLOSED'}
-    bl_order = 0
-
-    def draw_header_preset(self, context):
-        self.layout.operator('fss.ao_bake_refresh', text='Refresh', icon='FILE_REFRESH')
-
-    def draw(self, context):
-        layout = indent(self.layout)
-        st = context.window_manager.fss_bake_panel
-        if not bpy.data.filepath:
-            layout.label(text='Save the file once: the masters are kept beside it', icon='ERROR')
-        problem = store.index_problems.get(store.bake_folder()) if bpy.data.filepath else None
-        if problem:
-            layout.label(text=problem, icon='ERROR')
-        if store._state['refreshed'] is None:
-            layout.label(text='Refresh to see the masters', icon='INFO')
-            return
-        layout.prop(st, 'masters_layer')
-        counts = state_counts(st.masters_layer)
-        col = layout.column(align=True)
-        for state in STATE_ORDER:
-            stems = counts.get(state)
-            if not stems and state not in ('UP_TO_DATE', 'MISSING'):
-                continue
-            row = col.row(align=True)
-            row.label(text=STATE_NAMES[state])
-            op = row.operator('fss.bake_select_state', text=str(len(stems or ())))
-            op.layer, op.state = st.masters_layer, state
-        n_ex = len(store._state.get('excluded') or {})
+def draw_masters(layout, context):
+    header, layout = root_part(layout, 'fss_bake_masters', 'Masters')
+    header.operator('fss.ao_bake_refresh', text='Refresh', icon='FILE_REFRESH')
+    if layout is None:
+        return
+    st = context.window_manager.fss_bake_panel
+    if not bpy.data.filepath:
+        layout.label(text='Save the file once: the masters are kept beside it', icon='ERROR')
+    problem = store.index_problems.get(store.bake_folder()) if bpy.data.filepath else None
+    if problem:
+        layout.label(text=problem, icon='ERROR')
+    if store._state['refreshed'] is None:
+        layout.label(text='Refresh to see the masters', icon='INFO')
+        return
+    layout.prop(st, 'masters_layer')
+    counts = state_counts(st.masters_layer)
+    col = layout.column(align=True)
+    for state in STATE_ORDER:
+        stems = counts.get(state)
+        if not stems and state not in ('UP_TO_DATE', 'MISSING'):
+            continue
         row = col.row(align=True)
-        row.label(text=STATE_NAMES['EXCLUDED'])
-        op = row.operator('fss.bake_select_state', text=str(n_ex))
-        op.layer, op.state = st.masters_layer, 'EXCLUDED'
+        row.label(text=STATE_NAMES[state])
+        op = row.operator('fss.bake_select_state', text=str(len(stems or ())))
+        op.layer, op.state = st.masters_layer, state
+    n_ex = len(store._state.get('excluded') or {})
+    row = col.row(align=True)
+    row.label(text=STATE_NAMES['EXCLUDED'])
+    op = row.operator('fss.bake_select_state', text=str(n_ex))
+    op.layer, op.state = st.masters_layer, 'EXCLUDED'
 
 
 # ---------------------------------------------------------------------------------------------------------------------
 # Selected Objects (decisions 4, 28, 30, 38)
 # ---------------------------------------------------------------------------------------------------------------------
 
-class FSS_PT_BakeSelected(bpy.types.Panel):
-    bl_idname = 'FSS_PT_bake_selected'
-    bl_label = 'Selected Objects'
-    bl_space_type = 'VIEW_3D'
-    bl_region_type = 'UI'
-    bl_category = CATEGORY
-    bl_parent_id = PARENT
-    bl_order = 1
-
-    def draw(self, context):
-        layout = indent(self.layout)
-        sel = selected_meshes(context)
-        obj = shown_object(context, sel)
-        if obj is None:
-            layout.label(text='Select the objects to bake', icon='INFO')
-            return
-        names = [o.name for o in sel]
-        row = layout.row(align=True)  # decisions 28, 66: [<] 2/43 [>] [name]
-        step = row.row(align=True)
-        step.alignment = 'LEFT'
-        step.operator('fss.ao_object_step', text='', icon='TRIA_LEFT').step = -1
-        step.label(text=f'{names.index(obj.name) + 1}/{len(sel)}')
-        step.operator('fss.ao_object_step', text='', icon='TRIA_RIGHT').step = 1
-        op = row.operator('fss.bake_select_object', text=obj.name, icon='OBJECT_DATA')
-        op.name, op.copies = obj.name, False
-        item = item_of(obj)
-        copies = copies_of(context, obj)
+def draw_selected(layout, context):
+    """Decision 71: always shown, its rows at the Bake panel's own level."""
+    sel = selected_meshes(context)
+    obj = shown_object(context, sel)
+    if obj is None:
+        layout.label(text='Select the objects to bake', icon='INFO')
+        return
+    names = [o.name for o in sel]
+    row = layout.row(align=True)  # decisions 28, 66: [<] 2/43 [>] [name]
+    step = row.row(align=True)
+    step.alignment = 'LEFT'
+    step.operator('fss.ao_object_step', text='', icon='TRIA_LEFT').step = -1
+    step.label(text=f'{names.index(obj.name) + 1}/{len(sel)}')
+    step.operator('fss.ao_object_step', text='', icon='TRIA_RIGHT').step = 1
+    op = row.operator('fss.bake_select_object', text=obj.name, icon='OBJECT_DATA')
+    op.name, op.copies = obj.name, False
+    item = item_of(obj)
+    copies = copies_of(context, obj)
+    row = layout.row(align=True)
+    if len(copies) > 1:
+        op = row.operator('fss.bake_select_object', text=f'{len(copies)} Copies', icon='LINKED')
+        op.name, op.copies = obj.name, True
+    what, second = motion_text(obj, item)
+    row.label(text=what, icon='ANIM' if what not in ('Static', 'Refresh to see the motion') else 'NONE')
+    if second:
+        layout.label(text=second, icon='BLANK1')
+    if layout_prefix('AO') is None:  # decision 62: each layer's own, in its panel
+        value_row(layout, 'master_layout', obj, sel, 'Master UV Layout')  # decisions 30, 48: the mesh's
+    text, ratio = master_size(item) if layout_prefix('AO') is None else ('', None)
+    if text:
         row = layout.row(align=True)
-        if len(copies) > 1:
-            op = row.operator('fss.bake_select_object', text=f'{len(copies)} Copies', icon='LINKED')
-            op.name, op.copies = obj.name, True
-        what, second = motion_text(obj, item)
-        row.label(text=what, icon='ANIM' if what not in ('Static', 'Refresh to see the motion') else 'NONE')
-        if second:
-            layout.label(text=second, icon='BLANK1')
-        if layout_prefix('AO') is None:  # decision 62: each layer's own, in its panel
-            value_row(layout, 'master_layout', obj, sel, 'Master UV Layout')  # decisions 30, 48: the mesh's
-        text, ratio = master_size(item) if layout_prefix('AO') is None else ('', None)
-        if text:
-            row = layout.row(align=True)
-            row.label(text=text, icon='BLANK1')
-            if ratio is not None:  # decision 38: red below 1 x the texture's density
-                sub = row.row(align=True)
-                sub.alert = ratio < 1.0
-                sub.label(text=f'{ratio:.2f} x texture')
-        body = section(layout, 'fss_bake_sel_layout', 'Master Layout') if layout_prefix('AO') is None else None
-        if body is not None:
-            draw_layout_values(body, context, obj, sel)
+        row.label(text=text, icon='BLANK1')
+        if ratio is not None:  # decision 38: red below 1 x the texture's density
+            sub = row.row(align=True)
+            sub.alert = ratio < 1.0
+            sub.label(text=f'{ratio:.2f} x texture')
+    body = section(layout, 'fss_bake_sel_layout', 'Master Layout') if layout_prefix('AO') is None else None
+    if body is not None:
+        draw_layout_values(body, context, obj, sel)
+    for key, _title, _g, _t in LAYERS:
+        draw_layer_box(layout, context, key)
 
 
 def draw_layout_values(layout, context, obj, sel, prefix=''):
@@ -932,25 +984,16 @@ def draw_layout_values(layout, context, obj, sel, prefix=''):
         value_row(layout, f'{prefix}density_factor', obj, sel, 'x Texture')
 
 
-class _LayerPanel:
-    bl_space_type = 'VIEW_3D'
-    bl_region_type = 'UI'
-    bl_category = CATEGORY
-    bl_parent_id = 'FSS_PT_bake_selected'
-    bl_options = {'DEFAULT_CLOSED'}
-    layer = ''
-
-    @classmethod
-    def poll(cls, context):
-        return shown_object(context) is not None
-
-    def draw_header_preset(self, context):
-        obj = shown_object(context)
-        text, icon = state_line(obj, item_of(obj), self.layer)
-        self.layout.label(text=text, icon=icon)
-
-    def draw(self, context):
-        draw_layer(indent(self.layout), context, self.layer)
+def draw_layer_box(layout, context, layer):
+    """Decision 69: a layer of the shown object: its box, closed at first, the state in its header."""
+    obj = shown_object(context)
+    if obj is None:
+        return
+    header, body = layer_box(layout, f'fss_bake_layer_{layer}', LAYER[layer]['title'])
+    text, icon = state_line(obj, item_of(obj), layer)
+    header.label(text=text, icon=icon)
+    if body is not None:
+        draw_layer(body, context, layer)
 
 
 def draw_layer(layout, context, layer):
@@ -998,7 +1041,6 @@ def draw_layer(layout, context, layer):
     if tab != 'FROM' and layer != 'NORMAL' and context.mode != 'EDIT_MESH':  # decision 62: the layer's own layout
         draw_layer_layout(layout, context, obj, sel, item, layer)
     draw_add_job(layout, context, layer, tab)
-    draw_preview(layout, context, layer)
 
 
 def frames_baked(obj, scene):
@@ -1432,7 +1474,7 @@ def draw_add_job(layout, context, layer, tab):
     """Decision 22: Replace Master or Blend with Master and Blend's method (Bake Master and To Master), Enqueue
     naming the layer, the tab, the objects (in Edit Mode the faces) and the blend, greyed with its reason."""
     s = context.scene.fss_ao_bake
-    body = section(layout, f'fss_bake_{layer}_add_job', 'Add Job', default_closed=False)
+    body = section(layout, f'fss_bake_{layer}_add_job', 'Add Job', default_closed=False, line=True)
     if body is None:
         return
     methods = _blend_methods(layer, tab)
@@ -1462,49 +1504,53 @@ def draw_add_job(layout, context, layer, tab):
         body.label(text=why, icon='INFO')
 
 
-def draw_preview(layout, context, layer):
-    """Decision 22: Selected, All, Off, pressed while this layer is shown; the layer's own display values."""
+def draw_preview(layout, context):
+    """Decision 74: one line for every layer, under the Jobs Queue: the layer shown, and Selected, All, Off (decision
+    22, pressed as the preview is). Under it only the layer's own display values (LO, GI and the combinations) and
+    the preview's notes."""
     s = context.scene.fss_ao_bake
-    body = section(layout, f'fss_bake_{layer}_preview', 'Preview')
-    if body is None:
-        return
-    choices = PREVIEW_CHOICES.get(layer, (PREVIEW_OF[layer],))
-    have = preview.available_layers()
-    current = s.preview_layer if have else None  # without masters the stored choice matches no item
-    key = current if current in choices else choices[0]
-    if len(choices) > 1:
-        row = body.row(align=True)
-        for c in choices:
-            sub = row.row(align=True)
-            sub.enabled = c in have
-            op = sub.operator('fss.bake_preview_layer', text=preview.NAMES[c], depress=c == key)
-            op.layer, op.mode = c, 'SELECTED'
-    on = bool(preview._state['on']) and preview._state['layer'] in choices
+    key = preview.current_layer(s)  # None without masters
+    on = bool(preview._state['on'])
     sel = preview._state['need'] is not None
-    row = body.row(align=True)
-    row.enabled = key in have or on
-    for mode, text, icon, pressed in (('SELECTED', 'Selected', 'SHADING_TEXTURE', on and sel),
-                                      ('ALL', 'All', 'SHADING_RENDERED', on and not sel),
-                                      ('OFF', 'Off', 'HIDE_ON', not on)):
-        op = row.operator('fss.bake_preview_layer', text=text, icon=icon, depress=pressed)
-        op.layer, op.mode = key, mode
-    if key not in have:
-        body.label(text=f'No {preview.NAMES[key]} master in the last Refresh', icon='INFO')
+    col = layout.box().column()
+    line = col.split(factor=0.55)
+    pick = line.row(align=True)
+    name = pick.row()
+    name.alignment = 'LEFT'
+    name.label(text='Layer')
+    name.label(text='', icon='HIDE_OFF')  # the eye: this line is the preview
+    if key is not None and preview.stored_layer(s) == key:
+        pick.prop(s, 'preview_layer', text='')
+    else:  # no masters, or none of the stored choice: the first layer that has one
+        menu = pick.row()
+        menu.enabled = key is not None
+        menu.prop_menu_enum(s, 'preview_layer', text=preview.NAMES[key] if key is not None else 'No Masters')
+    row = line.row(align=True)
+    for mode, text, pressed in (('SELECTED', 'Selected', on and sel), ('ALL', 'All', on and not sel),
+                                ('OFF', 'Off', not on)):
+        sub = row.row(align=True)
+        sub.enabled = key is not None or on
+        op = sub.operator('fss.bake_preview_layer', text=text, depress=pressed)
+        op.layer, op.mode = key or '', mode
     if key == 'ALBEDO_GI':
-        body.prop(s, 'preview_gi_strength')
+        col.prop(s, 'preview_gi_strength')
+    if key == 'NORMAL':  # decision 81
+        row = col.split(factor=0.55)
+        row.label(text='Space')
+        row.row(align=True).prop(s, 'preview_normal_space', expand=True)
     if key in preview.M_LAYERS:
-        col = body.column(align=True)
+        values_col = col.column(align=True)
         for prop in ('preview_lo_level', 'preview_lo_contrast', 'preview_lo_pivot'):
-            col.prop(s, prop)
+            values_col.prop(s, prop)
         if key in preview.LO_BASE_LAYERS:
-            col.prop(s, 'preview_lo_base')
+            values_col.prop(s, 'preview_lo_base')
     if key in preview.OCCLUSION_LAYERS:
-        row = body.row(align=True)
+        row = col.row(align=True)
         row.prop(s, 'preview_lo_albedo')
         row.prop(s, 'preview_lo_full')
-    if on and preview._state['notes']:
-        for line in preview._state['notes'][:3]:
-            body.label(text=line, icon='BLANK1')
+    if on:
+        for note in preview._state['notes'][:3]:
+            col.label(text=note, icon='BLANK1')
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1512,14 +1558,14 @@ def draw_preview(layout, context, layer):
 # ---------------------------------------------------------------------------------------------------------------------
 
 DEFAULT_KEYS = {
-    'GENERAL': ['baker', 'device', 'threads', 'run_mode', 'master_layout', 'preview_resolution', 'preview_depth',
-                'fold_angle', 'shape_cut', 'split_seams', 'density_mode', 'density_px_cm', 'density_factor',
-                'apply_write'],
-    'AO': ['poses', 'pose_combine', 'shared_combine', 'occluders', 'distance', 'auto_distance',
+    'GENERAL': ['baker', 'device', 'threads', 'run_mode', 'poses_static', 'poses', 'master_layout',
+                'preview_resolution', 'preview_depth', 'fold_angle', 'shape_cut', 'split_seams', 'density_mode',
+                'density_px_cm', 'density_factor', 'apply_write'],
+    'AO': ['pose_combine', 'shared_combine', 'occluders', 'distance', 'auto_distance',
            'auto_distance_factor', 'falloff', 'falloff_steps', 'falloff_curve', 'sample_quality', 'samples',
            'optix_samples', 'denoise', 'dn_method', 'dn_strength', 'dn_radius', 'dn_levels', 'dn_detail',
            'dn_normal', 'dn_curv_mode', 'dn_curv_threshold', 'dn_noise', 'ao_source', 'ao_comp'],
-    'LO': ['lo_poses', 'lo_flatten', 'lo_bounce', 'lo_grey', 'lo_loss_scale', 'lo_passthrough',
+    'LO': ['lo_flatten', 'lo_bounce', 'lo_grey', 'lo_loss_scale', 'lo_passthrough',
            'lo_passthrough_amount', 'lo_bounces', 'lo_samples', 'lo_density', 'lo_source', 'gi_source', 'lo_comp'],
     'CURV': ['curv_width', 'curv_source', 'curv_comp'],
     'ALBEDO': ['vc_albedo', 'cv_albedo', 'tex_albedo', 'vc_attribute', 'channel_samples'],
@@ -1539,81 +1585,66 @@ DEFAULT_KEYS['GENERAL'] = [k for k in DEFAULT_KEYS['GENERAL'] if k not in LAYOUT
 DEFAULT_KEYS['LO'] = [k for k in DEFAULT_KEYS['LO'] if k != 'lo_density']
 
 
-class FSS_PT_BakeDefaults(bpy.types.Panel):
-    bl_idname = 'FSS_PT_bake_defaults'
-    bl_label = 'Default Settings'
-    bl_space_type = 'VIEW_3D'
-    bl_region_type = 'UI'
-    bl_category = CATEGORY
-    bl_parent_id = PARENT
-    bl_options = {'DEFAULT_CLOSED'}
-    bl_order = 2
-
-    def draw(self, context):
-        indent(self.layout).label(text='Every object at Default uses these values', icon='INFO')
+def draw_default_settings(layout, context):
+    _header, layout = root_part(layout, 'fss_bake_defaults', 'Default Settings')
+    if layout is None:
+        return
+    layout.label(text='Every object at Default uses these values', icon='INFO')
+    for key in ('GENERAL', *LAYER):
+        draw_default_box(layout, context, key)
 
 
-class FSS_PT_BakeDefaultsGeneral(bpy.types.Panel):
-    bl_idname = 'FSS_PT_bake_defaults_general'
-    bl_label = 'General'
-    bl_space_type = 'VIEW_3D'
-    bl_region_type = 'UI'
-    bl_category = CATEGORY
-    bl_parent_id = 'FSS_PT_bake_defaults'
-    bl_order = 0
+def draw_default_box(layout, context, layer):
+    """Decision 69: a layer's default settings in its box, Reset in the header; GENERAL first, open."""
+    general = layer == 'GENERAL'
+    header, body = layer_box(layout, f'fss_bake_defaults_layer_{layer}', 'General' if general
+                             else LAYER[layer]['title'], default_closed=not general)
+    header.operator('fss.bake_defaults_reset', text='Reset All' if general else 'Reset',
+                    icon='LOOP_BACK').layer = 'ALL' if general else layer
+    if body is None:
+        return
+    if general:
+        draw_general(body, context)
+    else:
+        draw_defaults(body, context, layer)
 
-    def draw_header_preset(self, context):
-        self.layout.operator('fss.bake_defaults_reset', text='Reset All', icon='LOOP_BACK').layer = 'ALL'
 
-    def draw(self, context):
-        s = context.scene.fss_ao_bake
-        layout = indent(self.layout)
+def draw_general(layout, context):
+    s = context.scene.fss_ao_bake
+    row = layout.row(align=True)
+    row.label(text='Baker')
+    row.prop(s, 'baker', expand=True)
+    if s.baker != 'CYCLES':
+        have, why = native.available()
+        if not have:
+            lines(layout, f'{why}: Cycles bakes')
+    if s.baker != 'OPTIX':
         row = layout.row(align=True)
-        row.label(text='Baker')
-        row.prop(s, 'baker', expand=True)
-        if s.baker != 'CYCLES':
-            have, why = native.available()
-            if not have:
-                lines(layout, f'{why}: Cycles bakes')
-        if s.baker != 'OPTIX':
-            row = layout.row(align=True)
-            row.label(text='Device')
-            row.prop(s, 'device', expand=True)
-        layout.prop(s, 'threads')
-        row = layout.row(align=True)
-        row.label(text='Run In')
-        row.prop(s, 'run_mode', expand=True)
-        if layout_prefix('AO') is None:  # decision 62: each layer's own, in its panel
-            layout.prop(s, 'master_layout')
-        row = layout.row(align=True)
-        row.prop(s, 'preview_resolution', text='Preview')
-        row.prop(s, 'preview_depth', text='')
-        layout.prop(s, 'apply_write', text='Write')  # decision 60: From Master's default
-        adv = section(layout, 'fss_bake_defaults_general_adv', 'Advanced') if layout_prefix('AO') is None else None
-        if adv is not None:
-            if s.master_layout != 'OBJECT_UV':
-                adv.prop(s, 'fold_angle')
-                if s.master_layout == 'AUTO':
-                    adv.prop(s, 'shape_cut')
-                    adv.prop(s, 'split_seams')
-                row = adv.row(align=True)
-                row.prop(s, 'density_mode', text='Master Density')
-                row.prop(s, 'density_px_cm' if s.density_mode == 'PX_CM' else 'density_factor', text='')
-
-
-class _DefaultsLayerPanel:
-    bl_space_type = 'VIEW_3D'
-    bl_region_type = 'UI'
-    bl_category = CATEGORY
-    bl_parent_id = 'FSS_PT_bake_defaults'
-    bl_options = {'DEFAULT_CLOSED'}
-    layer = ''
-
-    def draw_header_preset(self, context):
-        self.layout.operator('fss.bake_defaults_reset', text='Reset', icon='LOOP_BACK').layer = self.layer
-
-    def draw(self, context):
-        draw_defaults(indent(self.layout), context, self.layer)
+        row.label(text='Device')
+        row.prop(s, 'device', expand=True)
+    layout.prop(s, 'threads')
+    row = layout.row(align=True)
+    row.label(text='Run In')
+    row.prop(s, 'run_mode', expand=True)
+    col = layout.column(align=True)  # decision 79
+    col.prop(s, 'poses_static')
+    col.prop(s, 'poses')
+    if layout_prefix('AO') is None:  # decision 62: each layer's own, in its panel
+        layout.prop(s, 'master_layout')
+    row = layout.row(align=True)
+    row.prop(s, 'preview_resolution', text='Preview')
+    row.prop(s, 'preview_depth', text='')
+    layout.prop(s, 'apply_write', text='Write')  # decision 60: From Master's default
+    adv = section(layout, 'fss_bake_defaults_general_adv', 'Advanced') if layout_prefix('AO') is None else None
+    if adv is not None:
+        if s.master_layout != 'OBJECT_UV':
+            adv.prop(s, 'fold_angle')
+            if s.master_layout == 'AUTO':
+                adv.prop(s, 'shape_cut')
+                adv.prop(s, 'split_seams')
+            row = adv.row(align=True)
+            row.prop(s, 'density_mode', text='Master Density')
+            row.prop(s, 'density_px_cm' if s.density_mode == 'PX_CM' else 'density_factor', text='')
 
 
 def draw_defaults(layout, context, layer):
@@ -1623,8 +1654,7 @@ def draw_defaults(layout, context, layer):
     if layer != 'NORMAL':
         draw_default_layout(layout, s, layer)
     if layer == 'AO':
-        layout.prop(s, 'poses')
-        if s.poses > 1:
+        if max(s.poses, s.poses_static) > 1:
             layout.prop(s, 'pose_combine')
         layout.prop(s, 'shared_combine', text='Shared Mesh Blending')
         layout.prop(s, 'occluders', text='Occluders')
@@ -1671,7 +1701,6 @@ def draw_defaults(layout, context, layer):
                 cell.prop(s, 'dn_curv_threshold')
                 adv.prop(s, 'dn_noise')
     elif layer == 'LO':
-        layout.prop(s, 'lo_poses')
         layout.prop(s, 'lo_flatten')
         draw_default_source(layout, s, 'lo')  # hand-off 3b
         draw_default_source(layout, s, 'gi')
@@ -1739,29 +1768,32 @@ def draw_default_source(layout, s, g):
         layout.prop(s, f'{g}_comp')
 
 
-def _make(base, idname, label, parent, layer, order):
-    return type(idname, (base, bpy.types.Panel), dict(bl_idname=idname, bl_label=label, bl_parent_id=parent,
-                                                     layer=layer, bl_order=order))
+def draw_panel(layout, context):
+    """Decision 73: every part in the Bake panel's own layout, spaced as Blender spaces rows (a sub-panel, even without
+    a header, has an edge of its own above and below)."""
+    draw_masters(layout, context)
+    draw_selected(layout, context)
+    layout.separator(type='LINE')
+    draw_default_settings(layout, context)
+    queue.draw_queue(layout, context)
+    draw_preview(layout, context)
 
 
-LAYER_PANELS = tuple(_make(_LayerPanel, f'FSS_PT_bake_sel_{k.lower()}', t, 'FSS_PT_bake_selected', k, i)
-                     for i, (k, t, _g, _tabs) in enumerate(LAYERS))
-DEFAULT_PANELS = tuple(_make(_DefaultsLayerPanel, f'FSS_PT_bake_defaults_{k.lower()}', t, 'FSS_PT_bake_defaults', k,
-                             i + 1) for i, (k, t, _g, _tabs) in enumerate(LAYERS))
-
-CLASSES = ((FSS_BakePanelState, FSS_OT_BakeSelectState, FSS_OT_BakeSelectObject, FSS_OT_BakeDefaultsReset,
-            FSS_OT_BakeOccluderRow, FSS_UL_BakeOccluders, FSS_OT_BakeEnqueue, FSS_OT_BakePreviewLayer,
-            FSS_PT_BakeMasters, FSS_PT_BakeSelected) + LAYER_PANELS
-           + (FSS_PT_BakeDefaults, FSS_PT_BakeDefaultsGeneral) + DEFAULT_PANELS)
+CLASSES = (FSS_OT_BakeFold, FSS_BakePanelState, FSS_OT_BakeSelectState, FSS_OT_BakeSelectObject,
+            FSS_OT_BakeDefaultsReset, FSS_OT_BakeOccluderRow, FSS_UL_BakeOccluders, FSS_OT_BakeEnqueue,
+            FSS_OT_BakePreviewLayer)
 
 
 def register():
     for cls in CLASSES:
         bpy.utils.register_class(cls)
+    bpy.types.WorkSpace.fss_bake_folds = bpy.props.StringProperty(
+        description='The parts of the Bake panel that are not as they start (open or closed)')
     bpy.types.WindowManager.fss_bake_panel = bpy.props.PointerProperty(type=FSS_BakePanelState)
 
 
 def unregister():
     del bpy.types.WindowManager.fss_bake_panel
+    del bpy.types.WorkSpace.fss_bake_folds
     for cls in reversed(CLASSES):
         bpy.utils.unregister_class(cls)

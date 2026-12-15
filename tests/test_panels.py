@@ -55,29 +55,7 @@ EXPECTED = {
     'FSS_PT_uv_marks_results': ("Check Results", 'FSS_PT_uv_marks', 0, MSFS),
     'FSS_PT_uv_marks_advanced': ("Advanced", 'FSS_PT_uv_marks', 1, MSFS),
     'FSS_PT_ao_bake': ("Bake", '', 8, MSFS),
-    # bake-panel journal hand-off 3a (decisions 1, 5, 29): Masters, Selected Objects with a panel per layer, Default
-    # Settings with General and a panel per layer, the Jobs Queue
-    'FSS_PT_bake_masters': ("Masters", 'FSS_PT_ao_bake', 0, MSFS),
-    'FSS_PT_bake_selected': ("Selected Objects", 'FSS_PT_ao_bake', 1, MSFS),
-    'FSS_PT_bake_sel_albedo': ("Albedo", 'FSS_PT_bake_selected', 0, MSFS),
-    'FSS_PT_bake_sel_ao': ("Ambient Occlusion", 'FSS_PT_bake_selected', 1, MSFS),
-    'FSS_PT_bake_sel_lo': ("Lights Occlusion and GI", 'FSS_PT_bake_selected', 2, MSFS),
-    'FSS_PT_bake_sel_curv': ("Curvature", 'FSS_PT_bake_selected', 3, MSFS),
-    'FSS_PT_bake_sel_rough': ("Roughness", 'FSS_PT_bake_selected', 4, MSFS),
-    'FSS_PT_bake_sel_metal': ("Metal", 'FSS_PT_bake_selected', 5, MSFS),
-    'FSS_PT_bake_sel_emis': ("Emissive", 'FSS_PT_bake_selected', 6, MSFS),
-    'FSS_PT_bake_sel_normal': ("Normal", 'FSS_PT_bake_selected', 7, MSFS),  # bake panel hand-off 6
-    'FSS_PT_bake_defaults': ("Default Settings", 'FSS_PT_ao_bake', 2, MSFS),
-    'FSS_PT_bake_defaults_general': ("General", 'FSS_PT_bake_defaults', 0, MSFS),
-    'FSS_PT_bake_defaults_albedo': ("Albedo", 'FSS_PT_bake_defaults', 1, MSFS),
-    'FSS_PT_bake_defaults_ao': ("Ambient Occlusion", 'FSS_PT_bake_defaults', 2, MSFS),
-    'FSS_PT_bake_defaults_lo': ("Lights Occlusion and GI", 'FSS_PT_bake_defaults', 3, MSFS),
-    'FSS_PT_bake_defaults_curv': ("Curvature", 'FSS_PT_bake_defaults', 4, MSFS),
-    'FSS_PT_bake_defaults_rough': ("Roughness", 'FSS_PT_bake_defaults', 5, MSFS),
-    'FSS_PT_bake_defaults_metal': ("Metal", 'FSS_PT_bake_defaults', 6, MSFS),
-    'FSS_PT_bake_defaults_emis': ("Emissive", 'FSS_PT_bake_defaults', 7, MSFS),
-    'FSS_PT_bake_defaults_normal': ("Normal", 'FSS_PT_bake_defaults', 8, MSFS),  # bake panel hand-off 6
-    'FSS_PT_ao_queue': ("Jobs Queue", 'FSS_PT_ao_bake', 3, MSFS),  # bake-panel journal hand-off 2 (decision 29)
+    # bake panel decision 73: its parts in the one panel, no sub-panels
     'FSS_PT_tools': ("General", '', 0, TOOLS),
     'FSS_PT_empty_bounds': ("Empty Bounds", '', 1, TOOLS),
     'FSS_PT_uv_heatmap': ("Heatmap", '', 2, TOOLS),
@@ -185,6 +163,7 @@ def test_draw_all():
     bpy.context.scene.collection.objects.link(obj)
     bpy.context.view_layer.objects.active = obj
     obj.select_set(True)
+    _open_parts()
     drawn = []
     for idname, cls in sorted(fss_panels().items()):
         if hasattr(cls, 'poll') and not cls.poll(bpy.context):
@@ -902,8 +881,14 @@ AO_OPERATORS = {'ao_bake_refresh', 'ao_run', 'ao_object_step', 'ao_bake_start', 
 # no longer reads the selection's undo records, its queue entry is greyed instead, so its poll follows availability)
 
 
+def _open_parts():
+    """A recorded draw shows every part of the Bake panel open (set again here: a test above loads the add-on anew)."""
+    sys.modules['fss_blender_tools.ao_bake_panel'].fold_open = lambda *_a: True
+
+
 def _drawn():
     """Every FSS panel's drawn calls (None when its poll hides it)."""
+    _open_parts()
     out = {}
     for idname, cls in sorted(fss_panels().items()):
         if hasattr(cls, 'poll') and not cls.poll(bpy.context):
@@ -953,6 +938,12 @@ def test_ao_bake_unavailable():
     from fss_blender_tools import ao_bake_core as core
     nat, lib = core.native_copy(), core.jxl()
     assert nat.unavailable() is None, nat.unavailable()
+    me = bpy.data.meshes.new('PANEL_UNAVAILABLE')  # a selected mesh: Selected Objects draws its layers
+    me.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
+    obj = bpy.data.objects.new('PANEL_UNAVAILABLE', me)
+    bpy.context.scene.collection.objects.link(obj)
+    bpy.context.view_layer.objects.active = obj
+    obj.select_set(True)
     before_draw, before_polls = _drawn(), _polls()
     assert AO_OPERATORS <= set(before_polls), AO_OPERATORS - set(before_polls)
     whys = []
@@ -973,14 +964,11 @@ def test_ao_bake_unavailable():
         assert why and path.name in why and 'missing' in why, why
         ao = draw['FSS_PT_ao_bake']
         assert ao[0] == ('label', (), {'text': f'Not available: {why}', 'icon': 'ERROR'}), ao[:2]
-        assert ao[1:] == before_draw['FSS_PT_ao_bake'], 'the rest of AO Bake changed'
         # bake-panel hand-off 3a: a layer tab's Enqueue is greyed with this reason in place of its own (decision 22)
-        tabs = [k for k in draw if k.startswith('FSS_PT_bake_sel_') and draw[k] is not None]
-        for k in tabs:
-            reasons = _enqueue_reasons(draw[k])
-            assert reasons and set(reasons) == {f'Not available: {why}'}, (k, reasons)
-            assert _without_reasons(draw[k]) == _without_reasons(before_draw[k]), f'the rest of {k} changed'
-        other = [k for k in draw if k != 'FSS_PT_ao_bake' and k not in tabs and draw[k] != before_draw[k]]
+        reasons = _enqueue_reasons(ao)
+        assert reasons and set(reasons) == {f'Not available: {why}'}, reasons
+        assert _without_reasons(ao[1:]) == _without_reasons(before_draw['FSS_PT_ao_bake']), 'the rest of Bake changed'
+        other = [k for k in draw if k != 'FSS_PT_ao_bake' and draw[k] != before_draw[k]]
         assert not other, other
         assert not any(polls[n] for n in AO_OPERATORS), {n: polls[n] for n in AO_OPERATORS}
         changed = {n for n in polls if polls[n] != before_polls[n]}
@@ -1014,11 +1002,13 @@ def test_ao_one_instance_box():
     a, b, c = objs['ONE_A'], objs['ONE_B'], objs['ONE_C']
     me.fss_ao_shared.combine = 'ONE'
 
+    _open_parts()
+
     def box(selected, active):
         _select(selected, active)
         calls = []
         bpy.context.window_manager.fss_bake_panel.tab_AO = 'BAKE'  # bake-panel hand-off 3a: the AO's Bake Master
-        bpy.types.FSS_PT_bake_sel_ao.draw(_Self(bpy.types.FSS_PT_bake_sel_ao, _Layout(calls)), bpy.context)
+        sys.modules['fss_blender_tools.ao_bake_panel'].draw_layer_box(_Layout(calls), bpy.context, 'AO')
         props = [args[1] for name, args, _kwargs in calls if name == 'prop']
         labels = [kwargs.get('text') for name, _args, kwargs in calls if name == 'label']
         return props, labels
