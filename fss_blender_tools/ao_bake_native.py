@@ -150,6 +150,10 @@ class ChannelError(RuntimeError):
     pass
 
 
+class NotReady(ChannelError):
+    """No server on the channel, or one still making it: connect tries again."""
+
+
 class PeerGone(ChannelError):
     """The server's process ended."""
 
@@ -436,7 +440,7 @@ class Channel:
         try:
             self.mapping = _k32.OpenFileMappingW(FILE_MAP_ALL_ACCESS, False, 'Local\\' + full)
             if not self.mapping:
-                raise ChannelError(f'no server on {full} (error {ctypes.get_last_error()})')
+                raise NotReady(f'no server on {full} (error {ctypes.get_last_error()})')
             self.view = _k32.MapViewOfFile(self.mapping, FILE_MAP_ALL_ACCESS, 0, 0, 0)
             info = _MBI()
             _k32.VirtualQuery(self.view, ctypes.byref(info), ctypes.sizeof(info))
@@ -445,7 +449,9 @@ class Channel:
             self.own_event = _k32.OpenEventW(EVENT_MODIFY_STATE | SYNCHRONIZE, False, 'Local\\' + full + '.c')
             self.lock = _k32.OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, False, 'Local\\' + full + '.lock')
             if not (self.server_event and self.own_event and self.lock):
-                raise ChannelError(f'{full}: its events or lock are missing')
+                raise NotReady(f'{full}: its events or lock are missing')
+            if self._u64(OFF_MAGIC) == 0:  # written last by the server, once the rest of the header is there
+                raise NotReady(f'{full}: its header is not written')
             if self._u64(OFF_MAGIC) != MAGIC or self._u32(OFF_LAYOUT) != LAYOUT:
                 raise ChannelError(f'{full} is not a channel of layout {LAYOUT}')
             self.ring = self._u32(OFF_RING)
@@ -697,15 +703,14 @@ class Channel:
 
 
 def connect(name, wait=10.0, timeout=2.0):
-    """A Channel once a server has made fss-ao-baker.<name> (a just started app needs a moment)."""
+    """A Channel once a server has made fss-ao-baker.<name> whole: its memory, events, lock and header, made one after
+    the other by a just started app (NotReady until then)."""
     end = time.perf_counter() + wait
     while True:
         try:
             return Channel(name, timeout)
-        except PeerGone:
-            raise
-        except ChannelError as exc:
-            if 'no server' not in str(exc) or time.perf_counter() > end:
+        except NotReady:
+            if time.perf_counter() > end:
                 raise
             time.sleep(0.01)
 
