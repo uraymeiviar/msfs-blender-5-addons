@@ -667,22 +667,19 @@ def test_occluder_list():
 
 
 def test_lo_before_refresh():
-    """Hand-off 8, FL 3: before any Refresh the LO row reads "Refresh to see the state" (every layer's row and the LO
-    panel's header)."""
+    """Hand-off 8, FL 3: before any Refresh every layer panel's header reads "Refresh to see the state"; decision 64:
+    the states are in the headers alone, no list of them above."""
     build()
     tb.select(['A'])
     assert store._state['refreshed'] is None
     got = draw_all()
     labels = [kw.get('text') for n, _a, kw in got['FSS_PT_bake_selected'] if n == 'label']
-    i = labels.index('Lights Occlusion and GI')
-    assert labels[i + 1] == 'Refresh to see the state', labels[i:i + 2]
-    rows = [labels[labels.index(t) + 1] for _k, t, _g, _tabs in panel.LAYERS]
-    assert all(r == 'Refresh to see the state' for r in rows), rows
-    head = [kw.get('text') for n, _a, kw in got['FSS_PT_bake_sel_lo'] if n == 'label'][0]
-    assert head == 'Refresh to see the state', head
-    RESULTS['fl3_lo_row'] = labels[i + 1]
-    print(f'PASS: test_lo_before_refresh (the LO row and header "{labels[i + 1]}", the {len(rows)} layer rows the '
-          f'same)')
+    assert not {t for _k, t, _g, _tabs in panel.LAYERS} & set(labels), labels
+    heads = {k: [kw.get('text') for n, _a, kw in got[f'FSS_PT_bake_sel_{k.lower()}'] if n == 'label'][0]
+             for k, _t, _g, _tabs in panel.LAYERS}
+    assert set(heads.values()) == {'Refresh to see the state'}, heads
+    RESULTS['fl3_lo_row'] = heads['LO']
+    print(f'PASS: test_lo_before_refresh (the {len(heads)} layer headers "{heads["LO"]}", no list of them above)')
 
 
 def test_undo_job():

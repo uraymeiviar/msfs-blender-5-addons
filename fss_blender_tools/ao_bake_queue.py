@@ -970,8 +970,8 @@ class FSS_PT_AOQueue(bpy.types.Panel):
         self.layout.label(text=queue_title()[len('Jobs Queue '):])
 
     def draw(self, context):
-        from . import ao_bake
-        layout = self.layout
+        from . import ao_bake, ao_bake_panel
+        layout = ao_bake_panel.indent(self.layout)  # decision 65
         row = layout.row(align=True)
         if Q['state'] == 'PAUSED':
             row.operator('fss.ao_queue_run', text='Resume', icon='PLAY')

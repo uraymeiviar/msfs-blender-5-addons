@@ -119,7 +119,9 @@ knows later whether it is still needed. On 20261211 the left-overs of earlier ta
 - **Worktrees:** the reviewer removes a hand-off's worktree after merging it (`git worktree remove`; the branch
   stays). A review copy is removed when the review ends.
 - **Blender autosaves:** background runs write none. A run with a window (screenshots) deletes its
-  `<name>_<pid>_autosave.blend` from the temp folder afterwards.
+  `<name>_<pid>_autosave.blend` from the temp folder afterwards. Start it with `TEMP` and `TMP` set to a folder of its
+  own: a normal quit writes `quit.blend` there, and in the shared temp folder that overwrites the maintainer's Recover
+  Last Session.
 - **Hand-off briefs** repeat this rule. The review checks `git worktree list` and `tests/_work/` for leftovers, and
   reports what it removed.
 

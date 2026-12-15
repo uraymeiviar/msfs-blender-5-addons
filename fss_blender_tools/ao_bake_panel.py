@@ -386,11 +386,26 @@ def resolved(context, key, shown):
     return values.resolve(context.scene, key, shown)
 
 
+INDENT_PANEL = 1.2  # UI units: a panel's content starts at its header's title, right of the header's arrow
+INDENT_SECTION = 0.8  # a section's content, at the section's title
+
+
+def indent(layout, units=INDENT_PANEL):
+    """Decision 65: a header's content right of the header (Blender draws the headers of every nesting level, and
+    their content, at the same left edge)."""
+    row = layout.row()
+    gap = row.row()
+    gap.ui_units_x = units
+    gap.label(text='')
+    return row.column()
+
+
 def section(layout, idname, title, default_closed=True):
-    """A collapsible part (Blender's layout panel): its body, or None while closed (nothing in it is drawn)."""
+    """A collapsible part (Blender's layout panel): its body, one level further in (decision 65), or None while
+    closed (nothing in it is drawn)."""
     header, body = layout.panel(idname, default_closed=default_closed)
     header.label(text=title)
-    return body
+    return None if body is None else indent(body, INDENT_SECTION)
 
 
 def lines(layout, text, icon='INFO'):
@@ -814,7 +829,7 @@ class FSS_PT_BakeMasters(bpy.types.Panel):
         self.layout.operator('fss.ao_bake_refresh', text='Refresh', icon='FILE_REFRESH')
 
     def draw(self, context):
-        layout = self.layout
+        layout = indent(self.layout)
         st = context.window_manager.fss_bake_panel
         if not bpy.data.filepath:
             layout.label(text='Save the file once: the masters are kept beside it', icon='ERROR')
@@ -856,7 +871,7 @@ class FSS_PT_BakeSelected(bpy.types.Panel):
     bl_order = 1
 
     def draw(self, context):
-        layout = self.layout
+        layout = indent(self.layout)
         sel = selected_meshes(context)
         obj = shown_object(context, sel)
         if obj is None:
@@ -892,12 +907,6 @@ class FSS_PT_BakeSelected(bpy.types.Panel):
         body = section(layout, 'fss_bake_sel_layout', 'Master Layout') if layout_prefix('AO') is None else None
         if body is not None:
             draw_layout_values(body, context, obj, sel)
-        col = layout.column(align=True)
-        for key, title, _g, _t in LAYERS:
-            text, icon = state_line(obj, item, key)
-            r = col.row(align=True)
-            r.label(text=title)
-            r.label(text=text, icon=icon)
 
 
 def draw_layout_values(layout, context, obj, sel, prefix=''):
@@ -936,7 +945,7 @@ class _LayerPanel:
         self.layout.label(text=text, icon=icon)
 
     def draw(self, context):
-        draw_layer(self.layout, context, self.layer)
+        draw_layer(indent(self.layout), context, self.layer)
 
 
 def draw_layer(layout, context, layer):
@@ -1536,7 +1545,7 @@ class FSS_PT_BakeDefaults(bpy.types.Panel):
     bl_order = 2
 
     def draw(self, context):
-        self.layout.label(text='Every object at Default uses these values', icon='INFO')
+        indent(self.layout).label(text='Every object at Default uses these values', icon='INFO')
 
 
 class FSS_PT_BakeDefaultsGeneral(bpy.types.Panel):
@@ -1553,7 +1562,7 @@ class FSS_PT_BakeDefaultsGeneral(bpy.types.Panel):
 
     def draw(self, context):
         s = context.scene.fss_ao_bake
-        layout = self.layout
+        layout = indent(self.layout)
         row = layout.row(align=True)
         row.label(text='Baker')
         row.prop(s, 'baker', expand=True)
@@ -1599,7 +1608,7 @@ class _DefaultsLayerPanel:
         self.layout.operator('fss.bake_defaults_reset', text='Reset', icon='LOOP_BACK').layer = self.layer
 
     def draw(self, context):
-        draw_defaults(self.layout, context, self.layer)
+        draw_defaults(indent(self.layout), context, self.layer)
 
 
 def draw_defaults(layout, context, layer):

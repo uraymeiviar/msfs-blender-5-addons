@@ -68,11 +68,12 @@ The panel of the selected objects, shown one at a time. Without a selected mesh 
 - **`[<] 2/43 [name] [>]`:** the arrows make the previous or next selected mesh the active one; the selection stays. The name button selects that object alone and makes it active. The panel shows the active object when it is a selected mesh, else the first selected mesh by name.
 - **`n Copies`** (a shared mesh only): selects every copy of the mesh.
 - **The motion,** from the last Refresh: **Static**, **Move Alongside Parent** (a parent moves it), or **Moving Object** (it is animated itself, or its mesh is bent by an animated armature or shape keys); before a Refresh, **Refresh to see the motion**. When something moves against it, a second line says so, for example **Moves against 3 objects, frames 0 to 100** or **Moving nearby: 3 objects, frames 0 to 100**.
-- **One row per layer** with its state (see [The States](#the-states)). Where the object has no master of a layer, the row says **Assigned (No Master)** when its material has a texture for that layer, else **Not Assigned (No Master)**. An object with **Skip-AO-Bake** shows **Not baked (material channels only)** for AO and **No LO (material channels only)**; its Curvature is graded as any object's. Before the first Refresh every row says **Refresh to see the state**.
 
 ### The Layers
 
-Below the rows, each layer has a panel of its own (closed at first). Its header shows the layer's state.
+Below, each layer has a panel of its own (closed at first). What a panel or a section holds is drawn further to the right than its header.
+
+The header shows the layer's state (see [The States](#the-states)). Where the object has no master of a layer, it says **Assigned (No Master)** when its material has a texture for that layer, else **Not Assigned (No Master)**. An object with **Skip-AO-Bake** shows **Not baked (material channels only)** for AO and **No LO (material channels only)**; its Curvature is graded as any object's. Before the first Refresh every header says **Refresh to see the state**.
 
 | Layer panel | What it holds | Tabs |
 | :--- | :--- | :--- |
