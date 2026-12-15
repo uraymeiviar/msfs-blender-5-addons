@@ -160,10 +160,9 @@ def plan_source(spec, obj, dg, item, ev, tri_src):
                 names = spec.get('materials') or {}
                 raise SourceMissing('Texture Slot: no normal texture in ' + ', '.join(
                     str(names.get(str(i), f'slot {i}')) for i in missing))
-            paths = sorted({files[i] for i in used})
-            textures = [rs.read_texture(q) for q in paths]
-            tex_of = np.array([paths.index(files[int(s)]) for s in mats.tolist()], np.int64)
-            words = f"Texture Slot {', '.join(os.path.basename(q) for q in paths)}"
+            textures, at, tnames = rs.slot_textures(spec, used)
+            tex_of = np.array([at[int(s)] for s in mats.tolist()], np.int64)
+            words = f"Texture Slot {', '.join(tnames)}"
         else:
             raise SourceMissing(f'{kind}: not a source of the normal')
     except rs.SourceMissing as exc:

@@ -4220,6 +4220,11 @@ def png_info(path):
             data = f.read(33)
     except OSError:
         return None
+    return png_info_of(data)
+
+
+def png_info_of(data):
+    """png_info of a PNG's first 33 bytes (a texture packed in the .blend)."""
     if len(data) < 29 or data[:8] != b'\x89PNG\r\n\x1a\n' or data[12:16] != b'IHDR':
         return None
     w, h, bits, ct, _c, _f, il = struct.unpack('>IIBBBBB', data[16:29])

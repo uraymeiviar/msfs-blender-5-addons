@@ -234,6 +234,40 @@ def read_texture(path):
     return lib.Texture(px.reshape(h, w, 4), channels=idx)
 
 
+def read_packed(name, library=''):
+    """read_texture of a texture packed in the .blend (bake panel decision 63): the packed file's bytes from the
+    snapshot this Blender opened, as they are, through a file of the bake folder removed again."""
+    found = [im for im in bpy.data.images if im.name == name and bool(im.library) == bool(library)
+             and im.packed_file is not None]
+    if library:  # two libraries with an image of this name: the one whose file has the library's name
+        tail = os.path.basename(library.replace('\\', '/'))
+        found.sort(key=lambda im: os.path.basename(im.library.filepath.replace('\\', '/')) != tail)
+    if not found:
+        raise SourceMissing(f'{name}: not packed in the .blend any more')
+    path = os.path.join(R.FOLDER, f'packed_{os.getpid()}.tmp')
+    try:
+        with open(path, 'wb') as f:
+            f.write(found[0].packed_file.data)
+        return read_texture(path)
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def slot_textures(spec, used):
+    """A Texture Slot's textures for the material slots used: ([ao_bake_copy.Texture], {slot: its index}, their names),
+    each texture once, the packed ones read from the .blend (read_packed)."""
+    files = {int(k): v for k, v in (spec.get('files') or {}).items()}
+    packed = {int(k): tuple(v) for k, v in (spec.get('packed') or {}).items()}
+    key = {i: (files[i], packed.get(i, ())) for i in used}
+    keys = sorted(set(key.values()))
+    textures = [read_packed(*ref) if ref else read_texture(path) for path, ref in keys]
+    names = [os.path.basename(path) + (' (packed)' if ref else '') for path, ref in keys]
+    return textures, {i: keys.index(key[i]) for i in used}, names
+
+
 def _attr(src, name, kind):
     for aname, k, _dt, vals in src['attrs']:
         if aname == name and k == kind:
@@ -315,10 +349,9 @@ def plan_of(g, spec, src, src_obj, dg, item, mats):
             names = spec.get('materials') or {}
             raise SourceMissing('Texture Slot: no texture in ' + ', '.join(
                 str(names.get(str(i), f'slot {i}')) for i in missing))
-        paths = sorted({files[i] for i in used})
-        p.textures = [read_texture(q) for q in paths]
-        p.tex_of = np.array([paths.index(files[int(s)]) for s in np.asarray(mats).tolist()], np.int64)
-        p.words = f"Texture Slot {', '.join(os.path.basename(q) for q in paths)} ({uv})"
+        p.textures, at, names = slot_textures(spec, used)
+        p.tex_of = np.array([at[int(s)] for s in np.asarray(mats).tolist()], np.int64)
+        p.words = f"Texture Slot {', '.join(names)} ({uv})"
         return p
     raise SourceMissing(f'{words}: not a source of {NAMES[g]}')
 

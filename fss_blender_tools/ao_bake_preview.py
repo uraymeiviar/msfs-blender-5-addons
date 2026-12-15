@@ -312,8 +312,7 @@ def set_depth(material, layer, depth):
         return depth
     prop = DEPTH_SLOTS.get(layer_kinds(layer)[0]) if layer in KINDS else None
     image = getattr(material, prop, None) if prop else None
-    path = apply_mod.image_path(image) if isinstance(image, bpy.types.Image) else ''
-    info = apply_mod.core.png_info(path) if path and os.path.isfile(path) else None
+    info = apply_mod.texture_info(image)
     return '8' if info is not None and info[2] <= 8 else '16'
 
 

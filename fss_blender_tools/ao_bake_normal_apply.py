@@ -58,13 +58,14 @@ class NormalTarget:
         from . import ao_bake_apply as apply_mod
         self.material, self.channel = material, 'normal'
         self.warnings, self.backup = [], None
+        self.packed = None  # bake panel decision 63: the packed texture this target is written back into
         threads = int(scene.fss_ao_bake.threads)
         if in_place(settings):
             self.kind = 'SLOT'
             image = getattr(material, P_NML, None)
-            path = apply_mod.image_path(image) if isinstance(image, bpy.types.Image) else ''
-            if not path or not os.path.isfile(path):
-                raise ValueError(f'{material.name}: no texture file in the Normal slot')
+            path, self.packed = apply_mod.slot_file(image, folder)
+            if not path:
+                raise ValueError(f'{material.name}: no texture in the Normal slot')
             vals, bits, _ct = apply_mod.read_texture(path, threads=threads)
             if vals.shape[2] < 3:
                 raise ValueError(f'{material.name}: the Normal texture has {vals.shape[2]} channel(s), not RGB')
@@ -263,6 +264,9 @@ def normal_set_steps(context, material, objects=None, settings=None, target=None
         report['white_px'] = 0
     else:
         report['by'] = yield from tgt.write_steps(threads)
+        from .ao_bake_apply import put_back, show_written
+        put_back(tgt, report)
+        show_written(tgt.path)
     if tgt.backup:
         report['backup'] = tgt.backup
     report['seconds'] = round(time.time() - t0, 2)

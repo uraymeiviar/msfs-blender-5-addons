@@ -3068,6 +3068,7 @@ class FSS_OT_AOApply(bpy.types.Operator):
         shown = [line for rep in reports if rep.get('error') for line in apply_mod.report_lines(rep)]
         _state(context).apply_report = '\n'.join(shown + ([extra] if extra else []))
         self._reports = reports
+        apply_mod.packed_changed()  # bake panel decision 63
         for line in lines:
             print('AO Apply:', line)
         self.report({'WARNING'} if (extra or any(r.get('error') for r in reports)) else {'INFO'},
@@ -3309,26 +3310,29 @@ def target_problems(context, material, groups=None):
     orm_users = (s.apply_ao and not no_ao) or s.apply_rough or s.apply_metal
     if orm_users and a.target == 'ORM':
         orm = apply_mod.orm_image(material)
-        path = apply_mod.image_path(orm) if orm is not None else ''
         if orm is None:
             out.append('No texture in the ORM slot')
-        elif not path or not os.path.isfile(path):
-            out.append(f'ORM texture file not found: {path or orm.name}')
+        elif apply_mod.slot_missing(orm):
+            out.append(f'ORM texture file not found: {apply_mod.image_path(orm) or orm.name}')
+        elif apply_mod.packed_problem(orm):  # bake panel decision 63
+            out.append(apply_mod.packed_problem(orm))
     for g, (_title, prop, slot, label) in CH_TARGETS.items():
         if getattr(s, f'apply_{g}') and getattr(a, f'{g}_target') == 'SLOT':
             image = getattr(material, prop, None)
-            path = apply_mod.image_path(image) if isinstance(image, bpy.types.Image) else ''
             if not isinstance(image, bpy.types.Image):
                 out.append(f'No texture in the {slot} slot')
-            elif not path or not os.path.isfile(path):
-                out.append(f'{label} file not found: {path or image.name}')
+            elif apply_mod.slot_missing(image):
+                out.append(f'{label} file not found: {apply_mod.image_path(image) or image.name}')
+            elif apply_mod.packed_problem(image):
+                out.append(apply_mod.packed_problem(image))
     if getattr(s, 'apply_normal', False) and getattr(a, 'normal_target', 'FILE') == 'SLOT':  # hand-off 6
         image = getattr(material, 'msfs_normal_texture', None)
-        path = apply_mod.image_path(image) if isinstance(image, bpy.types.Image) else ''
         if not isinstance(image, bpy.types.Image):
             out.append('No texture in the normal slot')
-        elif not path or not os.path.isfile(path):
-            out.append(f'Normal texture file not found: {path or image.name}')
+        elif apply_mod.slot_missing(image):
+            out.append(f'Normal texture file not found: {apply_mod.image_path(image) or image.name}')
+        elif apply_mod.packed_problem(image):
+            out.append(apply_mod.packed_problem(image))
     for kind, on in (('ao', orm_users and a.target == 'FILE'),
                      ('curv', s.apply_cm and (not no_ao or store.core.LAYER_LAYOUTS)),
                      ('albedo', s.apply_albedo and a.albedo_target == 'FILE'),

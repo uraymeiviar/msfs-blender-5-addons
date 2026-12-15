@@ -283,7 +283,7 @@ The material channels have no Bake Master: their **To Master** reads them from a
 | **Material** (default) | yes | yes | yes | yes | What the object's material gives at the Principled BSDF's Base Color (before the MSFS AO multiply), Roughness, Metallic and Emission Color, baked by Cycles (**Advanced: Samples**, default 64). |
 | **Vertex Color** | colour | **Vertex Color Green** | **Vertex Color Blue** | colour | A colour attribute of the mesh (**Read**); the grey layers read a **Component**. |
 | **Custom** | colour and **Alpha** | value | value | colour | The object's own value or colour, the same on every face. |
-| **Texture Slot** | Base Color | the ORM's green | the ORM's blue | Emissive | The texture in that slot of the object's texture set, as it is, through its UV map (not what the material makes of it). The tab lists the slot's files. |
+| **Texture Slot** | Base Color | the ORM's green | the ORM's blue | Emissive | The texture in that slot of the object's texture set, as it is, through its UV map (not what the material makes of it). The tab lists the slot's files. A texture packed in the .blend works as a file does (**name.png (packed)**). |
 | **Texture File** | yes | yes | yes | yes | A file of the object's (**File**), as it is, through **UV Map** (empty: the texture set's). The grey layers read a **Component**. |
 
 The AO, the Curvature, LO and GI have sources too, listed in their own sections. What every source has in common:
@@ -365,6 +365,7 @@ Every layer's **From Master** tab writes its master into the texture set, or int
 | LO, GI | (always separate files) | `<material>.lo.png`, `<material>.gi.png` in the AO's folder |
 
 - **In place:** the texture's other channels and its alpha stay byte for byte. A copy of the file is kept in the bake folder before the first write.
+- **Packed textures:** a texture packed in the .blend is written back into the .blend, not to disk. **Save the .blend to keep it.** Unsaved painting on a packed texture is refused: use **Image > Pack** in the Image Editor first. A texture packed in a linked .blend can be read, not written.
 - **Separate files** are 16-bit. A new file takes its **Resolution**; an existing one keeps its size. Where nothing is written yet, a new AO, albedo, LO or GI file is white, a new emissive, roughness or metal file black, a new curvature file 50 % grey, a new normal file flat.
 - **Per object:** only the faces of the objects written and their padding; padding only where no other face of the texture set lies.
 - **A layer in a bad state:** **Shape Changed** is copied as it is (listed in the report). **Mesh Changed** is skipped: the texture keeps its pixels under that object's faces, and the report lists it. Where an object has no AO master, its faces are written white; where it has no master of a material channel, they keep their pixels in that channel.
@@ -470,5 +471,5 @@ The toggles of each tag in the [Tags](fss-tools.md#tags) panel act in the bake o
 - **One master per shared mesh:** all copies show the same AO.
 - **Dark patches on an n-gon:** an n-gon that is not quite flat splits into thin tilted triangles that bake dark. [Find Bent N-gons](fss-tools.md#find-bent-n-gons) (tab **FSS Tools** > **Checks**) finds them; flatten those faces or cut them into quads and triangles, then bake again.
 - **The masters live only in the bake folder.** Deleting or moving `<blend name>.bake` loses them; renaming the `.blend` starts a new, empty bake folder.
-- **From Master writes into files on disk.** With a texture slot as Target it changes your texture files in place; the first version of each is kept in the bake folder.
+- **From Master writes into files on disk** (a packed texture: into the .blend, kept once you save it). With a texture slot as Target it changes your texture files in place; the first version of each is kept in the bake folder.
 - **The queue is not saved:** opening a file or quitting Blender loses the pending jobs.

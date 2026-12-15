@@ -784,6 +784,7 @@ def _apply_tick(seg):
     Q['seg'] = None
     job['spent'] += time.time() - job['t_seg']
     job['reports'] += reports
+    apply_mod.packed_changed()  # bake panel decision 63
     lines = [line for rep in reports for line in apply_mod.report_lines(rep)]
     for line in lines:
         print('AO Apply:', line)

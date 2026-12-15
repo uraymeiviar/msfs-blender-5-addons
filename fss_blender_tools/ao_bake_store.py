@@ -980,22 +980,45 @@ def layer_source(scene, obj, g):
     return str(values.resolve(scene, f'{g}_source', obj))
 
 
+def packed_data(image):
+    """The packed file (bpy.types.PackedFile) of a texture kept inside the .blend, else None. Bake panel decision 63: a
+    texture slot's texture is the one Blender shows, the packed one when it is packed (whatever file lies at its path)
+    or its file; a tiled image is not read either way."""
+    if not isinstance(image, bpy.types.Image) or image.source != 'FILE':
+        return None
+    pf = image.packed_file
+    return pf if pf is not None and pf.size > 0 else None
+
+
 def image_file(image):
-    """The absolute path of an image's file ('' without one)."""
+    """The absolute path of an image's file ('' without one); a packed image's without a path: its name."""
     if not isinstance(image, bpy.types.Image) or image.source not in ('FILE', 'TILED'):
         return ''
     path = image.filepath_raw or image.filepath
     if not path:
-        return ''
+        return image.name if packed_data(image) is not None else ''
     return os.path.normpath(bpy.path.abspath(path, library=image.library))
+
+
+def slot_images(obj, g):
+    """{material slot index: its material's texture of the layer's slot, or None}."""
+    prop = SLOT_PROPS[g]
+    return {i: getattr(sl.material, prop, None) if sl.material is not None else None
+            for i, sl in enumerate(getattr(obj, 'material_slots', ()))}
 
 
 def slot_files(obj, g):
     """{material slot index: the file of its texture of the layer's slot} (decision 27: Albedo Base Color, AO,
-    Roughness and Metal the ORM texture, Emissive Emissive); a slot without one: ''."""
-    prop = SLOT_PROPS[g]
-    return {i: image_file(getattr(sl.material, prop, None)) if sl.material is not None else ''
-            for i, sl in enumerate(getattr(obj, 'material_slots', ()))}
+    Roughness and Metal the ORM texture, Emissive Emissive); a slot without one: ''. A packed texture's: the path it
+    has, whether or not a file is there (slot_packed)."""
+    return {i: image_file(image) for i, image in slot_images(obj, g).items()}
+
+
+def slot_packed(obj, g):
+    """{material slot index: [image name, its library's path or '']} of the slots whose texture is packed in the
+    .blend: the bake reads it from the snapshot (ao_bake_source.read_packed)."""
+    return {i: [image.name, image.library.filepath if image.library is not None else '']
+            for i, image in slot_images(obj, g).items() if packed_data(image) is not None}
 
 
 def texture_file(obj, g):
@@ -1017,7 +1040,8 @@ def source_problem(scene, obj, g, kind=None):
         miss = [obj.material_slots[i].material.name for i in sorted(used) if not files.get(i)]
         if miss:
             return f"no {SLOT_WORDS[g]} texture in {', '.join(miss[:3])}"
-        gone = [p for p in {files[i] for i in used} if not os.path.isfile(p)]
+        packed = slot_packed(obj, g)
+        gone = [p for p in {files[i] for i in used if i not in packed} if not os.path.isfile(p)]
         if gone:
             return f'{os.path.basename(gone[0])} not found'
         return ''
@@ -1060,6 +1084,9 @@ def source_specs(scene, obj, source=None):
             spec['path'], spec['uv'] = texture_file(o, g)
         elif kind == 'TEXTURE_SLOT' and g in SLOT_PROPS:
             spec['files'] = {str(i): p for i, p in slot_files(o, g).items()}
+            packed = {str(i): ref for i, ref in slot_packed(o, g).items()}
+            if packed:
+                spec['packed'] = packed
             spec['materials'] = {str(i): sl.material.name for i, sl in enumerate(o.material_slots)
                                  if sl.material is not None}
         elif kind == 'CUSTOM':

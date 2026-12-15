@@ -43,6 +43,7 @@ Fetch (decisions 93, 94; fetch_vertex_color): the other way, a master read at ev
 objects into the colour attribute the vertex colour sources read; the masters are only read.
 """
 
+import hashlib
 import os
 import shutil
 import threading
@@ -71,6 +72,107 @@ def image_path(image):
     return os.path.normpath(bpy.path.abspath(image.filepath, library=image.library)) if image.filepath else ''
 
 
+def texture_info(image):
+    """core.png_info of the texture Blender shows (bake panel decision 63): the packed one's, else its file's; None
+    for another format or no texture."""
+    pf = store.packed_data(image)
+    if pf is not None:
+        return core.png_info_of(bytes(pf.data[:33]))
+    path = image_path(image) if isinstance(image, bpy.types.Image) else ''
+    return core.png_info(path) if path and os.path.isfile(path) else None
+
+
+# Bake panel decision 63: a slot's texture packed in the .blend is written in place too. It is worked on as a file of
+# the bake folder's PACKED (slot_file), so the readers, the backup and the C++ writer are the ones of a file, and put
+# back into the .blend once it is whole (put_back).
+PACKED = 'packed'
+_packed_written = []  # the packed textures written since packed_changed
+
+
+def slot_missing(image):
+    """Whether a slot's image has no texture to write: not packed, and no file at its path."""
+    return store.packed_data(image) is None and not os.path.isfile(image_path(image) or '')
+
+
+def packed_problem(image):
+    """Why a packed texture cannot be written ('' when it can, or when it is not packed)."""
+    if store.packed_data(image) is None:
+        return ''
+    if image.library is not None:
+        return f'{image.name} is packed in a linked .blend ({os.path.basename(image.library.filepath)})'
+    if image.is_dirty:
+        return f'{image.name} has unsaved painting: Image > Pack in the Image Editor first'
+    return ''
+
+
+def slot_file(image, folder, write=True):
+    """(the file to read and write, the packed image's name or None) of a slot's texture; ('', None) without one. A
+    packed one's is its packed file, as it is, in the bake folder. write: it is written back (put_back)."""
+    pf = store.packed_data(image)
+    if pf is None:
+        path = image_path(image) if isinstance(image, bpy.types.Image) else ''
+        return (path, None) if path and os.path.isfile(path) else ('', None)
+    why = packed_problem(image) if write else ''
+    if why:
+        raise ValueError(why)
+    name = os.path.basename(image_path(image)) or ''.join(c if c.isalnum() or c in '-_.' else '_' for c in image.name)
+    key = hashlib.sha1(image.name_full.encode('utf-8')).hexdigest()[:12]  # two images with the same file name
+    path = os.path.join(folder, PACKED, key, name)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'wb') as f:
+        f.write(pf.data)
+    return path, image.name
+
+
+def put_back(target, report):
+    """The written file of a packed texture back into the .blend (nothing for another target). The .blend holds it
+    once saved: said in the report, and Blender told of the change (packed_changed)."""
+    name = getattr(target, 'packed', None)
+    if not name:
+        return
+    image = bpy.data.images.get((name, None))
+    if store.packed_data(image) is None:
+        raise ValueError(f'{name}: not packed in the .blend any more, not written')
+    with open(target.path, 'rb') as f:
+        data = f.read()
+    image.pack(data=data, data_len=len(data))
+    image.buffers_free()  # read again from the new packed file (reload() would read a file at its path)
+    image.update_tag()
+    report['packed'] = name
+    _packed_written.append(name)
+    report['warnings'].append('packed in the .blend: save the .blend to keep it')
+
+
+def show_written(path):
+    """The images that show the file at path read again (not a packed one, which has its own copy, nor one with
+    unsaved painting)."""
+    for image in bpy.data.images:
+        if image.source == 'FILE' and image.packed_file is None and not image.is_dirty and (
+                image_path(image) == os.path.normpath(path)):
+            image.reload()
+
+
+def clear_packed(folder):
+    if folder:
+        shutil.rmtree(os.path.join(folder, PACKED), ignore_errors=True)
+
+
+def packed_changed():
+    """After an Apply that wrote packed textures (one cancelled or paused after some too): an undo step, so Blender
+    knows the .blend changed (it asks to save when closed) and Undo takes the textures back. Nothing in a background
+    Blender (no undo there)."""
+    if not _packed_written:
+        return
+    _packed_written.clear()
+    if bpy.app.background:
+        return
+    try:
+        with bpy.context.temp_override(window=bpy.context.window_manager.windows[0]):
+            bpy.ops.ed.undo_push(message='From Master into Packed Textures')
+    except (RuntimeError, IndexError) as exc:
+        print(f'AO Apply: no undo step for the packed textures ({exc}): save the .blend to keep them')
+
+
 OWN_FOLDERS = ('curv', 'albedo', 'emis')  # decisions 54, 96: the files with an Output Folder of their own
 
 
@@ -91,7 +193,8 @@ def orm_size(material):
     if orm is None:
         return None
     path = image_path(orm)
-    info = core.png_info(path) if path and os.path.isfile(path) else None
+    info = (core.png_info(path) if store.packed_data(orm) is None and path and os.path.isfile(path)
+            else None)  # a packed one: the image's size (read while the panel draws)
     if info is not None:
         return int(info[0]), int(info[1])
     w, h = orm.size[:]
@@ -159,19 +262,22 @@ class Target:
         self.backup = None
         self.kind = settings.target
         orm = orm_image(material)
+        self.packed = None  # decision 63: the packed texture this target is written back into
         self.orm_path = image_path(orm) if orm is not None else ''
         self.orm = None  # (values 16-bit scale (H, W, C), bits), read only when its pixels are needed
         self.orm_size = None  # (H, W)
-        if self.orm_path and os.path.isfile(self.orm_path):
-            info = core.png_info(self.orm_path)
+        if orm is not None and not slot_missing(orm):
+            info = texture_info(orm)
             self.orm_size = (info[1], info[0]) if info else (orm.size[1], orm.size[0])
             needs = self.kind == 'ORM' or (settings.layout == 'ORM' and settings.green_blue == 'COPY')
             if needs:
+                self.orm_path, name = slot_file(orm, folder, write=self.kind == 'ORM')
+                self.packed = name if self.kind == 'ORM' else None
                 vals, bits, _ct = read_texture(self.orm_path, threads=int(scene.fss_ao_bake.threads))
                 self.orm = (vals * np.uint16(257 if bits == 8 else 1), bits)
         if self.kind == 'ORM':
             if self.orm is None:
-                raise ValueError(f'{material.name}: no texture file in the ORM slot')
+                raise ValueError(f'{material.name}: no texture in the ORM slot')
             vals, bits = self.orm
             if vals.shape[2] < 3:
                 raise ValueError(f'{material.name}: the ORM texture has {vals.shape[2]} channel(s), not RGB')
@@ -330,6 +436,7 @@ class ChannelTarget:
     def __init__(self, scene, material, settings, folder, kind):
         self.material, self.channel = material, kind
         self.warnings, self.backup = [], None
+        self.packed = None  # decision 63: the packed texture this target is written back into
         self.cols = CH_COLUMNS[kind]
         # decision 111: the albedo's alpha into the fourth column, with the set's Alpha on
         self.alpha = kind == 'albedo' and albedo_alpha(material, settings)
@@ -356,9 +463,9 @@ class ChannelTarget:
                 self.base = np.full((int(H), int(W), 3), 65535, np.uint16)
         elif in_place:
             image = getattr(material, prop, None)
-            path = image_path(image) if isinstance(image, bpy.types.Image) else ''
-            if not path or not os.path.isfile(path):
-                raise ValueError(f'{material.name}: no texture file in the {slot} slot')
+            path, self.packed = slot_file(image, folder)
+            if not path:
+                raise ValueError(f'{material.name}: no texture in the {slot} slot')
             vals, bits, _ct = read_texture(path, threads=threads)
             if vals.shape[2] < 3:
                 raise ValueError(f'{material.name}: the {slot} texture has {vals.shape[2]} channel(s), not RGB')
@@ -1402,11 +1509,11 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
     if chan:  # decision 82: the components into their columns of the target, the rest as it was
         masks = [None] * (len(Qs) - 1) + [written_a] if alpha else None
         report['png'] = yield from target.write_steps(Qs, written, threads, masks)
+        put_back(target, report)
         if alpha:
             report['alpha_px'] = int(written_a.sum())
-        for image in bpy.data.images if not in_memory else ():
-            if image.source == 'FILE' and image_path(image) == os.path.normpath(target.path) and not image.is_dirty:
-                image.reload()
+        if not in_memory:
+            show_written(target.path)
         report.update(written_px=int(written.sum()), seconds=round(time.time() - t0, 2), kind=kind)
         if copies:
             report['copy'] = ' and '.join(f"C++ ({v} thread{'s' if v != 1 else ''})"
@@ -1470,9 +1577,8 @@ def apply_set_steps(context, material, objects=None, settings=None, band_rows=AP
         writer.abort()
         raise
     core.replace_file(tmp, target.path)  # light-occlusion journal decision 50
-    for image in bpy.data.images:
-        if image.source == 'FILE' and image_path(image) == os.path.normpath(target.path) and not image.is_dirty:
-            image.reload()
+    put_back(target, report)
+    show_written(target.path)
     report.update(written_px=int(written.sum()), seconds=round(time.time() - t0, 2), kind=kind)
     if copies:
         report['copy'] = ' and '.join(f"C++ ({v} thread{'s' if v != 1 else ''})" for _k, v in sorted(copies.items()))
@@ -1615,6 +1721,7 @@ def apply_steps(context, materials, objects=None, outdated='APPLY', faces=None, 
                                 if not isinstance(exc, (ValueError, OSError)) else str(exc)))
         finally:
             gen.close()  # on Cancel: the set's master and its .tmp file closed and removed now
+            clear_packed(store.bake_folder())  # decision 63: a packed texture's working file
     return reports
 
 

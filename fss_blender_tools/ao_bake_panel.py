@@ -1106,7 +1106,9 @@ def draw_source(layout, context, obj, sel, g):
         if getattr(mesh, 'uv_layers', None) is not None:
             layout.prop_search(o, f'tex_uv_{g}', mesh, 'uv_layers', text='UV Map')
     elif src == 'TEXTURE_SLOT' and g in store.SLOT_PROPS:
-        files = sorted({os.path.basename(p) for p in store.slot_files(obj, g).values() if p})
+        packed = store.slot_packed(obj, g)
+        files = sorted({os.path.basename(p) + (' (packed)' if i in packed else '')
+                        for i, p in store.slot_files(obj, g).items() if p})
         row = layout.row(align=True)
         row.label(text=store.SLOT_WORDS[g] + ('' if g in ('albedo', 'emis', 'normal') else
                                                f" {dict(ao='Red', rough='Green', metal='Blue')[g]}"))
